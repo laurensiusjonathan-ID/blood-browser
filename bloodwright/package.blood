@@ -1,0 +1,5 @@
+/// Bloodwright, the automation client: a placeholder with no UI and no engine internals (E00-S2).
+Package {
+    name: "bloodwright"
+    caps: []
+}

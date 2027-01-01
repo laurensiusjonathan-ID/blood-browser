@@ -1,0 +1,9 @@
+/// The Bloodwright wire protocol placeholder (E00-S2).
+namespace bloodwright
+
+/// Wire protocol version. 0 means "not frozen": no compatibility promise yet.
+pub const PROTOCOL: u32 = 0
+
+test "protocol starts unfrozen" {
+    assert PROTOCOL == 0
+}

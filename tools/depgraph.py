@@ -1,0 +1,173 @@
+"""Dependency graph checker (E00-S2, E00-REQ-04).
+
+`depgraph.py check [--root DIR] [--out FILE]` runs `blood pkg graph --json`
+in DIR and rejects any UI or presentation package reachable from the headless
+path: every workspace member except browser.desktop and probe.
+
+Exit codes: 0 clean (report written), 1 forbidden dependency (one stderr line
+per violation), 2 compiler failure (status only).
+"""
+
+import argparse
+import json
+import re
+import sys
+from pathlib import Path
+
+import common
+
+# Members that may sit outside the headless rule.
+NON_HEADLESS = {"browser.desktop", "probe"}
+# Packages no headless member may reach, directly or transitively.
+FORBIDDEN_EXACT = {"gpu", "shader", "motion", "objc", "browser.desktop"}
+# Fetched dependency names appear as `name: "..."` in package.lock.
+LOCK_NAME_RE = re.compile(r'\bname: "([A-Za-z0-9_][A-Za-z0-9_.-]*)"')
+
+
+def forbidden(name):
+    return name == "ui" or name.startswith("ui.") or name in FORBIDDEN_EXACT
+
+
+def walk_workspace_chains(members, start):
+    """Every dependency chain from `start` that follows kind == "workspace" edges.
+
+    Each chain is a list of member names beginning with `start`.
+    """
+    chains = []
+    seen = {start}
+    stack = [[start]]
+    while stack:
+        chain = stack.pop()
+        for dep in members.get(chain[-1], []):
+            if dep["kind"] != "workspace":
+                continue
+            extended = chain + [dep["name"]]
+            chains.append(extended)
+            if dep["name"] not in seen:
+                seen.add(dep["name"])
+                stack.append(extended)
+    return chains
+
+
+def chain_violations(headless, chain):
+    """Rule violations for one chain, as (chain, reason) pairs."""
+    out = []
+    if chain[0] in headless and forbidden(chain[-1]):
+        out.append((chain, "forbidden_dependency"))
+    if chain[0] == "engine" and len(chain) == 2:
+        out.append((chain, "engine_workspace_dependency"))
+    if "browser.desktop" in chain[1:]:
+        out.append((chain, "forbidden_dependency"))
+    return out
+
+
+def find_violations(graph, fetched_chains):
+    """All violations as chains: workspace-walk chains plus fetched-dep chains."""
+    members = {m["name"]: m.get("deps", []) for m in graph["members"]}
+    headless = [name for name in members if name not in NON_HEADLESS]
+
+    chains = []
+    for start in members:
+        chains.extend(walk_workspace_chains(members, start))
+    chains.extend(fetched_chains)
+
+    violations = []
+    lines = set()
+    for chain in chains:
+        for bad_chain, reason in chain_violations(headless, chain):
+            line = f"depgraph: {reason}: " + " -> ".join(bad_chain)
+            if line not in lines:
+                lines.add(line)
+                violations.append((bad_chain, reason, line))
+    return violations, members
+
+
+def fetched_names(root):
+    lock = Path(root) / "package.lock"
+    try:
+        text = lock.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return []
+    seen = set()
+    names = []
+    for name in LOCK_NAME_RE.findall(text):
+        if name not in seen:
+            seen.add(name)
+            names.append(name)
+    return names
+
+
+def fetched_chains(root, compiler):
+    """Dependency chains reported by `blood pkg why` for every locked name.
+
+    Each chain is a list of package names whose first element is a workspace
+    member. Names the compiler cannot resolve are skipped.
+    """
+    chains = []
+    for name in fetched_names(root):
+        result = common.run_child([compiler, "pkg", "why", name, "--json"], cwd=root)
+        if result.returncode != 0:
+            continue
+        try:
+            data = json.loads(result.stdout.decode("utf-8", "replace"))
+        except (ValueError, UnicodeDecodeError):
+            continue
+        for chain in data.get("chains", []):
+            nodes = chain.get("nodes", [])
+            if nodes:
+                chains.append(nodes)
+    return chains
+
+
+def run_check(out_path, root=None):
+    root = Path(root) if root else common.ROOT
+    compiler = common.compiler_path()
+    result = common.run_child([compiler, "pkg", "graph", "--json"], cwd=root)
+    if result.returncode != 0:
+        print(
+            f"depgraph: compiler_failed: blood pkg graph exited with status {result.returncode}",
+            file=sys.stderr,
+        )
+        return 2
+    try:
+        graph = json.loads(result.stdout.decode("utf-8", "replace"))
+        member_names = [m["name"] for m in graph["members"]]
+    except (KeyError, TypeError, ValueError, UnicodeDecodeError):
+        print("depgraph: compiler_failed: blood pkg graph produced unreadable output", file=sys.stderr)
+        return 2
+
+    violations, members = find_violations(graph, fetched_chains(root, compiler))
+    if violations:
+        for _, _, line in violations:
+            print(line, file=sys.stderr)
+        return 1
+
+    cases = [
+        {
+            "id": f"graph-{name}",
+            "requirement": "E00-REQ-04",
+            "expected": "no forbidden dependency on the headless path",
+            "observed": members[name],
+            "outcome": "passed",
+        }
+        for name in member_names
+    ]
+    common.write_report(
+        out_path, "depgraph", "passed", cases, root=str(root), graph=members
+    )
+    return 0
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog="depgraph.py", description=__doc__)
+    sub = parser.add_subparsers(dest="command", required=True)
+    check = sub.add_parser("check", help="reject UI packages on the headless path")
+    check.add_argument("--root", help="workspace directory (default the repository root)")
+    check.add_argument("--out", help="report path (default out/depgraph.json)")
+    args = parser.parse_args(argv)
+    out_path = Path(args.out) if args.out else common.ROOT / "out" / "depgraph.json"
+    return run_check(out_path, root=Path(args.root) if args.root else None)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

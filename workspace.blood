@@ -1,0 +1,5 @@
+/// The Blood Browser workspace: one engine, several clients (E00-S2).
+Workspace {
+    members: ["engine", "browser/headless", "browser/desktop", "bloodwright", "probe"]
+    toolchain: "0.0.30"
+}

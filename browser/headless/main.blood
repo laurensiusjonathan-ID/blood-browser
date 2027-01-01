@@ -1,0 +1,27 @@
+/// Headless CLI client: dumps the engine pattern as text (E00-S2).
+namespace browser.headless
+
+/// Renders a frame as "WxH\nr0c0 r0c1\nr1c0 r1c1\n" from Frame.pixel alone.
+priv fn dump(f: engine.Frame) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str("${f.width}x${f.height}\n")
+    for y in 0..f.height {
+        for x in 0..f.width {
+            if x > 0 { out.push_str(" ") }
+            out.push_hex(engine.Frame.pixel(f, x, y).to_u64(), 8, std.enc.Case.Lower)
+        }
+        out.push_str("\n")
+    }
+    out
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, engine.FrameError } {
+    let a = std.os.args()
+    if a.len() != 1 || a[0] != "--dump-pattern" {
+        std.sys.Stdio.eprintln("usage: browser.headless --dump-pattern")
+        return 2
+    }
+    let f = engine.pattern()?
+    std.sys.Stdio.write_out(dump(f).view_of())?
+    0
+}

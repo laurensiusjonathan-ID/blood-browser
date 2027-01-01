@@ -1,0 +1,7 @@
+/// Headless CLI client package: an engine consumer with no UI (E00-S2).
+Package {
+    name: "browser.headless"
+    entry: "browser.headless.main"
+    caps: [.Stdio, .Env]
+    deps: [Dep { name: "engine" }]
+}

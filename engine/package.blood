@@ -1,0 +1,5 @@
+/// The CPU document engine: frames, patterns, compositing. No UI, no I/O.
+Package {
+    name: "engine"
+    caps: []
+}

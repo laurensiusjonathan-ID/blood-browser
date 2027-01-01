@@ -27,74 +27,23 @@ import time
 import urllib.request
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent
-PIN_PATH = ROOT / "toolchain" / "blood.json"
-TOOLCHAIN_DIR = ROOT / ".toolchain"
+from common import (
+    CHILD_TIMEOUT_S,
+    ROOT,
+    TOOLCHAIN_DIR,
+    compiler_path,
+    die,
+    git_revision,
+    load_pin,
+    platform_info,
+    run_child,
+    sha256_file,
+)
+
 PROBE_DIR = ROOT / "probe"
 
 VERSION_RE = re.compile(r"^blood (\d+\.\d+\.\d+)\b")
 EXPECTED_OUTPUT = b"blood-probe 1\nchecksum 2426689733\n"
-CHILD_ENV_KEYS = (
-    "PATH",
-    "HOME",
-    "TMPDIR",
-    "LANG",
-    "BLOOD_CC",
-    "BLOOD_CPU",
-    "SDKROOT",
-    "DEVELOPER_DIR",
-    "XDG_CACHE_HOME",
-)
-CHILD_TIMEOUT_S = 600
-
-
-def die(code, message):
-    print(f"toolchain: {message}", file=sys.stderr)
-    sys.exit(code)
-
-
-def load_pin(override=None):
-    path = Path(override) if override else PIN_PATH
-    try:
-        with open(path, "rb") as f:
-            pin = json.load(f)
-        version = pin["version"]
-        archives = pin["archives"]
-        if not re.fullmatch(r"\d+\.\d+\.\d+", version):
-            raise ValueError("bad version")
-        for entry in archives.values():
-            entry["url"] = str(entry["url"])
-            entry["sha256"] = str(entry["sha256"]).lower()
-            if not re.fullmatch(r"[0-9a-f]{64}", entry["sha256"]):
-                raise ValueError("bad sha256")
-    except (OSError, ValueError, KeyError, TypeError):
-        die(1, f"pin_unreadable: {path}")
-    return pin
-
-
-def sha256_file(path):
-    h = hashlib.sha256()
-    with open(path, "rb") as f:
-        for chunk in iter(lambda: f.read(1 << 20), b""):
-            h.update(chunk)
-    return h.hexdigest()
-
-
-def child_env(extra=None):
-    env = {key: os.environ[key] for key in CHILD_ENV_KEYS if key in os.environ}
-    if extra:
-        env.update(extra)
-    return env
-
-
-def run_child(argv, cwd, extra_env=None):
-    return subprocess.run(
-        [str(a) for a in argv],
-        cwd=str(cwd),
-        env=child_env(extra_env),
-        capture_output=True,
-        timeout=CHILD_TIMEOUT_S,
-    )
 
 
 def platform_key():
@@ -187,27 +136,8 @@ def cmd_install(args):
 
 
 def cmd_path(args):
-    pin = load_pin(args.pin)
-    compiler = TOOLCHAIN_DIR / pin["version"] / "blood"
-    if not compiler.is_file() or not os.access(compiler, os.X_OK):
-        die(3, f"compiler_missing: expected Blood {pin['version']}; run tools/toolchain.py install")
-    print(compiler)
+    print(compiler_path(args.pin))
     return 0
-
-
-def git_revision():
-    try:
-        result = subprocess.run(
-            ["git", "rev-parse", "HEAD"],
-            cwd=str(ROOT),
-            env=child_env(),
-            capture_output=True,
-            timeout=30,
-        )
-        value = result.stdout.decode("ascii", "replace").strip()
-        return value if re.fullmatch(r"[0-9a-f]{40}", value) else "unknown"
-    except (OSError, subprocess.SubprocessError):
-        return "unknown"
 
 
 def probe_run(compiler, index):
@@ -285,11 +215,7 @@ def cmd_probe(args):
         "check": "toolchain",
         "outcome": "passed",
         "revision": git_revision(),
-        "platform": {
-            "os": platform.system().lower(),
-            "arch": platform.machine(),
-            "os_version": platform.mac_ver()[0] or platform.release(),
-        },
+        "platform": platform_info(),
         "compiler": {
             "version": pin["version"],
             "banner": banner,

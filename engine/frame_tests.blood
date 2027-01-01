@@ -1,0 +1,33 @@
+/// Tests for engine.frame and engine.pattern (E00-S2).
+namespace engine
+
+test "check rejects empty, oversized, bad-stride and short frames" {
+    assert (try Frame.check(0, 2, 8, 16)) is .Err(.Empty)
+    assert (try Frame.check(2, 0, 8, 16)) is .Err(.Empty)
+    assert (try Frame.check(MAX_SIDE + 1, 2, 8, 16)) is .Err(.TooLarge)
+    assert (try Frame.check(2, MAX_SIDE + 1, 8, 16)) is .Err(.TooLarge)
+    assert (try Frame.check(2, 2, 7, 100)) is .Err(.BadStride)
+    assert (try Frame.check(2, 2, 8, 15)) is .Err(.ShortBuffer)
+    assert (try Frame.check(2, 2, 8, 0)) is .Err(.ShortBuffer)
+}
+
+test "check accepts a padded stride and the exact minimum length" {
+    Frame.check(2, 2, 12, 28)?
+    Frame.check(2, 2, 8, 16)?
+    Frame.check(1, 1, 4, 4)?
+}
+
+test "check rejects a u64-max stride instead of overflowing" {
+    assert (try Frame.check(2, 2, std.u64.MAX, 100)) is .Err(.ShortBuffer)
+    assert (try Frame.check(16384, 16384, std.u64.MAX, 16)) is .Err(.ShortBuffer)
+}
+
+test "pattern has the four reference colors in row order" {
+    let f = pattern()?
+    assert f.width == 2
+    assert f.height == 2
+    assert Frame.pixel(f, 0, 0) == 0xFF0000FFu32
+    assert Frame.pixel(f, 1, 0) == 0x00FF00FFu32
+    assert Frame.pixel(f, 0, 1) == 0x0000FFFFu32
+    assert Frame.pixel(f, 1, 1) == 0xFFFFFFFFu32
+}

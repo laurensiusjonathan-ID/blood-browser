@@ -1,0 +1,166 @@
+"""Unit tests for tools/depgraph.py (E00-S2).
+
+Each test builds a temporary workspace with local stand-in packages only, so
+nothing touches the network. Tests skip when the pinned compiler is absent.
+"""
+
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "tools"))
+
+import common  # noqa: E402
+
+DEPGRAPH = ROOT / "tools" / "depgraph.py"
+
+
+def manifest(name, deps=(), entry=None):
+    lines = ["Package {", f'    name: "{name}"']
+    if entry:
+        lines.append(f'    entry: "{entry}"')
+    lines.append("    caps: []")
+    if deps:
+        declared = " ".join(f'Dep {{ name: "{dep}" }}' for dep in deps)
+        lines.append(f"    deps: [{declared}]")
+    lines.append("}")
+    return "\n".join(lines) + "\n"
+
+
+class DepgraphTestCase(unittest.TestCase):
+    def setUp(self):
+        if not common.compiler_path().is_file():
+            self.skipTest("pinned compiler not installed; run tools/toolchain.py install")
+
+    def make_workspace(self, members, broken=None):
+        """members: {package_name: (deps, entry)}; broken: a member whose
+        package.blood is replaced with invalid syntax."""
+        base = Path(tempfile.mkdtemp(prefix="depgraph-test-"))
+        self.addCleanup(shutil.rmtree, base, True)
+        root = base / "ws"
+        root.mkdir()
+        dirs = []
+        for name, (deps, entry) in members.items():
+            member = root / name.replace(".", "_")
+            member.mkdir()
+            text = manifest(name, deps, entry)
+            if broken == name:
+                text = "Package { name: broken\n"
+            (member / "package.blood").write_text(text)
+            dirs.append(member.name)
+        (root / "workspace.blood").write_text(
+            "Workspace { members: [" + ", ".join(f'"{d}"' for d in dirs) + "] }\n"
+        )
+        return root
+
+    def run_check(self, root):
+        return subprocess.run(
+            [
+                sys.executable,
+                str(DEPGRAPH),
+                "check",
+                "--root",
+                str(root),
+                "--out",
+                str(root.parent / "report.json"),
+            ],
+            cwd=str(ROOT),
+            env=common.child_env(),
+            capture_output=True,
+            timeout=120,
+        )
+
+    def test_direct_ui_dependency_is_rejected(self):
+        root = self.make_workspace(
+            {
+                "browser.headless": (["ui"], "browser.headless.main"),
+                "ui": ([], None),
+                "engine": ([], None),
+            }
+        )
+        result = self.run_check(root)
+        self.assertEqual(result.returncode, 1)
+        stderr = result.stderr.decode("utf-8", "replace")
+        self.assertIn("depgraph: forbidden_dependency: browser.headless -> ui", stderr)
+        self.assertFalse((root.parent / "report.json").exists(), "a violation writes no report")
+
+    def test_transitive_ui_dependency_is_rejected_with_the_chain(self):
+        root = self.make_workspace(
+            {
+                "browser.headless": (["helper"], "browser.headless.main"),
+                "helper": (["ui.app"], None),
+                "ui.app": ([], None),
+                "engine": ([], None),
+            }
+        )
+        result = self.run_check(root)
+        self.assertEqual(result.returncode, 1)
+        stderr = result.stderr.decode("utf-8", "replace")
+        self.assertIn(
+            "depgraph: forbidden_dependency: browser.headless -> helper -> ui.app", stderr
+        )
+
+    def test_clean_graph_passes_and_writes_the_graph_report(self):
+        import json
+
+        root = self.make_workspace(
+            {
+                "browser.headless": (["engine"], "browser.headless.main"),
+                "browser.desktop": (["engine"], "browser.desktop.main"),
+                "engine": ([], None),
+                "bloodwright": ([], None),
+                "probe": ([], None),
+            }
+        )
+        result = self.run_check(root)
+        self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace"))
+        self.assertEqual(result.stderr, b"")
+        report = json.loads((root.parent / "report.json").read_text())
+        self.assertEqual(report["schema"], 1)
+        self.assertEqual(report["check"], "depgraph")
+        self.assertEqual(report["outcome"], "passed")
+        self.assertEqual(
+            sorted(report["graph"]),
+            ["bloodwright", "browser.desktop", "browser.headless", "engine", "probe"],
+        )
+
+    def test_desktop_ui_dependency_is_allowed(self):
+        root = self.make_workspace(
+            {
+                "browser.desktop": (["ui"], "browser.desktop.main"),
+                "browser.headless": (["engine"], "browser.headless.main"),
+                "ui": ([], None),
+                "engine": ([], None),
+            }
+        )
+        result = self.run_check(root)
+        self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace"))
+        self.assertEqual(result.stderr, b"")
+
+    def test_engine_must_not_depend_on_a_workspace_member(self):
+        root = self.make_workspace(
+            {
+                "engine": (["helper"], None),
+                "helper": ([], None),
+            }
+        )
+        result = self.run_check(root)
+        self.assertEqual(result.returncode, 1)
+        stderr = result.stderr.decode("utf-8", "replace")
+        self.assertIn("depgraph: engine_workspace_dependency: engine -> helper", stderr)
+
+    def test_compiler_failure_exits_2_with_the_status_only(self):
+        root = self.make_workspace({"engine": ([], None)}, broken="engine")
+        result = self.run_check(root)
+        self.assertEqual(result.returncode, 2)
+        stderr = result.stderr.decode("utf-8", "replace")
+        self.assertIn("depgraph: compiler_failed", stderr)
+        self.assertIn("status 1", stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

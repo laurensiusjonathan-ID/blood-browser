@@ -1,0 +1,27 @@
+/// The synthetic reference pattern every client reproduces (E00-S2).
+///
+/// Row 0 is red, green; row 1 is blue, white. The independent reference lives in
+/// `tests/fixtures/pattern/reference.json`, which is never generated from this code.
+namespace engine
+
+/// The 2x2 reference pattern.
+pub fn pattern() -> Frame fails { FrameError } {
+    let pixels: Vec<u8> = Vec.new()
+    pixels.push(255)
+    pixels.push(0)
+    pixels.push(0)
+    pixels.push(255)
+    pixels.push(0)
+    pixels.push(255)
+    pixels.push(0)
+    pixels.push(255)
+    pixels.push(0)
+    pixels.push(0)
+    pixels.push(255)
+    pixels.push(255)
+    pixels.push(255)
+    pixels.push(255)
+    pixels.push(255)
+    pixels.push(255)
+    Frame.new(2, 2, 8, move pixels)?
+}

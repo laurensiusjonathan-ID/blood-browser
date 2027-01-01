@@ -1,0 +1,7 @@
+/// Desktop client package: an engine consumer; the only future ui* dependent (E00-S2).
+Package {
+    name: "browser.desktop"
+    entry: "browser.desktop.main"
+    caps: [.Stdio, .Env]
+    deps: [Dep { name: "engine" }]
+}
