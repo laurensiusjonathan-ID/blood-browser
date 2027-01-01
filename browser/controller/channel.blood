@@ -226,7 +226,7 @@ pub fn Channel.begin(mut channel: Channel, op: u8, payload: [u8]) -> u64
 
 /// Writes what the pipe takes at once, so the child can start before `wait`. A
 /// broken pipe is left for `wait` to report.
-priv fn Channel.send_now(mut channel: Channel) needs { std.sys.Process, ControllerSys } {
+priv fn Channel.send_now(mut channel: Channel) needs { std.sys.Process, std.sys.Clock, ControllerSys } {
     let taken = std.mem.replace(mut channel.child, .None)
     let .Some(child) = move taken else { return }
     let _ = channel.flush(mut child) ?? 0
@@ -288,7 +288,7 @@ pub fn Channel.call(mut channel: Channel, op: u8, payload: [u8], deadline_ns: u6
 
 /// Returns a borrowed-out child to the channel. The slot is empty at that point;
 /// a second child there would be killed, never dropped.
-priv fn Channel.put_back(mut channel: Channel, move child: std.sys.IoChild) needs { std.sys.Process, ControllerSys } {
+priv fn Channel.put_back(mut channel: Channel, move child: std.sys.IoChild) needs { std.sys.Process, std.sys.Clock, ControllerSys } {
     let old = move channel.child
     channel.child = .Some(move child)
     if move old is .Some(extra) {
@@ -552,7 +552,7 @@ priv fn Channel.decide(mut channel: Channel, op: u8, payload: [u8], cancelled: b
 
 /// Kills the process group, reaps, and logs lengths and known codes only.
 priv fn Channel.reap(mut channel: Channel, move child: std.sys.IoChild, fault: Fault)
-    needs { std.sys.Process, std.sys.Stdio, ControllerSys }
+    needs { std.sys.Process, std.sys.Clock, std.sys.Stdio, ControllerSys }
 {
     // A child that closed its pipes may be exiting: give it a moment to say how.
     if fault is .Closed | .Truncated { channel.note_exit(mut child, EXIT_WAIT_NS) }
@@ -579,7 +579,7 @@ priv fn Channel.note_exit(mut channel: Channel, mut child: std.sys.IoChild, wait
 /// The last step for every child. A tracer can keep a dead child from being reaped; that
 /// is logged and reported, never waited for.
 priv fn Channel.finish(mut channel: Channel, move child: std.sys.IoChild)
-    needs { std.sys.Process, std.sys.Stdio, ControllerSys }
+    needs { std.sys.Process, std.sys.Clock, std.sys.Stdio, ControllerSys }
 {
     if !end_child(move child, channel.child_pid) {
         channel.exit = "unreaped"
@@ -597,7 +597,7 @@ priv fn Channel.log_end(channel: Channel, reason: str) needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("controller: child ended reason=$reason stderr_bytes=${channel.stderr_len} codes=[${codes.trim()}]")
 }
 
-priv fn Channel.end(mut channel: Channel, fault: Fault) needs { std.sys.Process, std.sys.Stdio, ControllerSys } {
+priv fn Channel.end(mut channel: Channel, fault: Fault) needs { std.sys.Process, std.sys.Clock, std.sys.Stdio, ControllerSys } {
     let taken = std.mem.replace(mut channel.child, .None)
     if move taken is .Some(child) { channel.reap(move child, fault) }
 }
@@ -615,7 +615,7 @@ pub struct Summary {
     pub decisions: Vec<Decision>,
 }
 
-priv fn Channel.shutdown(mut channel: Channel) needs { std.sys.Process, std.sys.Stdio, ControllerSys } {
+priv fn Channel.shutdown(mut channel: Channel) needs { std.sys.Process, std.sys.Clock, std.sys.Stdio, ControllerSys } {
     let taken = std.mem.replace(mut channel.child, .None)
     let .Some(child) = move taken else { return }
     std.sys.IoChild.close_stdin(mut child)
@@ -627,7 +627,7 @@ priv fn Channel.shutdown(mut channel: Channel) needs { std.sys.Process, std.sys.
 
 /// Closes stdin, waits briefly for the child to leave, then kills what is left of its
 /// process group and reaps. Every channel ends here, including a failed one.
-pub fn Channel.close(move channel: Channel) -> Summary needs { std.sys.Process, std.sys.Stdio, ControllerSys } {
+pub fn Channel.close(move channel: Channel) -> Summary needs { std.sys.Process, std.sys.Clock, std.sys.Stdio, ControllerSys } {
     let owned = move channel
     owned.shutdown()
     let Channel { child, effects, discarded, stderr_len, exit, decisions, .. } = move owned

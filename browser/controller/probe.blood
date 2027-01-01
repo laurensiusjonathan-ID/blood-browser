@@ -217,7 +217,7 @@ priv fn end_case(mut out: Event) needs { std.sys.Fs, std.sys.Stdio } {
 }
 
 /// Closes the channel and moves what it recorded into the case's last line.
-priv fn take_summary(move channel: browser.controller.Channel, mut out: Event) needs { std.sys.Process, std.sys.Stdio, browser.controller.ControllerSys } {
+priv fn take_summary(move channel: browser.controller.Channel, mut out: Event) needs { std.sys.Process, std.sys.Clock, std.sys.Stdio, browser.controller.ControllerSys } {
     let summary = channel.close()
     out.effects += summary.effects
     out.discarded += summary.discarded

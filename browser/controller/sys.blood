@@ -19,6 +19,8 @@ pub extern service ControllerSys {
     @target(os = "macos")
     fn fcntl(fd: i32, cmd: i32, ...arg: i32) -> i32 = "fcntl";
     @target(os = "macos")
+    fn ptrace(request: i32, pid: i32, addr: u64, data: i32) -> i32 = "ptrace";
+    @target(os = "macos")
     fn getdtablesize() -> i32 = "getdtablesize";
 }
 
@@ -27,8 +29,9 @@ const CLOSE_RANGE_CLOEXEC: u32 = 4
 const F_SETFD: i32 = 2
 const SIGKILL: i32 = 9
 const FD_CLOEXEC: i32 = 1
-/// How long a killed child may take to become reapable, in steps of a millisecond.
-const REAP_STEPS: u32 = 500
+const PT_KILL: i32 = 8
+/// How long a killed child may take to become reapable.
+const REAP_NS: u64 = 500000000
 
 /// Marks every descriptor above stderr close-on-exec, so a child gets only its three
 /// pipes even when this process was handed a descriptor without that flag.
@@ -57,7 +60,7 @@ priv fn seal_descriptors() needs { ControllerSys } fails { Fault } {
 ///   as long as another process traces it.
 /// - It does nothing once std saw the child stop under `ptrace`, which std takes for
 ///   its end.
-priv fn end_child(move child: std.sys.IoChild, pid: u32) -> bool needs { std.sys.Process, ControllerSys } {
+priv fn end_child(move child: std.sys.IoChild, pid: u32) -> bool needs { std.sys.Process, std.sys.Clock, ControllerSys } {
     let gone = pid == 0 || kill_and_reap(pid.to_i32())
     if std.sys.IoChild.pid(child) == 0 {
         // std reaped it: this only kills what is left of its group, and waits for nothing.
@@ -74,9 +77,10 @@ priv fn end_child(move child: std.sys.IoChild, pid: u32) -> bool needs { std.sys
     gone
 }
 
-priv fn kill_and_reap(pid: i32) -> bool needs { ControllerSys } {
+priv fn kill_and_reap(pid: i32) -> bool needs { std.sys.Clock, ControllerSys } {
     let look = std.sys.WEXITED | std.sys.WNOWAIT | std.sys.WNOHANG
-    for _ in 0..REAP_STEPS {
+    let timer = std.time.Timer.start()
+    while std.time.Timer.elapsed_ns(timer) < REAP_NS {
         // A look that does not reap. It fails once `pid` is not our unreaped child, so the
         // id is never signalled after it could have been reused.
         let info = std.sys.WaitSigInfo.zero()
@@ -96,6 +100,11 @@ priv fn kill_and_reap(pid: i32) -> bool needs { ControllerSys } {
             if reaped == pid { return true }
         } else {
             let _ = ControllerSys.kill(pid, SIGKILL)
+            if std.os.target() is .MacOs {
+                // There a child stopped under `ptrace` ignores SIGKILL. A child that asked
+                // to be traced is traced by us, so this ends it; otherwise it just fails.
+                let _ = ControllerSys.ptrace(PT_KILL, pid, 0, 0)
+            }
         }
         let _ = ControllerSys.usleep(1000)
     }
