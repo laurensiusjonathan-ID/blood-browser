@@ -1,0 +1,11 @@
+# Jawaban sementara `bmad setup`; dihapus setelah setup selesai.
+.bmad-help-setup-modules.toml
+
+# BMad skills, config and planning output (local only).
+# Restore skills with: npx skills install --frozen-lockfile
+/.agents/
+/.claude/*
+/.zcode/
+/_bmad/
+/_bmad-output/
+/_bmad-bkp/

@@ -1,0 +1,7 @@
+{
+  "start": "index.html",
+  "title": "Panduan Atlas",
+  "link": "Instalasi",
+  "destination": "instalasi.html",
+  "firstCommand": "atlas init peta-pertama"
+}
