@@ -6,8 +6,10 @@ itself. The probe's classification of flipped rows, swapped channels and
 wrong alpha is tested against the hand written fixtures.
 """
 
+import shlex
 import struct
 import sys
+import tempfile
 import unittest
 import zlib
 from pathlib import Path
@@ -16,7 +18,16 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tools"))
 
 import pngread  # noqa: E402
-from png_probe import ALPHA, REFERENCE, compare_pixels, decode_and_compare, load_fixture  # noqa: E402
+from png_probe import (  # noqa: E402
+    ALPHA,
+    REFERENCE,
+    compare_pixels,
+    decode_and_compare,
+    file_case,
+    is_network_line,
+    load_fixture,
+    minimal_env,
+)
 
 SIGNATURE = bytes([137, 80, 78, 71, 13, 10, 26, 10])
 
@@ -185,6 +196,54 @@ class CompareTestCase(unittest.TestCase):
         problems = decode_and_compare(b"garbage", self.reference, "t")
         self.assertEqual(len(problems), 1)
         self.assertEqual(problems[0]["kind"], "decode")
+
+
+class NetworkLineTestCase(unittest.TestCase):
+    def test_counts_network_syscalls_including_socketpair_family(self):
+        for line in [
+            "1234  socket(AF_UNIX, SOCK_STREAM, 0) = 3",
+            "1234  socketpair(AF_UNIX, SOCK_STREAM, 0, [3, 4]) = 0",
+            "1234  getsockname(3, {sa_family=AF_UNIX}, [110->2]) = 2",
+            "1234  setsockopt(3, SOL_SOCKET, SO_SNDBUF, [8192], 4) = 0",
+            "1234  connect(3, {sa_family=AF_INET, ...}, 16) = 0",
+            "<... socket resumed>) = 3",
+        ]:
+            self.assertTrue(is_network_line(line), line)
+
+    def test_ignores_control_and_signal_lines(self):
+        for line in [
+            "+++ exited with 0 +++",
+            "1234  +++ killed by SIGKILL +++",
+            "--- SIGCHLD {si_signo=SIGCHLD, si_code=CLD_EXITED} ---",
+            "1234  --- SIGCHLD {si_signo=SIGCHLD, si_code=CLD_EXITED} ---",
+            "strace: Process 1234 attached",
+        ]:
+            self.assertFalse(is_network_line(line), line)
+
+
+class FileCaseTestCase(unittest.TestCase):
+    def test_missing_target_after_exit_zero_is_a_problem(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake = Path(tmp) / "fake-headless"
+            fake.write_text("#!/bin/sh\nexit 0\n")
+            fake.chmod(0o755)
+            cases = []
+            ok, _ = file_case(fake, minimal_env(), ALPHA, "fake-file-case", cases)
+            self.assertFalse(ok)
+            self.assertEqual(cases[0]["outcome"], "failed")
+            self.assertIn("missing", cases[0]["observed"])
+
+    def test_real_cli_still_passes_file_case(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            png_path = Path(tmp) / "alpha.png"
+            png_path.write_bytes(build_png(2, 2, fixture_rows(load_fixture(ALPHA))))
+            fake = Path(tmp) / "fake-headless-writer"
+            fake.write_text(f"#!/bin/sh\ncat {shlex.quote(str(png_path))} > \"$2\"\n")
+            fake.chmod(0o755)
+            cases = []
+            ok, _ = file_case(fake, minimal_env(), ALPHA, "fake-writer-file-case", cases)
+            self.assertTrue(ok)
+            self.assertEqual(cases[0]["outcome"], "passed")
 
 
 if __name__ == "__main__":

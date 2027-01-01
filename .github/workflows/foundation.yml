@@ -39,13 +39,11 @@ jobs:
       - name: Run probe package tests
         working-directory: probe
         run: $(python3 ../tools/toolchain.py path) test
-      - name: Install strace (Linux)
+      - name: Install strace and GNU time (Linux)
         if: matrix.os == 'linux'
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends strace
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends strace time
       - name: Verify the workspace (check, lint, test, depgraph, pattern, png)
         run: python3 tools/verify.py --out out/${{ matrix.os }}
-      - name: Run the PNG probe
-        run: python3 tools/png_probe.py --out out/${{ matrix.os }}/png.json
       - name: Run all unit tests
         run: python3 -m unittest discover -s tests -v
       - name: Upload probe reports
