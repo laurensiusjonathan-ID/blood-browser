@@ -30,6 +30,8 @@ jobs:
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           persist-credentials: false
+          # Test the reviewed commit, so reports name a revision that exists on the branch.
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - name: Install pinned Blood toolchain
         run: python3 tools/toolchain.py install
       - name: Probe the Blood toolchain

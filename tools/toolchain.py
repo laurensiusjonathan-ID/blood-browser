@@ -113,6 +113,8 @@ def receipt_ok(target, pin, key):
     try:
         with open(receipt, "rb") as f:
             data = json.load(f)
+        if not isinstance(data, dict):
+            return False
         pinned = pin["archives"][key]
         return (
             data.get("version") == pin["version"]
@@ -245,7 +247,7 @@ def cmd_probe(args):
         pass
 
     if args.compiler:
-        compiler = Path(args.compiler)
+        compiler = Path(args.compiler).resolve()
     else:
         compiler = TOOLCHAIN_DIR / pin["version"] / "blood"
     if not compiler.is_file() or not os.access(compiler, os.X_OK):

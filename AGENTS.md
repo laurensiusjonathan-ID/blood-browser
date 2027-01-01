@@ -2,7 +2,7 @@
 
 # Blood Browser
 
-A browser written in Blood: one CPU document engine serving a native desktop app and a headless CLI, plus Bloodwright, the automation client for external agents. Targets are Linux x86-64 and macOS 15+ on Apple Silicon. Planning lives in `_bmad-output/`, which is local only; there is no product code until E00 lands.
+A browser written in Blood: one CPU document engine serving a native desktop app and a headless CLI, plus Bloodwright, the automation client for external agents. Targets are Linux x86-64 and macOS 15+ on Apple Silicon. Planning lives in `_bmad-output/`, which is local only; E00 is in progress and holds only synthetic probes.
 
 ## Policy
 
@@ -30,7 +30,8 @@ A browser written in Blood: one CPU document engine serving a native desktop app
 ## Running and verifying
 
 - List ready stories: `uv run _bmad/method/scripts/tickets.py --project-root "$PWD" next _bmad-output/initiative-blood-browser/tickets/<epic>`. Use the epic you are working on, now `epic-foundation` (E00). Epic order is in the `after` fields of `_bmad-output/initiative-blood-browser/tickets/tickets.toml`.
-- TODO (E00 S1): Blood v0.0.30 is a candidate, not a pin. Add the exact build, check and test commands once S1 passes on both platforms.
+- Blood is pinned to v0.0.30 in `toolchain/blood.json`, verified on Linux x86-64 and macOS 15 arm64. Install it with `python3 tools/toolchain.py install`. Then use the compiler from `python3 tools/toolchain.py path` for `blood check`, `blood lint`, `blood test` and `blood build`.
+- Prove the toolchain with `python3 tools/toolchain.py probe`. Run the Python tests with `python3 -m unittest discover -s tests -v`.
 - Blood is pre-alpha and breaks between releases. Check syntax and APIs against the docs for the version in use, not from memory.
 - Get macOS evidence from an Apple Silicon GitHub Actions runner. Report each OS separately as passed, failed or untested; a Linux pass says nothing about macOS.
 

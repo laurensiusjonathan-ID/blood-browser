@@ -123,6 +123,22 @@ class ToolchainTestCase(unittest.TestCase):
         self.assert_no_leak(result)
         self.assert_no_report()
 
+    def test_non_object_receipt_exits_5(self):
+        fake = write_fake_compiler(self.tmp, FAKE_VERSION_OK)
+        (self.tmp / "receipt.json").write_text("[]")
+        result = run_toolchain("probe", "--compiler", str(fake), "--out", str(self.report))
+        self.assertEqual(result.returncode, 5)
+        self.assertIn("integrity_unverified", result.stderr.decode("utf-8", "replace"))
+        self.assert_no_leak(result)
+        self.assert_no_report()
+
+    def test_probe_accepts_a_relative_compiler_path(self):
+        relative = Path(".toolchain") / "0.0.30" / "blood"
+        if not (ROOT / relative).is_file():
+            self.skipTest(".toolchain/0.0.30 is not installed; run tools/toolchain.py install")
+        result = run_toolchain("probe", "--compiler", str(relative), "--out", str(self.report))
+        self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace"))
+
     def test_install_checksum_mismatch_exits_5(self):
         key = platform_key()
         payload = self.tmp / "payload"
