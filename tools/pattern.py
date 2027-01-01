@@ -81,6 +81,8 @@ def compare(observed_text, reference):
 
 def problem_message(client, problem):
     kind = problem["kind"]
+    if kind == "exit":
+        return f"{client}: exit status: expected {problem['expected']}, observed {problem['observed']}"
     if kind == "size":
         return f"{client}: size mismatch: expected {problem['expected']}, observed {problem['observed']}"
     if kind == "rows":
@@ -100,6 +102,7 @@ def build_client(compiler, client, entry):
 
 
 def run_check(out_path):
+    Path(out_path).unlink(missing_ok=True)
     compiler = common.compiler_path()
     reference = load_reference()
     cases = []
@@ -139,6 +142,7 @@ def run_check(out_path):
                 "requirement": REQUIREMENT,
                 "expected": reference_text(reference),
                 "observed": observed,
+                "exit_status": run.returncode,
                 "outcome": "failed" if problems else "passed",
             }
         )
@@ -159,6 +163,7 @@ def main(argv=None):
     check = sub.add_parser("check", help="build both clients and compare their dumps with the reference")
     check.add_argument("--out", help="report path (default out/pattern.json)")
     args = parser.parse_args(argv)
+    common.exit_on_signals()
     out_path = Path(args.out) if args.out else common.ROOT / "out" / "pattern.json"
     return run_check(out_path)
 

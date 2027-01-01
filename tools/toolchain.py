@@ -2,14 +2,15 @@
 """Pinned, checksum-verified Blood toolchain installer and probe (E00-S1).
 
 Subcommands:
-  install [--pin FILE]  download, verify and unpack the pinned compiler
+  install [--pin FILE]  download, verify and unpack the pinned compiler; replaces
+                        an installation whose files no longer match its receipt
   path                  print the installed compiler path
   probe [--compiler P] [--out FILE]
                         verify the compiler and build/run probe/ twice
 
-Exit codes: 1 unexpected error, 2 unsupported platform, 3 compiler missing,
-4 version mismatch, 5 integrity/checksum failure, 6 build failure,
-7 probe output mismatch.
+Exit codes: 1 unexpected error, 2 unsupported platform, 3 compiler missing
+or not runnable, 4 version mismatch, 5 integrity/checksum failure, 6 build failure,
+7 probe binary or output mismatch.
 """
 
 import argparse
@@ -33,6 +34,7 @@ from common import (
     TOOLCHAIN_DIR,
     compiler_path,
     die,
+    exit_on_signals,
     git_revision,
     load_pin,
     platform_info,
@@ -56,6 +58,20 @@ def platform_key():
     die(2, f"unsupported_platform: {system} {machine}")
 
 
+def tree_sha256(target):
+    """One hash over every installed file's path and content, receipt excluded."""
+    h = hashlib.sha256()
+    for path in sorted(target.rglob("*")):
+        name = path.relative_to(target).as_posix()
+        if name == "receipt.json":
+            continue
+        if path.is_symlink():
+            h.update(f"link {name}\0{os.readlink(path)}\0".encode())
+        elif path.is_file():
+            h.update(f"file {name}\0{sha256_file(path)}\0".encode())
+    return h.hexdigest()
+
+
 def receipt_ok(target, pin, key):
     receipt = target / "receipt.json"
     blood = target / "blood"
@@ -73,6 +89,7 @@ def receipt_ok(target, pin, key):
             and blood.is_file()
             and os.access(blood, os.X_OK)
             and data.get("blood_sha256") == sha256_file(blood)
+            and data.get("tree_sha256") == tree_sha256(target)
         )
     except (OSError, ValueError):
         return False
@@ -126,6 +143,7 @@ def cmd_install(args):
             "url": entry["url"],
             "archive_sha256": entry["sha256"],
             "blood_sha256": sha256_file(blood),
+            "tree_sha256": tree_sha256(blood.parent),
         }
         (blood.parent / "receipt.json").write_text(json.dumps(receipt, indent=2) + "\n")
         os.rename(blood.parent, target)
@@ -169,12 +187,16 @@ def probe_run(compiler, index):
 
 
 def cmd_probe(args):
-    pin = load_pin()
+    # First, so that no failure below can leave an old "passed" report behind.
     out_path = Path(args.out) if args.out else ROOT / "out" / "toolchain.json"
     try:
         out_path.unlink()
-    except OSError:
+    except FileNotFoundError:
         pass
+    except OSError as e:
+        die(1, f"report_not_removable: {type(e).__name__}")
+    pin = load_pin()
+    key = platform_key()
 
     if args.compiler:
         compiler = Path(args.compiler).resolve()
@@ -183,7 +205,15 @@ def cmd_probe(args):
     if not compiler.is_file() or not os.access(compiler, os.X_OK):
         die(3, f"compiler_missing: expected Blood {pin['version']}; run tools/toolchain.py install")
 
-    version_out = run_child([compiler, "--version"], cwd=ROOT)
+    unverified = "integrity_unverified: the receipt does not match the pin and the installed files"
+    # The installed compiler must be proven intact before it runs at all. A path the
+    # caller chose is asked for its version first, to name a wrong version as such.
+    if not args.compiler and not receipt_ok(compiler.parent, pin, key):
+        die(5, f"{unverified}; run tools/toolchain.py install")
+    try:
+        version_out = run_child([compiler, "--version"], cwd=ROOT)
+    except OSError as e:
+        die(3, f"compiler_not_runnable: {type(e).__name__} (errno {e.errno})")
     text = version_out.stdout.decode("utf-8", "replace")
     banner = ""
     for line in text.splitlines():
@@ -195,9 +225,8 @@ def cmd_probe(args):
     if version_out.returncode != 0 or found != pin["version"]:
         die(4, f"compiler_version_mismatch: expected {pin['version']}, found {found}")
 
-    key = platform_key()
-    if compiler.name != "blood" or not receipt_ok(compiler.parent, pin, key):
-        die(5, "integrity_unverified: receipt does not match the pin and the compiler binary")
+    if args.compiler and (compiler.name != "blood" or not receipt_ok(compiler.parent, pin, key)):
+        die(5, unverified)
     receipt = json.loads((compiler.parent / "receipt.json").read_text())
 
     runs = []
@@ -209,6 +238,8 @@ def cmd_probe(args):
     identical = outputs[0] == outputs[1] == EXPECTED_OUTPUT
     if not identical:
         die(7, "output_mismatch: probe output does not match the expected bytes")
+    if runs[0]["binary_sha256"] != runs[1]["binary_sha256"]:
+        die(7, "binary_mismatch: two clean builds gave different binaries")
 
     report = {
         "schema": 1,
@@ -255,6 +286,7 @@ def main(argv=None):
     probe.set_defaults(func=cmd_probe)
 
     args = parser.parse_args(argv)
+    exit_on_signals()
     try:
         return args.func(args)
     except subprocess.TimeoutExpired:
