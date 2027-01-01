@@ -17,9 +17,9 @@ CLI_TIMEOUT_S = 10
 TOOL_TIMEOUT_S = 30
 BASE_ENV_KEYS = ("PATH", "HOME", "TMPDIR", "LANG")
 LINUX_LIBS = {"linux-vdso.so.1", "libc.so.6", "ld-linux-x86-64.so.2"}
-# The loader reads its index even for /usr/bin/true. Only this absolute
-# path is metadata. Neither ldd nor another directory may use this name.
-LOADER_CACHE = "/etc/ld.so.cache"
+# The loader looks for these two files even for /usr/bin/true. Only these
+# absolute paths are metadata, not the same names in another directory.
+LOADER_FILES = {"/etc/ld.so.cache", "/etc/ld.so.preload"}
 MAC_FRAMEWORKS = {"Foundation", "CoreFoundation", "Security"}
 NETWORK_CONTROL = "import socket; socket.socket(socket.AF_INET, socket.SOCK_STREAM).close()"
 DRI_CONTROL = """import os
@@ -192,11 +192,12 @@ def network_case(binary, env, cases, check_png, libs):
         record(cases, case_id, expected, observed, "passed" if ok else "failed")
 
 
-OPEN_CALL = re.compile(
-    r'\bopen(?:at2?)?\((?:(?:AT_FDCWD|-?\d+)(?:<(?P<dir>[^>]+)>)?,\s*)?'
+# Any traced call whose first argument, after an optional directory, is a path.
+PATH_CALL = re.compile(
+    r'\b\w+\((?:(?:AT_FDCWD|-?\d+)(?:<(?P<dir>[^>]+)>)?,\s*)?'
     r'"(?P<path>(?:[^"\\]|\\.)*)"'
 )
-OPEN_RESULT = re.compile(r"\)\s+=\s+(\d+)(?:<([^>]+)>)?")
+CALL_RESULT = re.compile(r"\)\s+=\s+(\d+)(?:<([^>]+)>)?")
 
 
 def normalized_path(path):
@@ -204,11 +205,11 @@ def normalized_path(path):
     return os.path.normpath("/" + path.lstrip("/"))
 
 
-def open_paths(lines):
+def traced_paths(lines):
     """Yield requested and kernel-resolved paths, including failed attempts."""
     pending = {}
     for line in lines:
-        # strace -f can split an open across two lines when a child runs.
+        # strace -f can split a call across two lines when a child runs.
         prefix, _, call = line.strip().partition(" ")
         if prefix.isdigit():
             if call.endswith("<unfinished ...>"):
@@ -216,36 +217,60 @@ def open_paths(lines):
                 continue
             if call.lstrip().startswith("<... ") and " resumed>" in call:
                 line = pending.pop(prefix, "") + call.split(" resumed>", 1)[1]
-        match = OPEN_CALL.search(line)
-        result = OPEN_RESULT.search(line)
+        match = PATH_CALL.search(line)
+        result = CALL_RESULT.search(line)
         if match:
-            name = match["path"]
-            path = os.path.join(match["dir"] or str(common.ROOT), name)
-            yield normalized_path(path), bool(result)
+            yield normalized_path(os.path.join(match["dir"] or str(common.ROOT), match["path"]))
         if result and result[2]:
-            yield normalized_path(result[2]), True
+            yield normalized_path(result[2])
 
 
 def file_hits(lines):
     dri, libraries = set(), set()
-    for path, opened in open_paths(lines):
+    for path in traced_paths(lines):
         if path == "/dev/dri" or path.startswith("/dev/dri/"):
             dri.add(path)
         name = Path(path).name
-        if opened and ".so" in name and name not in LINUX_LIBS and path != LOADER_CACHE:
+        if ".so" in name and name not in LINUX_LIBS and path not in LOADER_FILES:
             libraries.add(path)
     return sorted(dri), sorted(libraries)
 
 
+DYLD_LINE = re.compile(r"^dyld\[\d+\]: (?:<[^>]*> )?(/.*)$")
+
+
+def mac_runtime_case(binary, env, cases):
+    """dyld itself lists every image it loads, including later dlopen calls."""
+    expected = "dyld loads only the CLI and allowed libraries"
+    try:
+        code, _, err, _, _ = run_once(
+            [binary, "--probe-png", "-"], {**env, "DYLD_PRINT_LIBRARIES": "1"}
+        )
+    except subprocess.TimeoutExpired as exc:
+        record(cases, "runtime-libraries", expected, timeout_problem(exc), "failed")
+        return
+    loaded = [m[1] for m in map(DYLD_LINE.match, err.decode(errors="replace").splitlines()) if m]
+    own = os.path.realpath(binary)
+    libs = [path for path in loaded if os.path.realpath(path) != own]
+    hits = [path for path in libs if not allowed_mac(path)]
+    observed = {
+        "method": "DYLD_PRINT_LIBRARIES", "exit": code, "loaded": len(libs), "hits": hits[:20],
+        "limitation": "a failed attempt to load a library would not be seen",
+    }
+    record(cases, "runtime-libraries", expected, observed,
+           "passed" if code == 0 and libs and not hits else "failed")
+
+
 def dri_case(binary, env, cases):
-    expected = "no attempted open under /dev/dri"
+    expected = "no file call names a path under /dev/dri"
     if common.os_key() != "linux":
         record(cases, "no-dri-open", expected, "macOS has no /dev/dri", "not_applicable")
+        mac_runtime_case(binary, env, cases)
         return
     tracer = shutil.which("strace")
     checks = (
         ("no-dri-open", expected),
-        ("runtime-libraries", "only allowed shared objects opened"),
+        ("runtime-libraries", "no file call names another shared object, found or not"),
     )
     control = ("dri-trace-positive-control", "detect an open of dri relative to /dev")
     if not tracer:
@@ -253,7 +278,7 @@ def dri_case(binary, env, cases):
             record(cases, case_id, expectation, "strace not installed", "untested")
         return
 
-    leader = [tracer, "-f", "-y", "-e", "trace=open,openat,openat2", "-s", "4096"]
+    leader = [tracer, "-f", "-y", "-e", "trace=%file", "-s", "4096"]
     try:
         code, lines = trace_syscalls(leader, [binary, "--probe-png", "-"], env)
         dri, libraries = file_hits(lines)

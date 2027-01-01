@@ -11,6 +11,7 @@ import io
 import json
 import os
 import shlex
+import signal
 import struct
 import sys
 import tempfile
@@ -280,6 +281,50 @@ class RegressionTest(unittest.TestCase):
                 with self.assertRaises(pngread.PngError):
                     pngread.decode(data)
 
+    def test_extra_data_inside_a_well_formed_file_is_rejected(self):
+        ihdr = self.png[8:33]
+        pixels = zlib.decompress(self.png[41:-16])
+        other = chunk(b"IHDR", struct.pack(">IIBBBBB", 4, 1, 8, 6, 0, 0, 0))
+        for name, data in [
+            ("bytes after the stream", build_png(2, 2, self.rows, idat_override=zlib.compress(pixels) + b"x")),
+            ("missing stream trailer", build_png(2, 2, self.rows, idat_override=zlib.compress(pixels)[:-4])),
+            ("extra pixels", build_png(2, 2, self.rows, idat_override=zlib.compress(pixels + b"x"))),
+            ("second IHDR", self.png[:33] + other + self.png[33:]),
+            ("repeated IHDR", self.png[:33] + ihdr + self.png[33:]),
+            ("chunk before IHDR", self.png[:8] + chunk(b"tEXt", b"a\0b") + self.png[8:]),
+            ("unknown critical chunk", self.png[:33] + chunk(b"ABCD", b"") + self.png[33:]),
+        ]:
+            with self.subTest(name=name), self.assertRaises(pngread.PngError):
+                pngread.decode(data)
+        self.assertEqual(pngread.decode(self.png)[2], self.rows)
+
+    def test_exit_problem_keeps_the_cli_diagnostic(self):
+        path = self.root / "fake"
+        path.write_text("#!/bin/sh\necho 'headless: reason' >&2\nexit 3\n")
+        path.chmod(0o755)
+        cases = []
+        probe.timed_case(path, minimal_env(), (), REFERENCE, 1, "exit", cases)
+        probe.file_case(path, minimal_env(), REFERENCE, "file", cases)
+        for case in cases:
+            self.assertIn("headless: reason", str(case["observed"]))
+
+    def test_sigterm_during_the_probe_raises_so_the_cli_is_killed(self):
+        previous = {n: signal.getsignal(n) for n in (signal.SIGTERM, signal.SIGHUP)}
+        pid_file = self.root / "pid"
+        try:
+            def check(_path):
+                code = "import os,sys,time;open(sys.argv[1],'w').write(str(os.getpid()));" \
+                    "os.kill(os.getppid(),15);time.sleep(20)"
+                probe.run_once([sys.executable, "-c", code, pid_file], minimal_env())
+
+            with mock.patch.object(probe, "run_check", side_effect=check), self.assertRaises(SystemExit):
+                probe.main(["--out", str(self.report)])
+        finally:
+            for number, handler in previous.items():
+                signal.signal(number, handler)
+        with self.assertRaises(ProcessLookupError):
+            os.kill(int(pid_file.read_text()), 0)
+
     def test_transposed_reference_reports_both_candidates(self):
         data = build_png(2, 2, list(zip(*self.rows)))
         cases = []
@@ -301,6 +346,7 @@ class RegressionTest(unittest.TestCase):
             ("transpose", [[1, 4], [2, 5], [3, 6]]),
             ("rotate 90", [[4, 1], [5, 2], [6, 3]]),
             ("rotate 270", [[3, 6], [2, 5], [1, 4]]),
+            ("transpose along the other diagonal", [[6, 3], [5, 2], [4, 1]]),
         ]:
             with self.subTest(name=name):
                 rows = [[(i, 0, 0, 255) for i in row] for row in indices]
@@ -310,7 +356,7 @@ class RegressionTest(unittest.TestCase):
     def test_overall(self):
         for outcomes, expected in [
             ([], "failed"), (["passed", "not_applicable"], "passed"),
-            (["untested", "passed"], "untested"), (["untested", "failed"], "failed"),
+            (["not_applicable"], "untested"), (["untested", "passed"], "untested"), (["untested", "failed"], "failed"),
         ]:
             self.assertEqual(common.overall([{"outcome": o} for o in outcomes]), expected)
 
@@ -361,10 +407,12 @@ class RegressionTest(unittest.TestCase):
         alpha = build_png(2, 2, fixture_rows(load_fixture(ALPHA)))
         binary = self.fake(self.png)
         binary.write_text(f"""#!{sys.executable}
-import sys
+import os, sys
 from pathlib import Path
 if {fail}:
     sys.exit(1)
+if 'DYLD_PRINT_LIBRARIES' in os.environ:
+    print('dyld[7]: <AB-12> /usr/lib/libSystem.B.dylib', file=sys.stderr)
 target = sys.argv[2]
 data = {alpha!r} if 'alpha' in sys.argv else {self.png!r}
 if target == '-':
@@ -424,6 +472,7 @@ else:
         self.assertEqual((code, outcome), (0, "passed"))
         self.assertIn("works with the network denied", cases["no-network"]["expected"])
         self.assertIn("ignored attempt would not be seen", str(cases["no-network"]["observed"]))
+        self.assertIn("failed attempt to load", str(cases["runtime-libraries"]["observed"]))
 
 
 if __name__ == "__main__":

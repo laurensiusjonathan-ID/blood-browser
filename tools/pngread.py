@@ -66,6 +66,8 @@ def decode(data):
     idat = bytearray()
     seen_ihdr = False
     for ctype, body in _chunks(data):
+        if seen_ihdr == (ctype == "IHDR"):
+            raise PngError("IHDR must be the first chunk and appear once")
         if ctype == "IHDR":
             if len(body) != 13:
                 raise PngError("IHDR must be 13 bytes")
@@ -85,23 +87,24 @@ def decode(data):
             channels = CHANNELS[color]
             seen_ihdr = True
         elif ctype == "IDAT":
-            if not seen_ihdr:
-                raise PngError("IDAT before IHDR")
             idat += body
+        elif ctype[:1].isupper():
+            raise PngError(f"unsupported critical chunk {ctype!r}")
     if not seen_ihdr or width is None or channels is None:
         raise PngError("missing IHDR")
     if not idat:
         raise PngError("missing IDAT")
+    stride = width * channels
+    size = (stride + 1) * height
+    stream = zlib.decompressobj()
     try:
-        raw = zlib.decompress(bytes(idat))
+        raw = stream.decompress(bytes(idat), size + 1)
     except zlib.error as e:
         raise PngError(f"bad zlib stream: {e}") from None
-
-    stride = width * channels
-    if len(raw) != (stride + 1) * height:
-        raise PngError(
-            f"pixel data is {len(raw)} bytes, expected {(stride + 1) * height}"
-        )
+    if len(raw) != size:
+        raise PngError(f"pixel data is {len(raw)} bytes or more, expected {size}")
+    if not stream.eof or stream.unused_data:
+        raise PngError("IDAT holds an incomplete stream or extra bytes")
 
     rows = []
     prev = bytes(stride)

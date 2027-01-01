@@ -120,6 +120,20 @@ esac
         self.assertEqual(cases[0]["outcome"], "not_applicable")
         self.assertIn("macOS", cases[0]["observed"])
 
+    def test_macos_runtime_libraries_come_from_dyld(self):
+        system_lib = "dyld[7]: <AB-12> /usr/lib/libSystem.B.dylib"
+        appkit = "dyld[7]: <CD-34> /System/Library/Frameworks/AppKit.framework/Versions/C/AppKit"
+        for lines, outcome in [([system_lib], "passed"), ([system_lib, appkit], "failed"), ([], "failed")]:
+            with self.subTest(lines=lines):
+                own = f"dyld[7]: <EF-56> {self.root / 'fake'}"
+                body = 'test "$DYLD_PRINT_LIBRARIES" = 1 || exit 2\n'
+                body += "\n".join(f"echo {shlex.quote(line)} >&2" for line in [own, *lines])
+                cases = []
+                with mock.patch.object(common, "os_key", return_value="macos"):
+                    probe.dri_case(self.script("fake", body), {}, cases)
+                self.assertEqual(cases[1]["id"], "runtime-libraries")
+                self.assertEqual(cases[1]["outcome"], outcome)
+
     def trace(self, lines, control=DRI):
         cases = []
         with mock.patch("shutil.which", return_value="strace"), \
@@ -132,6 +146,8 @@ esac
                      'open("//dev/./dri/card0", O_RDONLY) = -1 ENOENT',
                      'openat2(4</dev>, "./dri/card0", {flags=O_RDONLY}, 24) = -1 EACCES',
                      'openat(AT_FDCWD</dev/dri>, "card1", O_RDWR) = -1 EPERM',
+                     'stat("/dev/dri/card0", 0x7ffd) = -1 ENOENT',
+                     'newfstatat(AT_FDCWD</tmp>, "/dev/dri/card0", 0x7ffd, 0) = -1 ENOENT',
                      'openat(AT_FDCWD, "/tmp/link", O_RDONLY) = 3</dev/dri/renderD128>']:
             with self.subTest(line=line):
                 cases, _ = self.trace([line])
@@ -143,6 +159,9 @@ esac
             ['open("/tmp/ld.so.cache", O_RDONLY) = 5'],
             ['open("/tmp/link", O_RDONLY) = 4</lib/libvulkan.so.1>'],
             ['openat(3</lib>, "libc.so.6.bak", O_RDONLY) = 3'],
+            ['open("/lib/libGL.so", O_RDONLY) = -1 ENOENT'],
+            ['openat(AT_FDCWD, "libwayland-absent.so.0", O_RDONLY) = -1 ENOENT'],
+            ['access("/lib/libvulkan.so.1", F_OK) = -1 ENOENT'],
             ['123 openat(3</lib>, "libEGL.so", O_RDONLY <unfinished ...>', '123 <... openat resumed>) = 3'],
         ]:
             with self.subTest(lines=lines):
@@ -150,13 +169,13 @@ esac
                 self.assertIn("runtime-libraries", cases)
                 self.assertEqual(cases["runtime-libraries"]["outcome"], "failed")
         cases, trace = self.trace([CLEAN, 'open("/etc/ld.so.cache", O_RDONLY) = 3</etc/ld.so.cache>',
-                                   'open("/lib/libGL.so", O_RDONLY) = -1 ENOENT',
+                                   'access("/etc/ld.so.preload", R_OK) = -1 ENOENT',
                                    'open("/dev/driver", O_RDONLY) = -1 ENOENT'])
         self.assertEqual({c["outcome"] for c in cases.values()}, {"passed"})
         self.assertEqual(trace.call_count, 2)
         run, control = trace.call_args_list
         self.assertEqual(run.args[0], control.args[0])
-        self.assertEqual(run.args[0][:5], ["strace", "-f", "-y", "-e", "trace=open,openat,openat2"])
+        self.assertEqual(run.args[0][:5], ["strace", "-f", "-y", "-e", "trace=%file"])
         self.assertIn("dir_fd", control.args[1][-1])
 
     def test_broken_positive_control_fails(self):

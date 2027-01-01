@@ -154,6 +154,8 @@ def orientation(want, got, same_size, swapped_size):
             return "rotate 90"
         if got == transposed[::-1]:
             return "rotate 270"
+        if got == [row[::-1] for row in transposed[::-1]]:
+            return "transpose along the other diagonal"
     return None
 
 
@@ -247,6 +249,11 @@ def build_release(compiler, cases):
     return True
 
 
+def exit_problem(code, err):
+    text = err.decode("utf-8", "replace").replace(str(common.ROOT), ".").strip()
+    return {"kind": "exit", "expected": 0, "observed": code, "stderr": text[:400]}
+
+
 def timed_case(binary, env, args, fixture_path, count, case_id, cases, *, memory=False, floor=None):
     """Check every PNG, retaining separate duration and peak memory samples."""
     requirement = "E00-REQ-13" if memory else "E00-REQ-10"
@@ -266,9 +273,9 @@ def timed_case(binary, env, args, fixture_path, count, case_id, cases, *, memory
                 result = run_measured(argv, env)
                 if result is None:
                     break
-                code, out, _, value = result
+                code, out, err, value = result
             else:
-                code, out, _, duration, _ = run_once(argv, env)
+                code, out, err, duration, _ = run_once(argv, env)
                 value = round(duration, 6)
         except subprocess.TimeoutExpired as exc:
             # Stop this series after a hang, but still exercise other cases.
@@ -276,7 +283,7 @@ def timed_case(binary, env, args, fixture_path, count, case_id, cases, *, memory
                             "problems": [timeout_problem(exc)]})
             break
         if code:
-            problems = [{"kind": "exit", "expected": 0, "observed": code}]
+            problems = [exit_problem(code, err)]
         else:
             problems = decode_and_compare(out, fixture_data, f"{case_id} run {i}")
         decoded = code == 0 and not any(p["kind"] == "decode" for p in problems)
@@ -302,7 +309,7 @@ def file_case(binary, env, fixture_path, case_id, cases):
     with tempfile.TemporaryDirectory() as tmp:
         target = Path(tmp) / "probe.png"
         try:
-            code, out, _, duration, _ = run_once(
+            code, out, err, duration, _ = run_once(
                 [binary, "--probe-png", target, "--sample", "alpha"], env
             )
         except subprocess.TimeoutExpired as exc:
@@ -310,9 +317,7 @@ def file_case(binary, env, fixture_path, case_id, cases):
             return False, {"duration_s": None}
         problems = []
         if code != 0:
-            problems.append(
-                {"kind": "exit", "expected": 0, "observed": code}
-            )
+            problems.append(exit_problem(code, err))
         if out:
             problems.append({"kind": "stdout", "expected": "empty", "observed": f"{len(out)} bytes"})
         entries = sorted(p.name for p in Path(tmp).iterdir())
@@ -574,6 +579,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(prog="png_probe.py", description=__doc__)
     parser.add_argument("--out", help="report path (default out/<os>/png.json)")
     args = parser.parse_args(argv)
+    common.exit_on_signals()
     out_path = Path(args.out) if args.out else common.ROOT / "out" / common.os_key() / "png.json"
     try:
         return run_check(out_path)

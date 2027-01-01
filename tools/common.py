@@ -152,7 +152,7 @@ def overall(cases):
     outcomes = {case["outcome"] for case in cases}
     if not outcomes or outcomes - {"passed", "untested", "not_applicable"}:
         return "failed"
-    return "untested" if "untested" in outcomes else "passed"
+    return "passed" if "passed" in outcomes and "untested" not in outcomes else "untested"
 
 
 def write_report(path, check, outcome, cases, **data):
