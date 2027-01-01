@@ -66,7 +66,7 @@ These need a human: releases and publishing, signing keys and secrets, force-pus
 ## Review
 
 - Every PR needs a review by a Claude agent in a fresh session that did not write the code. Give it the diff, the story and this file, and post its findings and the reviewed commit SHA on the PR.
-- Comment `@coderabbitai review` once when the PR is ready; CodeRabbit does not start on its own here. Request it again only after a substantial change.
+- Comment `@coderabbitai review` once when the PR is ready; CodeRabbit does not start on its own here. One completed review per PR is enough unless the PR changes an access boundary.
 - Fix each finding from either reviewer or rebut it with a concrete reason. After a substantial change, have the Claude agent review the new commits too.
-- If CodeRabbit reports `Review limit reached`, `Review rate limited` or `Review skipped`, do not wait: merge on the Claude review and say so in the PR. If its review is in progress, wait for it to finish.
-- Exception: a PR that changes an access boundary waits for both reviews. A passing CodeRabbit check is not proof of a review; look for `Review completed`.
+- If CodeRabbit reports `Review limit reached` or `Review rate limited`, do not wait: merge on the Claude review and say so in the PR. If it reports `Review skipped`, fix the cause and request it again. If its review is in progress, wait for it to finish.
+- Exception: a PR that changes an access boundary waits for both reviews, and both must cover its latest substantial change. If CodeRabbit is limited, wait and comment `@coderabbitai review` again. A passing CodeRabbit check is not proof of a review; look for `Review completed`.
