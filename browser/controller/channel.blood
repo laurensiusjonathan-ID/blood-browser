@@ -39,6 +39,8 @@ priv struct Pending {
 
 pub struct Channel {
     child: Option<std.sys.IoChild>,
+    /// Kept here because std forgets it when it takes a stopped child for a finished one.
+    child_pid: u32,
     session: Session,
     resources: Vec<Resource>,
     age: std.time.Timer,
@@ -93,7 +95,9 @@ pub fn Channel.open(
         std.sys.Stdio.eprintln("controller: denied by=controller op=ready reason=spawn")
         fail .Spawn
     }
+    let child_pid = std.sys.IoChild.pid(child)
     let channel = Channel {
+        child_pid,
         child: .Some(move child),
         session: Session { id, origin, grants, lifetime_ns },
         resources: move resources,
@@ -287,7 +291,10 @@ pub fn Channel.call(mut channel: Channel, op: u8, payload: [u8], deadline_ns: u6
 priv fn Channel.put_back(mut channel: Channel, move child: std.sys.IoChild) needs { std.sys.Process, ControllerSys } {
     let old = move channel.child
     channel.child = .Some(move child)
-    if move old is .Some(extra) { end_child(move extra) }
+    if move old is .Some(extra) {
+        let pid = std.sys.IoChild.pid(extra)
+        let _ = end_child(move extra, pid)
+    }
 }
 
 /// Runs the exchange for `target` (0: the Ready message) and ends the child on a
@@ -550,7 +557,7 @@ priv fn Channel.reap(mut channel: Channel, move child: std.sys.IoChild, fault: F
     // A child that closed its pipes may be exiting: give it a moment to say how.
     if fault is .Closed | .Truncated { channel.note_exit(mut child, EXIT_WAIT_NS) }
     channel.drain_stderr(mut child)
-    end_child(move child)
+    channel.finish(move child)
     channel.pending = Vec.new()
     channel.inbox.clear()
     channel.outbox.clear()
@@ -559,7 +566,7 @@ priv fn Channel.reap(mut channel: Channel, move child: std.sys.IoChild, fault: F
 }
 
 priv fn Channel.note_exit(mut channel: Channel, mut child: std.sys.IoChild, wait_ns: u64) {
-    // Unknown stays "": the child is killed right after.
+    // Unknown: std saw the child stop, not end. `finish` still kills it.
     if (std.sys.IoChild.wait_within(mut child, wait_ns) ?? .None) is .Some(exit) {
         channel.exit = match exit {
             .Code { code } => "code $code",
@@ -567,6 +574,18 @@ priv fn Channel.note_exit(mut channel: Channel, mut child: std.sys.IoChild, wait
             _ => "unknown",
         }
     }
+}
+
+/// The last step for every child. A tracer can keep a dead child from being reaped; that
+/// is logged and reported, never waited for.
+priv fn Channel.finish(mut channel: Channel, move child: std.sys.IoChild)
+    needs { std.sys.Process, std.sys.Stdio, ControllerSys }
+{
+    if !end_child(move child, channel.child_pid) {
+        channel.exit = "unreaped"
+        std.sys.Stdio.eprintln("controller: child not reaped in time")
+    }
+    channel.child_pid = 0
 }
 
 priv fn Channel.log_end(channel: Channel, reason: str) needs { std.sys.Stdio } {
@@ -590,7 +609,8 @@ pub struct Summary {
     /// Late replies to cancelled requests that were read and thrown away.
     pub discarded: u64,
     pub stderr_bytes: u64,
-    /// "code N", "signal N", or "" when the controller killed the child unasked.
+    /// "code N", "signal N", "unreaped" when a tracer hides the dead child, "unknown" when
+    /// it stopped itself, or "" when the controller killed it unasked.
     pub exit: str,
     pub decisions: Vec<Decision>,
 }
@@ -601,8 +621,8 @@ priv fn Channel.shutdown(mut channel: Channel) needs { std.sys.Process, std.sys.
     std.sys.IoChild.close_stdin(mut child)
     channel.note_exit(mut child, CLOSE_WAIT_NS)
     channel.drain_stderr(mut child)
-    end_child(move child)
-    if channel.stderr_len > 0 { channel.log_end("closed_by_controller") }
+    channel.finish(move child)
+    if channel.stderr_len > 0 || channel.exit == "unreaped" { channel.log_end("closed_by_controller") }
 }
 
 /// Closes stdin, waits briefly for the child to leave, then kills what is left of its
@@ -611,6 +631,9 @@ pub fn Channel.close(move channel: Channel) -> Summary needs { std.sys.Process, 
     let owned = move channel
     owned.shutdown()
     let Channel { child, effects, discarded, stderr_len, exit, decisions, .. } = move owned
-    if move child is .Some(extra) { end_child(move extra) }
+    if move child is .Some(extra) {
+        let pid = std.sys.IoChild.pid(extra)
+        let _ = end_child(move extra, pid)
+    }
     Summary { effects, discarded, stderr_bytes: stderr_len, exit, decisions }
 }

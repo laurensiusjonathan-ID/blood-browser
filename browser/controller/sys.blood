@@ -7,6 +7,13 @@ pub extern service ControllerSys {
     fn getpid() -> i32 = "getpid";
     @target(os = "linux", os = "macos")
     fn kill(pid: i32, signal: i32) -> i32 = "kill";
+    @target(os = "linux", os = "macos")
+    fn usleep(us: i32) -> i32 = "usleep";
+    /// std offers both waits only through a service that has to be provided at the root.
+    @target(os = "linux", os = "macos")
+    fn waitid(idtype: i32, id: u32, mut info: std.sys.WaitSigInfo, options: i32) -> i32 fails { std.os.Errno } = "waitid";
+    @target(os = "linux", os = "macos")
+    fn waitpid(pid: i32, mut status: std.sys.SpawnStatus, options: i32) -> i32 fails { std.os.Errno } = "waitpid";
     @target(os = "linux")
     fn close_range(nr: i64, ...first: u32, last: u32, flags: u32) -> i64 fails { std.os.Errno } = "syscall";
     @target(os = "macos")
@@ -20,6 +27,8 @@ const CLOSE_RANGE_CLOEXEC: u32 = 4
 const F_SETFD: i32 = 2
 const SIGKILL: i32 = 9
 const FD_CLOEXEC: i32 = 1
+/// How long a killed child may take to become reapable, in steps of a millisecond.
+const REAP_STEPS: u32 = 500
 
 /// Marks every descriptor above stderr close-on-exec, so a child gets only its three
 /// pipes even when this process was handed a descriptor without that flag.
@@ -39,16 +48,56 @@ priv fn seal_descriptors() needs { ControllerSys } fails { Fault } {
     }
 }
 
-/// Kills and reaps a child, whatever it did to its process group.
+/// Kills and reaps child `pid`, whatever it did to its process group, and lets go of its
+/// pipes. False if it could not be reaped in time.
 ///
-/// `IoChild.abort` signals the group, and falls back to the child itself only when
-/// that reached nobody. A child that left a helper behind in its group and moved to
-/// another one would survive, and `abort` would then wait for it without a limit.
-/// The child is not reaped while `pid` is nonzero, so the id cannot be reused yet.
-priv fn end_child(move child: std.sys.IoChild) needs { std.sys.Process, ControllerSys } {
-    let pid = std.sys.IoChild.pid(child)
-    if pid != 0 {
-        let _ = ControllerSys.kill(pid.to_i32(), SIGKILL)
+/// `IoChild.abort` alone is not enough against a hostile child:
+/// - It signals the group, so a child that moved to another group survives it.
+/// - It then waits without a limit, and a dead child stays hidden from its parent for
+///   as long as another process traces it.
+/// - It does nothing once std saw the child stop under `ptrace`, which std takes for
+///   its end.
+priv fn end_child(move child: std.sys.IoChild, pid: u32) -> bool needs { std.sys.Process, ControllerSys } {
+    let gone = pid == 0 || kill_and_reap(pid.to_i32())
+    if std.sys.IoChild.pid(child) == 0 {
+        // std reaped it: this only kills what is left of its group, and waits for nothing.
+        std.sys.IoChild.abort(move child)
+    } else {
+        // Reaped above, or given up on. `abort` would signal a reused id or wait forever.
+        let left: std.Result<u32, std.sys.IoDetachError> = std.sys.IoChild.detach(move child)
+        if move left is .Err(failed) {
+            // Cannot happen on Linux or macOS, the only systems this builds for.
+            let std.sys.IoDetachError { child: kept, .. } = move failed
+            std.sys.IoChild.abort(move kept)
+        }
     }
-    std.sys.IoChild.abort(move child)
+    gone
+}
+
+priv fn kill_and_reap(pid: i32) -> bool needs { ControllerSys } {
+    let look = std.sys.WEXITED | std.sys.WNOWAIT | std.sys.WNOHANG
+    for _ in 0..REAP_STEPS {
+        // A look that does not reap. It fails once `pid` is not our unreaped child, so the
+        // id is never signalled after it could have been reused.
+        let info = std.sys.WaitSigInfo.zero()
+        let _ = ControllerSys.waitid(std.sys.P_PID, pid.to_u32(), mut info, look) catch {
+            std.os.Errno { code } => if code == std.os.EINTR { continue } else { return true },
+        }
+        let _ = ControllerSys.kill(0 - pid, SIGKILL)
+        let dead = if std.sys.decode_waitid_siginfo(std.os.linux(), info) is .Some(seen) {
+            // `Unknown` is a stop under `ptrace`, not an end.
+            !(seen.exit is .Unknown)
+        } else {
+            false
+        }
+        if dead {
+            let status = std.sys.SpawnStatus { value: 0 }
+            let reaped = ControllerSys.waitpid(pid, mut status, std.sys.WNOHANG) catch { std.os.Errno { .. } => 0 }
+            if reaped == pid { return true }
+        } else {
+            let _ = ControllerSys.kill(pid, SIGKILL)
+        }
+        let _ = ControllerSys.usleep(1000)
+    }
+    false
 }

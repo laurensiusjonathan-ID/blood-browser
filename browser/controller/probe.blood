@@ -485,6 +485,12 @@ priv fn hostile_cases(paths: Paths)
     plain_case(paths, setup("grandchild", "grandchild"), one(hello()), OK_NS)
     plain_case(paths, setup("escape_hang", "escape_hang"), one(hello()), FAIL_NS)
     plain_case(paths, setup("escape_close", "escape_close"), one(hello()), OK_NS)
+    plain_case(paths, setup("stopped_hang", "stopped_hang"), one(hello()), FAIL_NS)
+    plain_case(paths, setup("stopped_close", "stopped_close"), one(hello()), OK_NS)
+    if std.os.target() is .Linux {
+        plain_case(paths, setup("traced_hang", "traced_hang"), one(hello()), FAIL_NS)
+        plain_case(paths, setup("traced_close", "traced_close"), one(hello()), OK_NS)
+    }
     plain_case(paths, granting("never_read", "never_read", "big"), two(hello(), hello()), OK_NS)
     let big: Vec<u8> = Vec.filled(65536, 7)
     plain_case(paths, setup("stop_reading", "stop_reading"), one(ping(big.view_of())), FAIL_NS)

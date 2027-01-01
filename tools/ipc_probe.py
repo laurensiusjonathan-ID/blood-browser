@@ -34,6 +34,7 @@ from ipc_checks import (
     KIND_READY,
     KIND_REPLY,
     KIND_REQUEST,
+    LINUX_ONLY,
     OP_PING,
     OP_RENDER,
     bad_log_lines,
@@ -108,13 +109,13 @@ def wait_dead(pid, seconds):
     return False
 
 
-def leftovers(controller, child_pids):
+def leftovers(controller, child_pids, hidden):
     """Survivors of a job. A killed grandchild gets a moment to be torn down by the
     kernel; a child of the controller gets none, since it must already be reaped."""
     end = time.monotonic() + 1
     while True:
         table = process_table()
-        left = survivors(table, controller, child_pids)
+        left = [p for p in survivors(table, controller, child_pids) if p not in hidden]
         direct = any(row[1] == controller for row in table if row[0] in left)
         if not left or direct or time.monotonic() >= end:
             return left
@@ -244,6 +245,7 @@ def run_cases(binaries, data_dir, expected, marker, extra_fd, stderr):
     )
     reports = []
     seen = []
+    hidden = set()
     try:
         pid = probe.process.pid
         mac_env_visible = common.os_key() == "macos" and marker in mac_environment_text(pid)
@@ -299,7 +301,12 @@ def run_cases(binaries, data_dir, expected, marker, extra_fd, stderr):
                 problems.append(f"started {len(children)} children")
             if want.get("grandchild"):
                 problems += grandchild_problems(line["replies"])
-            left = leftovers(pid, children)
+            if want.get("hidden"):
+                # Dead, though only its tracer can tell. Alive would be a failure.
+                if any(process_state(child) != "Z" for child in children):
+                    problems.append("the traced child is not dead")
+                hidden |= children
+            left = leftovers(pid, children, hidden)
             if left:
                 problems.append(f"survivors after the job: {left}")
             after = descriptors(pid)
@@ -528,6 +535,7 @@ def run_check(out_path):
         return 1
     with open(REFERENCE, "rb") as handle:
         reference = json.load(handle)
+    linux = common.os_key() == "linux"
     marker = "marker-" + secrets.token_hex(16)
     cases = []
     stdout = b""
@@ -550,8 +558,11 @@ def run_check(out_path):
             with open(log_path, "wb") as log:
                 try:
                     cases, stdout = run_cases(
-                        binaries, data_dir, expected_cases(reference, files), marker, extra_fd, log
+                        binaries, data_dir, expected_cases(reference, files, linux), marker, extra_fd, log
                     )
+                    if not linux:
+                        reason = "only Linux lets a child choose its tracer (PR_SET_PTRACER)"
+                        cases += [untested_case(name, "E00-REQ-16", reason) for name in LINUX_ONLY]
                     cases += orphan_cases(binaries, data_dir, log)
                     cases += renderer_cases(binaries["renderer"], reference, marker, extra_fd)
                 except (RuntimeError, OSError, ValueError, KeyError, subprocess.SubprocessError) as error:

@@ -15,9 +15,24 @@ pub extern service ChildSys {
     fn getpgid(pid: i32) -> i32 = "getpgid";
     @target(os = "linux", os = "macos")
     fn setpgid(pid: i32, pgid: i32) -> i32 = "setpgid";
+    @target(os = "linux", os = "macos")
+    fn getpid() -> i32 = "getpid";
+    @target(os = "linux", os = "macos")
+    fn kill(pid: i32, signal: i32) -> i32 = "kill";
+    @target(os = "linux")
+    fn prctl(option: i32, ...a: u64, b: u64, c: u64, d: u64) -> i32 = "prctl";
+    @target(os = "linux")
+    fn linux_ptrace(request: i32, ...pid: i32, addr: u64, data: u64) -> i64 = "ptrace";
+    @target(os = "macos")
+    fn mac_ptrace(request: i32, pid: i32, addr: u64, data: i32) -> i32 = "ptrace";
 }
 
 const F_GETFD: i32 = 1
+const PTRACE_TRACEME: i32 = 0
+const PTRACE_SEIZE: i32 = 16902
+const PR_SET_PTRACER: i32 = 1499557217
+/// Longer than the controller waits for a killed child, short enough to be gone soon.
+const TRACER_SECONDS: i64 = 3
 /// Long past every test deadline, short enough that a leaked child does not stay forever.
 const HANG_SECONDS: u64 = 120
 
@@ -124,6 +139,62 @@ priv fn grandchild() -> u32 needs { std.sys.Process } fails { Stop } {
 priv fn escape_group() needs { std.sys.Process, ChildSys } fails { Stop } {
     let _ = grandchild()?
     if ChildSys.setpgid(0, ChildSys.getpgid(ChildSys.getppid())) != 0 { fail .Protocol }
+}
+
+/// Has a helper outside this process group trace this process. While the helper lives,
+/// this process stays hidden from the controller's wait, even once it is dead.
+priv fn traced() needs { std.sys.Process, ChildSys } fails { Stop } {
+    if std.os.target() is .Linux {
+        let command = std.sys.command("/proc/self/exe")
+        std.sys.arg(mut command, "${ChildSys.getpid()}")
+        std.sys.arg(mut command, "tracer")
+        command.env = .Some([])
+        let options = std.sys.SpawnOptions.piped()
+        options.stdin = .Null
+        options.stderr = .Null
+        let spawned: std.Result<std.sys.IoChild, std.sys.IoError> = try std.sys.spawn_io(command, options)
+        let .Ok(child) = move spawned else { fail .Protocol }
+        let allowed = ChildSys.prctl(PR_SET_PTRACER, std.sys.IoChild.pid(child).to_u64(), 0, 0, 0)
+        let told = std.bytes.Bytes.new()
+        let n = std.sys.IoChild.read_stdout_within(mut child, mut told, 2000000000) ?? 0
+        let left: std.Result<u32, std.sys.IoDetachError> = std.sys.IoChild.detach(move child)
+        if move left is .Err(failed) {
+            let std.sys.IoDetachError { child, .. } = move failed
+            std.sys.IoChild.abort(move child)
+        }
+        if allowed != 0 || n == 0 { fail .Protocol }
+    } else {
+        fail .Protocol
+    }
+}
+
+/// The helper: traces its parent, says so, and lives on for a while.
+priv fn tracer() needs { std.sys.Stdio, std.sys.Clock, ChildSys } fails { std.sys.IoError, Stop } {
+    if std.os.target() is .Linux {
+        let parent = ChildSys.getppid()
+        for _ in 0..1000u64 {
+            if ChildSys.linux_ptrace(PTRACE_SEIZE, parent, 0, 0) == 0 {
+                put(std.bytes.of_str("traced").view_of())?
+                std.time.sleep(std.time.millis(TRACER_SECONDS * 1000))
+                return
+            }
+            std.time.sleep(std.time.millis(1))
+        }
+    }
+    fail .Protocol
+}
+
+/// Stops under `ptrace`, which a parent's wait reports although the process is alive.
+priv fn stop_traced() needs { ChildSys } fails { Stop } {
+    let asked = if std.os.target() is .Linux {
+        ChildSys.linux_ptrace(PTRACE_TRACEME, 0, 0, 0) == 0
+    } else if std.os.target() is .MacOs {
+        ChildSys.mac_ptrace(PTRACE_TRACEME, 0, 0, 0) == 0
+    } else {
+        false
+    }
+    let signal: i32 = if std.os.target() is .Linux { 19 } else { 17 }
+    if !asked || ChildSys.kill(ChildSys.getpid(), signal) != 0 { fail .Protocol }
 }
 
 /// Asks for `big` as often as allowed and answers, twice, without reading anything.
@@ -246,6 +317,21 @@ priv fn answer(mode: str, message: Message, served: u64) -> bool
         escape_group()?
         reply(h, body)?
         hang()
+    } else if mode == "traced_hang" {
+        traced()?
+        hang()
+    } else if mode == "traced_close" {
+        traced()?
+        reply(h, body)?
+        hang()
+    } else if mode == "stopped_hang" {
+        escape_group()?
+        stop_traced()?
+        hang()
+    } else if mode == "stopped_close" {
+        reply(h, body)?
+        stop_traced()?
+        hang()
     } else if mode == "never_read" {
         never_read(h, body)?
         hang()
@@ -284,6 +370,10 @@ priv fn run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.P
 {
     let args = std.os.args()
     if args.len() != 2 { return 2 }
+    if args[1] == "tracer" {
+        tracer()?
+        return 0
+    }
     serve(args[1])?
     0
 }

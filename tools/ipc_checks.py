@@ -7,12 +7,15 @@ check it alone and it serves as an independent reference.
 import re
 import struct
 
+# On macOS a child cannot let a process of its choice trace it.
+LINUX_ONLY = ("traced_hang", "traced_close")
 ALLOWED_ENV = "BBI_ALLOWED=synthetic-allowed"
 GRACE_MS = 1000
 
 # The only diagnostics the controller may write.
 LOG_LINES = (
     re.compile(r"controller: denied by=(child|controller) op=[a-z_]+ reason=[a-z_]+"),
+    re.compile(r"controller: child not reaped in time"),
     re.compile(r"controller: child ended reason=[a-z_]+ stderr_bytes=\d+ codes=\[[A-Z -]*\]"),
 )
 
@@ -172,7 +175,7 @@ def case(requirement, ops, replies=None, effects=0, discarded=0, alive=True, **m
     )
 
 
-def expected_cases(reference, files):
+def expected_cases(reference, files, linux=True):
     """Every case the probe must report, in order. `files` maps name to bytes."""
     ping_ok = "controller:ping:ok"
     read_ok = ["child:read_resource:ok", "controller:read_resource:ok"]
@@ -260,6 +263,14 @@ def expected_cases(reference, files):
         # The child left its group, so only a kill of the child itself ends it.
         "escape_hang": broken("timeout", r16),
         "escape_close": case(r16, [ping_ok], [hello], exit="", bound_ms=1500),
+        # A wait reports a child stopped under ptrace, although it is alive. The first one
+        # also left its group.
+        "stopped_hang": broken("timeout", r16),
+        "stopped_close": case(r16, [ping_ok], [hello], exit="unknown", bound_ms=1500),
+        # A tracer outside the group hides the dead child from the controller's wait, so
+        # a zombie is left until the tracer ends. Giving up in time is what is checked.
+        "traced_hang": broken("timeout", r16, exit="unreaped", hidden=True),
+        "traced_close": case(r16, [ping_ok], [hello], exit="unreaped", hidden=True, bound_ms=1500),
         # 26 full replies may wait; the 27th is opened but not queued.
         "never_read": case(
             r16,
@@ -291,4 +302,7 @@ def expected_cases(reference, files):
             exit="signal 9",
         ),
     }
+    if not linux:
+        for name in LINUX_ONLY:
+            del cases[name]
     return cases
