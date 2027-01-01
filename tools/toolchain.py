@@ -263,14 +263,10 @@ def cmd_probe(args):
     if version_out.returncode != 0 or found != pin["version"]:
         die(4, f"compiler_version_mismatch: expected {pin['version']}, found {found}")
 
-    receipt_path = compiler.parent / "receipt.json"
-    try:
-        with open(receipt_path, "rb") as f:
-            receipt = json.load(f)
-    except (OSError, ValueError):
-        die(5, "integrity_unverified: no receipt beside compiler")
-    if receipt.get("blood_sha256") != sha256_file(compiler):
-        die(5, "integrity_unverified: blood_sha256 does not match the binary")
+    key = platform_key()
+    if compiler.name != "blood" or not receipt_ok(compiler.parent, pin, key):
+        die(5, "integrity_unverified: receipt does not match the pin and the compiler binary")
+    receipt = json.loads((compiler.parent / "receipt.json").read_text())
 
     runs = []
     outputs = []
@@ -290,7 +286,7 @@ def cmd_probe(args):
         "platform": {
             "os": platform.system().lower(),
             "arch": platform.machine(),
-            "os_version": platform.release(),
+            "os_version": platform.mac_ver()[0] or platform.release(),
         },
         "compiler": {
             "version": pin["version"],
@@ -331,7 +327,10 @@ def main(argv=None):
     probe.set_defaults(func=cmd_probe)
 
     args = parser.parse_args(argv)
-    return args.func(args)
+    try:
+        return args.func(args)
+    except subprocess.TimeoutExpired:
+        die(6, f"child_timeout: a child ran longer than {CHILD_TIMEOUT_S} s")
 
 
 if __name__ == "__main__":

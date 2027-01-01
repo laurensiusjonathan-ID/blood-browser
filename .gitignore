@@ -11,3 +11,5 @@
 /_bmad-bkp/
 /.toolchain/
 /out/
+__pycache__/
+/.termul/
