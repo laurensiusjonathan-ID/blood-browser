@@ -311,7 +311,14 @@ class RegressionTest(unittest.TestCase):
     def test_sigterm_during_the_probe_raises_so_the_cli_is_killed(self):
         previous = {n: signal.getsignal(n) for n in (signal.SIGTERM, signal.SIGHUP)}
         pid_file = self.root / "pid"
+
+        def unhandled(_number, _frame):
+            raise AssertionError("the probe did not install its own handler")
+
         try:
+            for number in previous:
+                signal.signal(number, unhandled)
+
             def check(_path):
                 code = "import os,sys,time;open(sys.argv[1],'w').write(str(os.getpid()));" \
                     "os.kill(os.getppid(),15);time.sleep(20)"
