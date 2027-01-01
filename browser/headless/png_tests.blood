@@ -1,0 +1,32 @@
+/// Tests for browser.headless.png (E00-S5).
+namespace browser.headless
+
+test "packed drops stride padding" {
+    let pixels: Vec<u8> = Vec.new()
+    for i in 0..20 { pixels.push(i.to_u8()) }
+    let f = engine.Frame.new(2, 2, 12, move pixels)?
+    let p = packed(f)
+    assert p.len() == 16
+    assert p.get(4)? == 4
+    assert p.get(7)? == 7
+    assert p.get(8)? == 12
+    assert p.get(15)? == 19
+}
+
+test "png_bytes round-trips the alpha sample through image.decode" {
+    let f = engine.alpha_sample()?
+    let bytes = png_bytes(f)?
+    let back = image.decode(bytes.view_of(), image.Caps.default())?
+    assert back.w == f.width
+    assert back.h == f.height
+    assert back.pixels == packed(f)
+}
+
+test "png_bytes emits a PNG signature" {
+    let bytes = png_bytes(engine.pattern()?)?
+    assert bytes.len() > 8
+    assert bytes.get(0)? == 137
+    assert bytes.get(1)? == 80
+    assert bytes.get(2)? == 78
+    assert bytes.get(3)? == 71
+}

@@ -1,0 +1,33 @@
+/// The straight-alpha probe frame (E00-S5).
+///
+/// Pixels are RGBA8, straight alpha, sRGB bytes, row 0 = top. Row 0 is red
+/// with alpha 0 and green with alpha 1; row 1 is blue with alpha 128 and
+/// white with alpha 255, one pixel per alpha level. The independent reference
+/// lives in `tests/fixtures/pattern/alpha.json`, hand written, never
+/// generated from this code.
+namespace engine
+
+/// The 2x2 straight-alpha probe frame.
+///
+/// The RGB bytes keep their color behind alpha 0, so any encoder that
+/// premultiplies or drops the color betrays itself.
+pub fn alpha_sample() -> Frame fails { FrameError } {
+    let pixels: Vec<u8> = Vec.new()
+    pixels.push(255)
+    pixels.push(0)
+    pixels.push(0)
+    pixels.push(0)
+    pixels.push(0)
+    pixels.push(255)
+    pixels.push(0)
+    pixels.push(1)
+    pixels.push(0)
+    pixels.push(0)
+    pixels.push(255)
+    pixels.push(128)
+    pixels.push(255)
+    pixels.push(255)
+    pixels.push(255)
+    pixels.push(255)
+    Frame.new(2, 2, 8, move pixels)?
+}
