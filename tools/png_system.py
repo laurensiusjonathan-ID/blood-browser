@@ -280,7 +280,7 @@ def mac_runtime_case(binary, env, cases):
         except subprocess.TimeoutExpired as exc:
             record(cases, "runtime-libraries", expected, timeout_problem(exc), "failed")
             return
-    hits = sorted(path for path in images - baseline if not allowed_mac(path))
+    hits = sorted(images - baseline)
     observed = {
         "method": "DYLD_PRINT_LIBRARIES", "exit": [empty_code, code],
         "loaded": {"empty_program": len(baseline), "cli": len(images)}, "hits": hits[:20],

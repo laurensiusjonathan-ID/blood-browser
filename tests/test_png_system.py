@@ -149,6 +149,7 @@ esac
             ([system_lib, graphics], [system_lib, graphics], "passed"),
             ([system_lib, graphics], [system_lib, graphics, appkit], "failed"),
             ([system_lib], [system_lib, "dyld[7]: move <CD-34> @rpath/AppKit"], "failed"),
+            ([system_lib], [system_lib, "dyld[7]: <CD-35> /usr/lib/libextra.dylib"], "failed"),
             ([system_lib], [], "failed"),
             ([], [system_lib], "failed"),
         ]:
