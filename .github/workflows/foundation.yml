@@ -47,7 +47,10 @@ jobs:
       - name: Install wgpu-native (E00-S3)
         if: runner.os == 'Linux'
         run: python3 tools/wgpu.py install
-      - name: Verify the workspace (check, lint, test, depgraph, pattern)
+      - name: Install strace and GNU time (Linux)
+        if: matrix.os == 'linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends strace time
+      - name: Verify the workspace (check, lint, test, depgraph, pattern, png)
         run: python3 tools/verify.py --out out/${{ matrix.os }}
       - name: Run all unit tests
         run: python3 -m unittest discover -s tests -v
