@@ -36,11 +36,13 @@ jobs:
         run: python3 tools/toolchain.py install
       - name: Probe the Blood toolchain
         run: python3 tools/toolchain.py probe --out out/${{ matrix.os }}/toolchain.json
-      - name: Run toolchain unit tests
-        run: python3 -m unittest tests.test_toolchain -v
       - name: Run probe package tests
         working-directory: probe
         run: $(python3 ../tools/toolchain.py path) test
+      - name: Verify the workspace (check, lint, test, depgraph, pattern)
+        run: python3 tools/verify.py --out out/${{ matrix.os }}
+      - name: Run all unit tests
+        run: python3 -m unittest discover -s tests -v
       - name: Upload probe reports
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

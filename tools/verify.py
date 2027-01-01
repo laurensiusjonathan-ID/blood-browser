@@ -1,0 +1,87 @@
+"""Foundation verify driver (E00-S2).
+
+`verify.py [--out DIR]` runs, in order: blood check, blood lint, blood test,
+depgraph check, pattern check. It prints one line `ok|FAIL name (ms)` per
+step, runs every step even after a failure, prints the compiler's own
+diagnostics for check/lint/test failures, and exits 1 if any step failed.
+
+This is the shared command for S3, S5 and S6; add steps to the list below.
+"""
+
+import argparse
+import sys
+import time
+import traceback
+from pathlib import Path
+
+import common
+import depgraph
+import pattern
+
+
+def blood_step(subcommand):
+    def step():
+        compiler = common.compiler_path()
+        result = common.run_child([compiler, subcommand], cwd=common.ROOT)
+        if result.returncode != 0:
+            # Compiler diagnostics name source lines; they contain no secrets.
+            sys.stderr.write(result.stdout.decode("utf-8", "replace"))
+            sys.stderr.write(result.stderr.decode("utf-8", "replace"))
+        return result.returncode == 0
+
+    return step
+
+
+def tool_step(run_check, report_name):
+    def step(out_dir):
+        return run_check(out_dir / report_name) == 0
+
+    return step
+
+
+STEPS = (
+    ("check", lambda out_dir: blood_step("check")()),
+    ("lint", lambda out_dir: blood_step("lint")()),
+    ("test", lambda out_dir: blood_step("test")()),
+    ("depgraph", tool_step(depgraph.run_check, "depgraph.json")),
+    ("pattern", tool_step(pattern.run_check, "pattern.json")),
+)
+
+
+def run_step(step, out_dir):
+    """Whether the step passed. A step that stops early fails; later steps still run."""
+    try:
+        return step(out_dir)
+    except SystemExit as e:
+        # die() has already said why. A signal (128 + n) ends the whole run.
+        if isinstance(e.code, int) and e.code > 128:
+            raise
+        return False
+    except Exception:
+        traceback.print_exc()
+        return False
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog="verify.py", description=__doc__)
+    parser.add_argument("--out", help="report directory (default out/<os>)")
+    args = parser.parse_args(argv)
+    common.exit_on_signals()
+    out_dir = Path(args.out) if args.out else common.ROOT / "out" / common.os_key()
+
+    # First, so that no step below can leave an old passing report behind.
+    for name, _ in STEPS:
+        (out_dir / f"{name}.json").unlink(missing_ok=True)
+
+    failed = False
+    for name, step in STEPS:
+        start = time.monotonic()
+        ok = run_step(step, out_dir)
+        elapsed_ms = int((time.monotonic() - start) * 1000)
+        print(f"{'ok' if ok else 'FAIL'} {name} ({elapsed_ms})")
+        failed = failed or not ok
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

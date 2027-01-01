@@ -1,0 +1,45 @@
+/// Frame buffers and their validation (E00-S2).
+///
+/// Pixels are RGBA8, straight alpha, sRGB bytes, row 0 = top, left to right.
+/// `stride` is the row pitch in bytes and is at least `width * 4`.
+namespace engine
+
+/// A CPU frame buffer. `pixels` holds `stride * (height - 1) + width * 4` readable bytes.
+pub struct Frame { width: u32, height: u32, stride: u64, pixels: Vec<u8> }
+
+/// Why a frame description was rejected.
+@derive(Eq, Show, Copy) pub enum FrameError { Empty, TooLarge, BadStride, ShortBuffer }
+
+/// Largest accepted `width` or `height`.
+pub const MAX_SIDE: u32 = 16384
+
+/// Validates a frame description without building it.
+///
+/// `len` is the readable byte length of the pixel buffer. The size arithmetic is
+/// done so that a huge `stride` fails instead of overflowing u64.
+pub fn Frame.check(width: u32, height: u32, stride: u64, len: u64) fails { FrameError } {
+    if width == 0 || height == 0 { fail .Empty }
+    if width > MAX_SIDE || height > MAX_SIDE { fail .TooLarge }
+    let min_stride = width.to_u64() * 4
+    if stride < min_stride { fail .BadStride }
+    if len < min_stride { fail .ShortBuffer }
+    let slack = len - min_stride
+    let rows = (height - 1).to_u64()
+    if rows > slack / stride { fail .ShortBuffer }
+}
+
+/// Builds a frame, rejecting descriptions that would read out of bounds.
+pub fn Frame.new(width: u32, height: u32, stride: u64, move pixels: Vec<u8>) -> Frame fails { FrameError } {
+    Frame.check(width, height, stride, pixels.len())?
+    Frame { width, height, stride, pixels }
+}
+
+/// One pixel as 0xRRGGBBAA. `x` must be below `width` and `y` below `height`.
+pub fn Frame.pixel(f: Frame, x: u32, y: u32) -> u32 {
+    let o = y.to_u64() * f.stride + x.to_u64() * 4
+    let r = f.pixels[o].to_u64()
+    let g = f.pixels[o + 1].to_u64()
+    let b = f.pixels[o + 2].to_u64()
+    let a = f.pixels[o + 3].to_u64()
+    ((r << 24) | (g << 16) | (b << 8) | a).to_u32()
+}
