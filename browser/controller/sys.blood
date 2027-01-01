@@ -97,7 +97,9 @@ priv fn kill_and_reap(pid: i32) -> bool needs { std.sys.Clock, ControllerSys } {
         if dead {
             let status = std.sys.SpawnStatus { value: 0 }
             let reaped = ControllerSys.waitpid(pid, mut status, std.sys.WNOHANG) catch { std.os.Errno { .. } => 0 }
-            if reaped == pid { return true }
+            // Not the end yet: macOS hands a traced child back to its parent once, to be
+            // reaped again. The next look fails once it is really gone.
+            if reaped == pid { continue }
         } else {
             let _ = ControllerSys.kill(pid, SIGKILL)
             if std.os.target() is .MacOs {
