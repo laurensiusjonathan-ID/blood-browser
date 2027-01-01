@@ -1,0 +1,22 @@
+namespace probe
+
+priv fn fnv1a_bytes() -> u64 {
+    let h: u64 = 2166136261
+    for i in 0..256 {
+        h = (h ^ i) & 0xFFFFFFFF
+        h = (h * 16777619) & 0xFFFFFFFF
+    }
+    h
+}
+
+pub fn checksum() -> u64 { fnv1a_bytes() }
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("blood-probe 1\n")?
+    let n = checksum()
+    std.sys.Stdio.write_out("checksum $n\n")?
+}
+
+test "fnv1a over bytes 0..255" {
+    assert fnv1a_bytes() == 2426689733
+}
