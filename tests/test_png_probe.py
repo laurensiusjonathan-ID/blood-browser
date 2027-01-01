@@ -6,17 +6,25 @@ itself. The probe's classification of flipped rows, swapped channels and
 wrong alpha is tested against the hand written fixtures.
 """
 
+import contextlib
+import io
+import json
+import os
 import shlex
 import struct
 import sys
 import tempfile
 import unittest
 import zlib
+from unittest import mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tools"))
 
+import common
+import png_probe as probe
+import verify
 import pngread  # noqa: E402
 from png_probe import (  # noqa: E402
     ALPHA,
@@ -244,6 +252,178 @@ class FileCaseTestCase(unittest.TestCase):
             ok, _ = file_case(fake, minimal_env(), ALPHA, "fake-writer-file-case", cases)
             self.assertTrue(ok)
             self.assertEqual(cases[0]["outcome"], "passed")
+
+
+class RegressionTest(unittest.TestCase):
+    def setUp(self):
+        self.stack = contextlib.ExitStack()
+        self.addCleanup(self.stack.close)
+        self.root = Path(self.stack.enter_context(tempfile.TemporaryDirectory()))
+        self.stack.enter_context(contextlib.redirect_stderr(io.StringIO()))
+        self.report = self.root / "png.json"
+        self.rows = fixture_rows(load_fixture(REFERENCE))
+        self.png = build_png(2, 2, self.rows)
+
+    def fake(self, data):
+        path = self.root / "fake"
+        path.write_text(f"#!{sys.executable}\nimport sys\nsys.stdout.buffer.write({data!r})\n")
+        path.chmod(0o755)
+        return path
+
+    def test_trailing_text_and_missing_or_invalid_iend(self):
+        for data in (self.png + b"debug\n", self.png + b"\0", self.png[:-12],
+                     self.png[:-12] + chunk(b"IEND", b"x"), self.png[:-1], self.png[:-8]):
+            with self.subTest(length=len(data)):
+                cases = []
+                probe.timed_case(self.fake(data), minimal_env(), (), REFERENCE, 1, "bad", cases)
+                self.assertEqual(cases[0]["outcome"], "failed")
+                with self.assertRaises(pngread.PngError):
+                    pngread.decode(data)
+
+    def test_transposed_reference_reports_both_candidates(self):
+        data = build_png(2, 2, list(zip(*self.rows)))
+        cases = []
+        probe.timed_case(self.fake(data), minimal_env(), (), REFERENCE, 1, "transpose", cases)
+        self.assertEqual(cases[0]["outcome"], "failed")
+        self.assertEqual(decode_and_compare(data, load_fixture(REFERENCE), "t"), [
+            {"kind": "orientation", "observed": "transpose", "also_matches": "channels [0, 2, 1, 3]"}
+        ])
+        self.assertIn("transpose", str(cases[0]["observed"]))
+
+    def test_rectangular_orientations(self):
+        fixture = {"width": 3, "height": 2, "rows": [
+            ["010000ff", "020000ff", "030000ff"], ["040000ff", "050000ff", "060000ff"],
+        ]}
+        for name, indices in [
+            ("flip vertical", [[4, 5, 6], [1, 2, 3]]),
+            ("flip horizontal", [[3, 2, 1], [6, 5, 4]]),
+            ("rotate 180", [[6, 5, 4], [3, 2, 1]]),
+            ("transpose", [[1, 4], [2, 5], [3, 6]]),
+            ("rotate 90", [[4, 1], [5, 2], [6, 3]]),
+            ("rotate 270", [[3, 6], [2, 5], [1, 4]]),
+        ]:
+            with self.subTest(name=name):
+                rows = [[(i, 0, 0, 255) for i in row] for row in indices]
+                self.assertEqual(compare_pixels(rows, len(rows[0]), len(rows), fixture),
+                                 [{"kind": "orientation", "observed": name}])
+
+    def test_overall(self):
+        for outcomes, expected in [
+            ([], "failed"), (["passed", "not_applicable"], "passed"),
+            (["untested", "passed"], "untested"), (["untested", "failed"], "failed"),
+        ]:
+            self.assertEqual(common.overall([{"outcome": o} for o in outcomes]), expected)
+
+    def test_verify_marks_untested_and_keeps_running(self):
+        def step(code):
+            return verify.tool_step(lambda report: code, "x.json")
+
+        steps = [("png", step(3)), ("good", step(0)), ("bad", step(2))]
+        with mock.patch.object(verify, "STEPS", steps), contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(verify.main(["--out", str(self.root)]), 1)
+        self.assertRegex(out.getvalue(), r"^UNTESTED png \(\d+\)\nok good \(\d+\)\nFAIL bad \(\d+\)\n$")
+        with mock.patch.object(verify, "STEPS", steps[:1]), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(verify.main(["--out", str(self.root)]), 1)
+
+    def test_old_report_gone_before_fixture_error(self):
+        self.report.write_text('{"outcome":"passed"}')
+        with mock.patch.object(common, "compiler_path"), mock.patch.object(probe, "build_release"), \
+                mock.patch.object(probe, "measure_floor"), mock.patch.object(probe, "load_fixture", side_effect=ValueError):
+            with self.assertRaises(ValueError):
+                probe.run_check(self.report)
+            self.assertFalse(self.report.exists())
+            self.report.write_text('{"outcome":"passed"}')
+            self.assertEqual(probe.main(["--out", str(self.report)]), 1)
+            self.assertFalse(self.report.exists())
+
+    def test_main_removes_partial_report_after_crash(self):
+        def crash(path):
+            path.write_text("partial")
+            raise ValueError
+
+        with mock.patch.object(probe, "run_check", side_effect=crash):
+            self.assertEqual(probe.main(["--out", str(self.report)]), 1)
+        self.assertFalse(self.report.exists())
+
+    def test_perf_needs_all_matching_numbers(self):
+        durations = [{"matched": True, "duration_s": 0.123}] * probe.RUNS
+        memory = [{"matched": True, "peak_rss_bytes": 123}] * probe.RUNS
+        self.assertEqual(probe.perf_outcome(durations, memory, "m"), "passed")
+        self.assertEqual(probe.perf_outcome(durations, [], None), "untested")
+        for d, m in [(durations[:-1], memory), (durations, memory + memory[:1]),
+                     (durations, memory[:-1] + [{"matched": False, "peak_rss_bytes": 123}]),
+                     (durations, memory[:-1] + [{"matched": True, "peak_rss_bytes": None}]),
+                     (durations[:-1] + [{"matched": True, "duration_s": None}], memory)]:
+            self.assertEqual(probe.perf_outcome(d, m, "m"), "failed")
+
+    def fake_probe(self, mac=False, fail=False):
+        # The real probe reads its scripts from an otherwise empty PATH.
+        alpha = build_png(2, 2, fixture_rows(load_fixture(ALPHA)))
+        binary = self.fake(self.png)
+        binary.write_text(f"""#!{sys.executable}
+import sys
+from pathlib import Path
+if {fail}:
+    sys.exit(1)
+target = sys.argv[2]
+data = {alpha!r} if 'alpha' in sys.argv else {self.png!r}
+if target == '-':
+    sys.stdout.buffer.write(data)
+elif Path(target).name == 'probe.png':
+    Path(target).write_bytes(data)
+else:
+    print('headless: write_failed', file=sys.stderr)
+    sys.exit(1)
+""")
+        tool = self.root / ("otool" if mac else "ldd")
+        tool.write_text('#!/bin/sh\necho "$2:"\necho /usr/lib/libSystem.B.dylib\n' if mac else
+                        "#!/bin/sh\necho 'libc.so.6 => /lib/libc.so.6 (0xabc)'\n")
+        tool.chmod(0o755)
+        patch = self.stack.enter_context
+        patch(mock.patch.dict(os.environ, PATH=str(self.root)))
+        patch(mock.patch.object(common, "os_key", return_value="macos" if mac else "linux"))
+        patch(mock.patch.object(common, "compiler_path", return_value=binary))
+        patch(mock.patch.object(common, "ROOT", self.root))
+        patch(mock.patch.object(probe, "BINARY", binary))
+        patch(mock.patch.object(probe, "build_release", return_value=True))
+        patch(mock.patch.object(probe, "RUNS", 1))
+        patch(mock.patch.object(os, "geteuid", return_value=1000))
+        if mac:
+            # Simulate sandbox-exec on Linux without making a network call.
+            patch(mock.patch.object(Path, "is_file", return_value=True))
+            original = probe.run_once
+
+            def emulate(argv, env, *args):
+                if argv[0] == "/usr/bin/sandbox-exec":
+                    self.assertIn("(deny network*)", argv[2])
+                    argv = argv[3:]
+                return original(argv, env, *args)
+
+            for owner in {probe, sys.modules[probe.network_case.__module__]}:
+                patch(mock.patch.object(owner, "run_once", side_effect=emulate))
+            patch(mock.patch.object(probe, "memory_self_check", return_value=True))
+        status = probe.run_check(self.report)
+        report = json.loads(self.report.read_text())
+        return status, report["outcome"], {case["id"]: case for case in report["cases"]}
+
+    def test_missing_time_and_strace_are_untested(self):
+        code, outcome, cases = self.fake_probe()
+        self.assertEqual((code, outcome), (3, "untested"))
+        for name in ("no-network", "no-dri-open", "memory-method-independent-of-harness",
+                     "memory-no_display", "memory-no_gpu_driver", "perf-no_display", "perf-no_gpu_driver"):
+            self.assertEqual(cases[name]["outcome"], "untested", name)
+
+    def test_bad_cli_fails_perf_even_without_memory_tool(self):
+        code, outcome, cases = self.fake_probe(fail=True)
+        self.assertEqual((code, outcome), (1, "failed"))
+        for name in ("perf-no_display", "perf-no_gpu_driver"):
+            self.assertEqual(cases[name]["outcome"], "failed")
+
+    def test_macos_claim_is_limited_to_network_denial(self):
+        code, outcome, cases = self.fake_probe(mac=True)
+        self.assertEqual((code, outcome), (0, "passed"))
+        self.assertIn("works with the network denied", cases["no-network"]["expected"])
+        self.assertIn("ignored attempt would not be seen", str(cases["no-network"]["observed"]))
 
 
 if __name__ == "__main__":

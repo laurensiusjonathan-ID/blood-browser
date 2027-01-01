@@ -44,8 +44,15 @@ def _chunks(data):
         (crc,) = struct.unpack(">I", data[end : end + 4])
         if zlib.crc32(ctype + body) & 0xFFFFFFFF != crc:
             raise PngError(f"bad CRC in chunk {ctype.decode('ascii', 'replace')!r}")
-        yield ctype.decode("ascii", "replace"), body
         pos = end + 4
+        if ctype == b"IEND":
+            if length:
+                raise PngError("IEND must be empty")
+            if pos != len(data):
+                raise PngError("trailing bytes after IEND")
+            return
+        yield ctype.decode("ascii", "replace"), body
+    raise PngError("missing IEND")
 
 
 def decode(data):
@@ -81,8 +88,6 @@ def decode(data):
             if not seen_ihdr:
                 raise PngError("IDAT before IHDR")
             idat += body
-        elif ctype == "IEND":
-            break
     if not seen_ihdr or width is None or channels is None:
         raise PngError("missing IHDR")
     if not idat:

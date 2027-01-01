@@ -1,9 +1,9 @@
 """Foundation verify driver (E00-S2).
 
 `verify.py [--out DIR]` runs, in order: blood check, blood lint, blood test,
-depgraph check, pattern check. It prints one line `ok|FAIL name (ms)` per
+depgraph, pattern and PNG checks. It prints `ok|FAIL|UNTESTED name (ms)` per
 step, runs every step even after a failure, prints the compiler's own
-diagnostics for check/lint/test failures, and exits 1 if any step failed.
+diagnostics for check/lint/test failures, and exits 1 for failures or untested steps.
 
 This is the shared command for S3, S5 and S6; add steps to the list below.
 """
@@ -38,7 +38,8 @@ def tool_step(run_check, report_name):
         # An old report must not outlive a check that fails or crashes.
         (out_dir / report_name).unlink(missing_ok=True)
         try:
-            return run_check(out_dir / report_name) == 0
+            code = run_check(out_dir / report_name)
+            return None if code == 3 else code == 0
         except Exception:
             traceback.print_exc()
             return False
@@ -67,7 +68,8 @@ def main(argv=None):
         start = time.monotonic()
         ok = step(out_dir)
         elapsed_ms = int((time.monotonic() - start) * 1000)
-        print(f"{'ok' if ok else 'FAIL'} {name} ({elapsed_ms})")
+        label = "UNTESTED" if ok is None else "ok" if ok else "FAIL"
+        print(f"{label} {name} ({elapsed_ms})")
         failed = failed or not ok
     return 1 if failed else 0
 

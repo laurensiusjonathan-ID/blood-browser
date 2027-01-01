@@ -27,35 +27,44 @@ is kept; p95, median and max are reported per configuration, never
 mixed. Duration samples live in duration_runs, memory samples in
 memory_runs.
 
-Further evidence: no window backend in the dynamic library list (ldd /
-otool -L), no network (strace on Linux, sandbox-exec on macOS), and
-unwritable destinations that exit nonzero with empty stdout and no side
-effects. The report goes to out/<os>/png.json via common.write_report.
+Further evidence: library allowlists, no network syscalls on Linux, a
+successful run with the network denied on macOS, and exact write failure
+diagnostics without filesystem side effects.
 
-Exit codes: 0 all cases passed, 1 any failure.
+Exit codes: 0 passed, 1 failed, 3 untested.
 """
 
 import argparse
 import itertools
 import json
+import math
 import os
 import shutil
 import subprocess
 import sys
 import tempfile
-import time
 from pathlib import Path
 
 import common
 import pngread
 import stats
+from png_system import (
+    dri_case,
+    is_network_line as is_network_line,  # Re-export for callers of png_probe.
+    minimal_env,
+    network_case,
+    record,
+    run_once,
+    timeout_problem,
+    unwritable_cases,
+    window_backend_case,
+)
 
 ENTRY = "browser.headless.main"
 BINARY = common.ROOT / "out" / "bin" / "headless-release"
 RUNS = 30
 REFERENCE = common.ROOT / "tests" / "fixtures" / "pattern" / "reference.json"
 ALPHA = common.ROOT / "tests" / "fixtures" / "pattern" / "alpha.json"
-BASE_ENV_KEYS = ("PATH", "HOME", "TMPDIR", "LANG")
 GPU_ENV = {
     "VK_ICD_FILENAMES": "/nonexistent",
     "VK_DRIVER_FILES": "/nonexistent",
@@ -65,85 +74,11 @@ CONFIGS = (
     ("no_display", (), ("DISPLAY", "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR")),
     ("no_gpu_driver", tuple(GPU_ENV.items()), ("DISPLAY", "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR")),
 )
-WINDOW_LIBS = ("libwayland", "libxcb", "libx11", "libvulkan", "libwgpu", "appkit", "metal", "quartzcore")
-NETWORK_MAC_LIBS = ("cfnetwork", "libnetwork")
-POSITIVE_CONTROL_SNIPPET = "import socket; socket.socket(socket.AF_INET, socket.SOCK_STREAM).close()"
-
-
-def is_network_line(line):
-    """One strace line under -e trace=network: is it a network syscall?
-
-    Under a network-only trace every syscall line is a network syscall,
-    including socketpair, getsockname and setsockopt, plus "<... name
-    resumed>)" continuations. Signal markers ("--- SIGCHLD ... ---"),
-    progress markers ("+++ exited with 0 +++") and pid-prefixed copies of
-    them are not syscalls.
-    """
-    return ("(" in line or "resumed>" in line) and "+++" not in line and "---" not in line
 
 
 def load_fixture(path):
     with open(path, "rb") as f:
         return json.load(f)
-
-
-def minimal_env(extra=None):
-    """A minimal child env; DISPLAY and friends never pass through."""
-    env = {key: os.environ[key] for key in BASE_ENV_KEYS if key in os.environ}
-    env.setdefault("TMPDIR", tempfile.gettempdir())
-    if extra:
-        env.update(extra)
-    return env
-
-
-def rss_unit():
-    """os.wait4 ru_maxrss is KiB on Linux, bytes on macOS."""
-    return 1024 if common.os_key() == "linux" else 1
-
-
-def run_once(argv, env):
-    """One fresh process: (exitcode, stdout, stderr, duration_s, peak_rss_bytes).
-
-    stdout/stderr go to temp files so pipes cannot deadlock; the process is
-    reaped with os.wait4 to capture ru_maxrss.
-    """
-    with tempfile.TemporaryFile() as out_f, tempfile.TemporaryFile() as err_f:
-        start = time.monotonic()
-        proc = subprocess.Popen(
-            [str(a) for a in argv], cwd=str(common.ROOT), env=env, stdout=out_f, stderr=err_f
-        )
-        _, status, ru = os.wait4(proc.pid, 0)
-        duration = time.monotonic() - start
-        proc.returncode = os.waitstatus_to_exitcode(status)
-        out_f.seek(0)
-        err_f.seek(0)
-        return proc.returncode, out_f.read(), err_f.read(), duration, ru.ru_maxrss * rss_unit()
-
-
-def trace_syscalls(leader, argv, env):
-    """Run argv under a tracing command; return (exitcode, trace lines).
-
-    `leader` names the tracer and its flags, e.g. ["strace", "-f", "-e",
-    "trace=network"]. The trace goes to a named temp file: descriptors do
-    not survive Popen's default close_fds.
-    """
-    fd, log_path = tempfile.mkstemp(suffix=".trace")
-    os.close(fd)
-    try:
-        proc = subprocess.Popen(
-            [str(a) for a in leader] + ["-o", log_path] + [str(a) for a in argv],
-            cwd=str(common.ROOT),
-            env=env,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-        code = os.waitstatus_to_exitcode(os.waitpid(proc.pid, 0)[1])
-        proc.returncode = code
-        with open(log_path, "r", errors="replace") as f:
-            lines = f.read().splitlines()
-        return code, lines
-    finally:
-        os.unlink(log_path)
 
 
 def run_measured(argv, env):
@@ -202,36 +137,57 @@ def _hex_to_rgba(text):
     return (int(text[0:2], 16), int(text[2:4], 16), int(text[4:6], 16), int(text[6:8], 16))
 
 
-def compare_pixels(rows, width, height, reference):
-    """Classify differences between decoded rows and a reference fixture.
+def orientation(want, got, same_size, swapped_size):
+    if same_size:
+        if got == want[::-1]:
+            return "flip vertical"
+        mirrored = [row[::-1] for row in want]
+        if got == mirrored:
+            return "flip horizontal"
+        if got == mirrored[::-1]:
+            return "rotate 180"
+    if swapped_size:
+        transposed = [list(row) for row in zip(*want)]
+        if got == transposed:
+            return "transpose"
+        if got == [row[::-1] for row in transposed]:
+            return "rotate 90"
+        if got == transposed[::-1]:
+            return "rotate 270"
+    return None
 
-    Returns a list of problems; empty means the image matches. Kinds:
-    dimensions, orientation (rows flipped vertically), channels (some
-    permutation of the four channels maps the reference onto the image),
-    alpha (only alpha differs), pixels (anything else).
-    """
-    want = [[_hex_to_rgba(c) for c in row] for row in reference["rows"]]
-    want_w, want_h = reference["width"], reference["height"]
-    if width != want_w or height != want_h:
-        return [
-            {
-                "kind": "dimensions",
-                "expected": f"{want_w}x{want_h}",
-                "observed": f"{width}x{height}",
-            }
-        ]
-    got = [list(row) for row in rows]
-    if got == want:
-        return []
-    if got == want[::-1]:
-        return [{"kind": "orientation", "expected": "top-down", "observed": "bottom-up"}]
+
+def channel_permutation(want, got):
     for perm in itertools.permutations(range(4)):
         if all(
             tuple(px[i] for i in perm) == w
             for wrow, grow in zip(want, got)
             for w, px in zip(wrow, grow)
         ):
-            return [{"kind": "channels", "permutation": list(perm)}]
+            return list(perm)
+    return None
+
+
+def compare_pixels(rows, width, height, reference):
+    """Classify orientation first, retaining ambiguous channel matches."""
+    want = [[_hex_to_rgba(c) for c in row] for row in reference["rows"]]
+    want_w, want_h = reference["width"], reference["height"]
+    same_size = (width, height) == (want_w, want_h)
+    swapped_size = (width, height) == (want_h, want_w)
+    got = [list(row) for row in rows]
+    if same_size and got == want:
+        return []
+    transform = orientation(want, got, same_size, swapped_size)
+    perm = channel_permutation(want, got) if same_size else None
+    if transform:
+        problem = {"kind": "orientation", "observed": transform}
+        if perm:
+            problem["also_matches"] = f"channels {perm}"
+        return [problem]
+    if not same_size:
+        return [{"kind": "dimensions", "expected": f"{want_w}x{want_h}", "observed": f"{width}x{height}"}]
+    if perm:
+        return [{"kind": "channels", "permutation": perm}]
     if all(g[:3] == w[:3] for wrow, grow in zip(want, got) for w, g in zip(wrow, grow)):
         return [{"kind": "alpha", "expected": "fixture alpha", "observed": "different alpha"}]
     for y, (wrow, grow) in enumerate(zip(want, got)):
@@ -260,7 +216,11 @@ def decode_and_compare(png_bytes, fixture_data, context):
 
 def build_release(compiler, cases):
     """Build the release CLI; record one case either way."""
-    result = common.run_child([compiler, "build", "--release", ENTRY, "-o", BINARY], cwd=common.ROOT)
+    try:
+        result = common.run_child([compiler, "build", "--release", ENTRY, "-o", BINARY], cwd=common.ROOT)
+    except subprocess.TimeoutExpired as exc:
+        record(cases, "build-release", "release build completes", timeout_problem(exc), "failed")
+        return False
     if result.returncode != 0 or not BINARY.is_file():
         detail = (result.stdout + result.stderr).decode("utf-8", "replace").strip()
         print(f"png: release build failed (status {result.returncode})", file=sys.stderr)
@@ -287,48 +247,53 @@ def build_release(compiler, cases):
     return True
 
 
-def timed_case(binary, env, args, fixture_path, count, case_id, cases):
-    """Run the CLI `count` times on `args`, decoding and comparing each PNG.
-
-    Returns (samples, failed); every raw sample is kept.
-    """
+def timed_case(binary, env, args, fixture_path, count, case_id, cases, *, memory=False, floor=None):
+    """Check every PNG, retaining separate duration and peak memory samples."""
+    requirement = "E00-REQ-13" if memory else "E00-REQ-10"
+    expected = f"{count}/{count} fresh processes exit 0 and decode to {fixture_path.name}"
+    metric = "peak_rss_bytes" if memory else "duration_s"
+    if memory:
+        expected += " with independent peak RSS"
+        if memory_method_name() is None:
+            record(cases, case_id, expected, "GNU time not installed", "untested", requirement)
+            return [], False
     fixture_data = load_fixture(fixture_path)
     samples = []
-    failed = False
-    matched = 0
     for i in range(count):
-        code, out, err, duration, peak = run_once([binary, *args], env)
-        problems = []
-        if code != 0:
-            problems.append(
-                {"kind": "exit", "expected": 0, "observed": code, "stderr": err.decode("utf-8", "replace")[:400]}
-            )
+        argv = [binary, *args]
+        try:
+            if memory:
+                result = run_measured(argv, env)
+                if result is None:
+                    break
+                code, out, _, value = result
+            else:
+                code, out, _, duration, _ = run_once(argv, env)
+                value = round(duration, 6)
+        except subprocess.TimeoutExpired as exc:
+            # Stop this series after a hang, but still exercise other cases.
+            samples.append({"run": i, metric: None, "decoded": False, "matched": False,
+                            "problems": [timeout_problem(exc)]})
+            break
+        if code:
+            problems = [{"kind": "exit", "expected": 0, "observed": code}]
         else:
             problems = decode_and_compare(out, fixture_data, f"{case_id} run {i}")
-        samples.append(
-            {
-                "run": i,
-                "duration_s": round(duration, 6),
-                "decoded": code == 0,
-                "matched": not problems,
-            }
-        )
-        for problem in problems:
-            print(f"png: {case_id} run {i}: {problem}", file=sys.stderr)
+        decoded = code == 0 and not any(p["kind"] == "decode" for p in problems)
+        if value is None:
+            problems.append({"kind": "memory", "observed": "GNU time wrote no number"})
+        sample = {"run": i, metric: value, "decoded": decoded, "matched": not problems}
         if problems:
-            failed = True
-        else:
-            matched += 1
-    cases.append(
-        {
-            "id": case_id,
-            "requirement": "E00-REQ-10",
-            "expected": f"{count}/{count} fresh processes exit 0 and decode to {Path(fixture_path).name}",
-            "observed": f"{matched}/{count} match",
-            "outcome": "failed" if failed else "passed",
-        }
-    )
-    return samples, failed
+            sample["problems"] = problems
+        samples.append(sample)
+    matched = sum(s["matched"] for s in samples)
+    observed = {"matched": f"{matched}/{count}"}
+    if memory:
+        observed.update(method=memory_method_name(), floor_peak_rss_bytes=floor)
+    if matched != count:
+        observed["problems"] = [p for s in samples for p in s.get("problems", [])]
+    record(cases, case_id, expected, observed, "passed" if matched == count else "failed", requirement)
+    return samples, matched != count
 
 
 def file_case(binary, env, fixture_path, case_id, cases):
@@ -336,13 +301,17 @@ def file_case(binary, env, fixture_path, case_id, cases):
     fixture_data = load_fixture(fixture_path)
     with tempfile.TemporaryDirectory() as tmp:
         target = Path(tmp) / "probe.png"
-        code, out, err, duration, _ = run_once(
-            [binary, "--probe-png", target, "--sample", "alpha"], env
-        )
+        try:
+            code, out, _, duration, _ = run_once(
+                [binary, "--probe-png", target, "--sample", "alpha"], env
+            )
+        except subprocess.TimeoutExpired as exc:
+            record(cases, case_id, "one PNG file", timeout_problem(exc), "failed")
+            return False, {"duration_s": None}
         problems = []
         if code != 0:
             problems.append(
-                {"kind": "exit", "expected": 0, "observed": code, "stderr": err.decode("utf-8", "replace")[:400]}
+                {"kind": "exit", "expected": 0, "observed": code}
             )
         if out:
             problems.append({"kind": "stdout", "expected": "empty", "observed": f"{len(out)} bytes"})
@@ -367,281 +336,10 @@ def file_case(binary, env, fixture_path, case_id, cases):
         return not problems, {"duration_s": round(duration, 6)}
 
 
-def dynamic_libs(binary):
-    """ldd (Linux) or otool -L (macOS) lines, for the no-window evidence."""
-    tool = "ldd" if common.os_key() == "linux" else "otool"
-    result = common.run_child([tool, str(binary)], cwd=common.ROOT)
-    text = result.stdout.decode("utf-8", "replace")
-    return [line.strip() for line in text.splitlines() if line.strip()]
-
-
-def libs_hit(libs, names):
-    low = [lib.lower() for lib in libs]
-    return {name: [lib for lib in low if name in lib] for name in names if any(name in lib for lib in low)}
-
-
-def window_backend_case(binary, cases):
-    libs = dynamic_libs(binary)
-    hits = libs_hit(libs, WINDOW_LIBS)
-    if hits:
-        print(f"png: window backend libraries found: {hits}", file=sys.stderr)
-    cases.append(
-        {
-            "id": "window-backend-absent",
-            "requirement": "E00-REQ-10",
-            "expected": "no libwayland, libxcb, libX11, libvulkan, libwgpu, AppKit, Metal or QuartzCore",
-            "observed": {
-                "tool": "ldd" if common.os_key() == "linux" else "otool -L",
-                "libs": libs,
-                "hits": hits,
-            },
-            "outcome": "failed" if hits else "passed",
-        }
-    )
-    return not hits, libs
-
-
-def network_case(binary, env, cases):
-    """Zero network syscalls (Linux strace) or a run with network denied (macOS)."""
-    if common.os_key() == "linux":
-        strace = shutil.which("strace")
-        if not strace:
-            cases.append(
-                {
-                    "id": "no-network",
-                    "requirement": "E00-REQ-10",
-                    "expected": "zero network syscalls under strace -f -e trace=network",
-                    "observed": "strace not installed; CI installs it",
-                    "outcome": "untested",
-                }
-            )
-            return True
-        code, lines = trace_syscalls(
-            [strace, "-f", "-e", "trace=network"], [binary, "--probe-png", "-"], env
-        )
-        calls = [line for line in lines if is_network_line(line)]
-        ok = code == 0 and not calls
-        if not ok:
-            print(f"png: no-network: exit {code}, {len(calls)} network syscalls", file=sys.stderr)
-            for line in calls[:20]:
-                print(f"png: no-network: {line}", file=sys.stderr)
-        cases.append(
-            {
-                "id": "no-network",
-                "requirement": "E00-REQ-10",
-                "expected": "strace -f -e trace=network shows zero network syscalls and the run exits 0",
-                "observed": {
-                    "method": "strace",
-                    "exit": code,
-                    "network_syscalls": calls[:20],
-                    "log_lines": len(lines),
-                },
-                "outcome": "passed" if ok else "failed",
-            }
-        )
-        # Positive control: a broken trace must not look clean. The same
-        # strace call must count a socket-opening one-liner.
-        control_code, control_lines = trace_syscalls(
-            [strace, "-f", "-e", "trace=network"],
-            [sys.executable, "-c", POSITIVE_CONTROL_SNIPPET],
-            env,
-        )
-        control_calls = [line for line in control_lines if is_network_line(line)]
-        control_ok = control_code == 0 and len(control_calls) >= 1
-        if not control_ok:
-            print(
-                f"png: network-trace-positive-control: exit {control_code}, "
-                f"{len(control_calls)} counted syscalls",
-                file=sys.stderr,
-            )
-        cases.append(
-            {
-                "id": "network-trace-positive-control",
-                "requirement": "E00-REQ-10",
-                "expected": "the same strace call counts at least one network syscall for a socket-opening python one-liner",
-                "observed": {
-                    "exit": control_code,
-                    "counted": len(control_calls),
-                    "lines": control_calls[:5],
-                },
-                "outcome": "passed" if control_ok else "failed",
-            }
-        )
-        return ok and control_ok
-    sandbox = "/usr/bin/sandbox-exec"
-    if not Path(sandbox).is_file():
-        cases.append(
-            {
-                "id": "no-network",
-                "requirement": "E00-REQ-10",
-                "expected": "run succeeds under sandbox-exec with network* denied",
-                "observed": "sandbox-exec not present on this runner",
-                "outcome": "untested",
-            }
-        )
-        return True
-    code, out, _, _, _ = run_once(
-        [sandbox, "-p", "(version 1)(allow default)(deny network*)", binary, "--probe-png", "-"], env
-    )
-    libs = dynamic_libs(binary)
-    hits = libs_hit(libs, NETWORK_MAC_LIBS)
-    problems = decode_and_compare(out, load_fixture(REFERENCE), "no-network-sandbox")
-    ok = code == 0 and not hits and not problems
-    if not ok:
-        print(
-            f"png: no-network: sandbox exit {code}, network libs {hits}, decode problems {problems}",
-            file=sys.stderr,
-        )
-    cases.append(
-        {
-            "id": "no-network",
-            "requirement": "E00-REQ-10",
-            "expected": "with network* denied the run exits 0 and its PNG decodes to reference.json; no CFNetwork/libnetwork in otool -L",
-            "observed": {"method": "sandbox-exec", "exit": code, "network_libs": hits, "decode_problems": problems},
-            "outcome": "passed" if ok else "failed",
-        }
-    )
-    return ok
-
-
-def dri_case(binary, env, cases):
-    """Evidence that /dev/dri is never opened."""
-    if common.os_key() != "linux":
-        cases.append(
-            {
-                "id": "no-dri-open",
-                "requirement": "E00-REQ-10",
-                "expected": "no /dev/dri open (there is no /dev/dri on macOS)",
-                "observed": "not applicable on macOS; Metal/AppKit/QuartzCore absence is checked under window-backend-absent",
-                "outcome": "untested",
-            }
-        )
-        return True
-    strace = shutil.which("strace")
-    if strace:
-        code, lines = trace_syscalls(
-            [strace, "-f", "-e", "trace=openat,open"], [binary, "--probe-png", "-"], env
-        )
-        dri = [line for line in lines if "/dev/dri" in line]
-        ok = code == 0 and not dri
-        if not ok:
-            print(f"png: no-dri-open: exit {code}, {len(dri)} /dev/dri opens", file=sys.stderr)
-        cases.append(
-            {
-                "id": "no-dri-open",
-                "requirement": "E00-REQ-10",
-                "expected": "strace openat trace shows /dev/dri is never opened",
-                "observed": {
-                    "method": "strace",
-                    "exit": code,
-                    "dri_opens": dri[:20],
-                    "log_lines": len(lines),
-                },
-                "outcome": "passed" if ok else "failed",
-            }
-        )
-        return ok
-    # No strace: fall back to the dynamic library list; libdrm is what opens /dev/dri.
-    libs = dynamic_libs(binary)
-    hits = libs_hit(libs, ("libdrm",))
-    cases.append(
-        {
-            "id": "no-dri-open",
-            "requirement": "E00-REQ-10",
-            "expected": "no libdrm in the dynamic library list (libdrm is what opens /dev/dri)",
-            "observed": {"method": "dynamic library list", "hits": hits},
-            "outcome": "failed" if hits else "passed",
-        }
-    )
-    return not hits
-
-
-def _record_unwritable(cases, case_id, problems):
-    for problem in problems:
-        print(f"png: {case_id}: {problem}", file=sys.stderr)
-    cases.append(
-        {
-            "id": case_id,
-            "requirement": "E00-REQ-11",
-            "expected": "nonzero exit, empty stdout, no new file, existing file intact",
-            "observed": "all four hold" if not problems else str(problems),
-            "outcome": "failed" if problems else "passed",
-        }
-    )
-
-
-def unwritable_cases(binary, cases):
-    """E00-REQ-11: unwritable destinations exit nonzero with no side effects."""
-    ok = True
-    with tempfile.TemporaryDirectory() as tmp:
-        # Missing parent directory.
-        target = Path(tmp) / "missing" / "out.png"
-        code, out, _, _, _ = run_once([binary, "--probe-png", target], minimal_env())
-        problems = []
-        if code == 0:
-            problems.append({"kind": "exit", "expected": "nonzero", "observed": 0})
-        if out:
-            problems.append({"kind": "stdout", "expected": "empty", "observed": f"{len(out)} bytes"})
-        if target.parent.exists():
-            problems.append({"kind": "directory", "expected": "parent still missing", "observed": "parent exists"})
-        _record_unwritable(cases, "unwritable-missing-parent", problems)
-        ok = ok and not problems
-
-        # Read-only directory holding an old file (meaningless as root).
-        if os.geteuid() == 0:
-            cases.append(
-                {
-                    "id": "unwritable-read-only-dir",
-                    "requirement": "E00-REQ-11",
-                    "expected": "nonzero, empty stdout, old file intact",
-                    "observed": "skipped: running as root ignores directory permissions",
-                    "outcome": "untested",
-                }
-            )
-        else:
-            ro = Path(tmp) / "readonly"
-            ro.mkdir()
-            old = ro / "target.png"
-            old.write_bytes(b"OLD")
-            ro.chmod(0o500)
-            try:
-                code, out, _, _, _ = run_once([binary, "--probe-png", old], minimal_env())
-                problems = []
-                if code == 0:
-                    problems.append({"kind": "exit", "expected": "nonzero", "observed": 0})
-                if out:
-                    problems.append({"kind": "stdout", "expected": "empty", "observed": f"{len(out)} bytes"})
-                if old.read_bytes() != b"OLD":
-                    problems.append({"kind": "target", "expected": b"OLD", "observed": "changed"})
-                entries = sorted(p.name for p in ro.iterdir())
-                if entries != ["target.png"]:
-                    problems.append({"kind": "directory", "expected": ["target.png"], "observed": entries})
-                _record_unwritable(cases, "unwritable-read-only-dir", problems)
-                ok = ok and not problems
-            finally:
-                ro.chmod(0o700)
-
-        # The target itself is a directory.
-        dirtarget = Path(tmp) / "dirtarget"
-        dirtarget.mkdir()
-        before = sorted(p.name for p in Path(tmp).iterdir())
-        code, out, _, _, _ = run_once([binary, "--probe-png", dirtarget], minimal_env())
-        problems = []
-        if code == 0:
-            problems.append({"kind": "exit", "expected": "nonzero", "observed": 0})
-        if out:
-            problems.append({"kind": "stdout", "expected": "empty", "observed": f"{len(out)} bytes"})
-        if not dirtarget.is_dir():
-            problems.append({"kind": "target", "expected": "still a directory", "observed": "not a directory"})
-        if sorted(p.name for p in Path(tmp).iterdir()) != before:
-            problems.append({"kind": "directory", "expected": before, "observed": "entries changed"})
-        _record_unwritable(cases, "unwritable-target-is-directory", problems)
-        ok = ok and not problems
-    return ok
-
-
 def summarize(samples):
     durations = [s["duration_s"] for s in samples]
+    if not durations or None in durations:
+        return {"runs": len(samples), "p95_duration_s": None, "median_duration_s": None, "max_duration_s": None}
     return {
         "runs": len(samples),
         "p95_duration_s": stats.p95(durations),
@@ -660,7 +358,7 @@ def memory_summary(samples, floor, method):
         "floor_peak_rss_bytes": floor,
         "at_floor": None,
     }
-    if not samples:
+    if not samples or any(s["peak_rss_bytes"] is None for s in samples):
         return summary
     peaks = [s["peak_rss_bytes"] for s in samples]
     max_peak = max(peaks)
@@ -671,72 +369,18 @@ def memory_summary(samples, floor, method):
     return summary
 
 
-def memory_case(binary, env, fixture_path, count, case_id, cases, floor):
-    """30 runs whose peak RSS is measured independently of this harness.
+def perf_outcome(durations, memory, method):
+    def complete(samples, metric):
+        return len(samples) == RUNS and all(
+            s["matched"] and type(s.get(metric)) in (int, float) and math.isfinite(s[metric])
+            for s in samples
+        )
 
-    Every run's PNG is still decoded and compared. Returns (samples, ok).
-    Without GNU time on Linux the case is untested and no numbers are made.
-    """
-    method = memory_method_name()
-    if method is None:
-        cases.append(
-            {
-                "id": case_id,
-                "requirement": "E00-REQ-13",
-                "expected": f"{count} runs with peak RSS measured independently of the harness (GNU time -f %M)",
-                "observed": "GNU time not installed; CI installs it",
-                "outcome": "untested",
-            }
-        )
-        return [], True
-    fixture_data = load_fixture(fixture_path)
-    samples = []
-    failed = False
-    matched = 0
-    for i in range(count):
-        result = run_measured([binary, "--probe-png", "-"], env)
-        if result is None:
-            failed = True
-            continue
-        code, out, err, peak = result
-        problems = []
-        if code != 0:
-            problems.append(
-                {"kind": "exit", "expected": 0, "observed": code, "stderr": err.decode("utf-8", "replace")[:400]}
-            )
-        elif peak is None:
-            problems.append({"kind": "memory", "expected": "%M max RSS", "observed": "GNU time wrote no number"})
-        else:
-            problems += decode_and_compare(out, fixture_data, f"{case_id} run {i}")
-        samples.append(
-            {
-                "run": i,
-                "peak_rss_bytes": peak,
-                "decoded": code == 0 and peak is not None,
-                "matched": not problems,
-            }
-        )
-        for problem in problems:
-            print(f"png: {case_id} run {i}: {problem}", file=sys.stderr)
-        if problems:
-            failed = True
-        else:
-            matched += 1
-    cases.append(
-        {
-            "id": case_id,
-            "requirement": "E00-REQ-13",
-            "expected": f"{count}/{count} runs exit 0, decode to {Path(fixture_path).name}, "
-            "peak RSS from GNU time -f %M, not from a harness fork",
-            "observed": {
-                "method": method,
-                "matched": f"{matched}/{count}",
-                "floor_peak_rss_bytes": floor,
-            },
-            "outcome": "failed" if failed else "passed",
-        }
-    )
-    return samples, not failed
+    if not complete(durations, "duration_s"):
+        return "failed"
+    if method is None and not memory:
+        return "untested"
+    return "passed" if complete(memory, "peak_rss_bytes") else "failed"
 
 
 def memory_self_check(binary, env, cases, threshold_bytes=8 * 1024 * 1024, blob_bytes=64 * 1024 * 1024):
@@ -812,16 +456,20 @@ def memory_self_check(binary, env, cases, threshold_bytes=8 * 1024 * 1024, blob_
 
 
 def run_check(out_path):
-    """Build, probe, decode, compare; write out_path. Returns 0 or 1."""
+    """Build and probe a fresh binary. Return 0 passed, 1 failed, 3 untested."""
+    Path(out_path).unlink(missing_ok=True)
     cases = []
     compiler = common.compiler_path()
     if not build_release(compiler, cases):
         common.write_report(out_path, "png", "failed", cases)
         return 1
 
-    floor = measure_floor(minimal_env())
+    try:
+        floor = measure_floor(minimal_env())
+    except subprocess.TimeoutExpired as exc:
+        record(cases, "memory-floor", "measure true RSS", timeout_problem(exc), "failed", "E00-REQ-13")
+        floor = None
     configs = {}
-    failed = False
     decode_failed = False
     compared_runs = 0
     for name, extra, unset in CONFIGS:
@@ -829,23 +477,20 @@ def run_check(out_path):
         duration_runs, bad = timed_case(
             BINARY, env, ("--probe-png", "-"), REFERENCE, RUNS, f"probe-png-stdout-{name}-reference", cases
         )
-        failed = failed or bad
         decode_failed = decode_failed or bad
         compared_runs += sum(1 for s in duration_runs if s["matched"])
         alpha_runs, bad = timed_case(
             BINARY, env, ("--probe-png", "-", "--sample", "alpha"), ALPHA, 1, f"probe-png-stdout-{name}-alpha", cases
         )
-        failed = failed or bad
         decode_failed = decode_failed or bad
         compared_runs += sum(1 for s in alpha_runs if s["matched"])
         file_ok, file_run = file_case(BINARY, env, ALPHA, f"probe-png-file-{name}", cases)
-        failed = failed or not file_ok
         decode_failed = decode_failed or not file_ok
-        memory_runs, memory_ok = memory_case(
-            BINARY, env, REFERENCE, RUNS, f"memory-{name}", cases, floor
+        memory_runs, bad = timed_case(
+            BINARY, env, ("--probe-png", "-"), REFERENCE, RUNS, f"memory-{name}", cases,
+            memory=True, floor=floor,
         )
-        failed = failed or not memory_ok
-        decode_failed = decode_failed or not memory_ok
+        decode_failed = decode_failed or bad
         compared_runs += sum(1 for s in memory_runs if s["matched"])
         configs[name] = {
             "env_keys": sorted(env),
@@ -857,23 +502,28 @@ def run_check(out_path):
             "stats": {**summarize(duration_runs), **memory_summary(memory_runs, floor, memory_method_name())},
         }
         s = configs[name]["stats"]
-        peak_text = (
-            f"peak RSS p95 {s['p95_peak_rss_bytes']} B (floor {s['floor_peak_rss_bytes']} B, "
-            f"{'at most' if s['at_floor'] else 'above floor'})"
-            if s["p95_peak_rss_bytes"] is not None
-            else "peak RSS untested (no GNU time)"
-        )
-        print(
-            f"png: {name}: p95 {s['p95_duration_s'] * 1000:.1f} ms over {RUNS} runs, {peak_text}",
-            file=sys.stderr,
-        )
+        if s["p95_duration_s"] is not None:
+            peak_text = "peak RSS unavailable"
+            if s["p95_peak_rss_bytes"] is not None:
+                relation = "at most" if s["at_floor"] else "above floor"
+                peak_text = f"peak RSS p95 {s['p95_peak_rss_bytes']} B (floor {floor} B, {relation})"
+            print(
+                f"png: {name}: p95 {s['p95_duration_s'] * 1000:.1f} ms over {RUNS} runs, {peak_text}",
+                file=sys.stderr,
+            )
 
-    window_ok, libs = window_backend_case(BINARY, cases)
-    network_ok = network_case(BINARY, minimal_env(), cases)
-    dri_ok = dri_case(BINARY, minimal_env(GPU_ENV), cases)
-    unwritable_ok = unwritable_cases(BINARY, cases)
-    self_check_ok = memory_self_check(BINARY, minimal_env(), cases)
-    failed = failed or not (window_ok and network_ok and dri_ok and unwritable_ok and self_check_ok)
+    def check_network_png(data):
+        return decode_and_compare(data, load_fixture(REFERENCE), "no-network-sandbox")
+
+    libs = window_backend_case(BINARY, cases)
+    network_case(BINARY, minimal_env(), cases, check_network_png, libs)
+    dri_case(BINARY, minimal_env(GPU_ENV), cases)
+    unwritable_cases(BINARY, cases)
+    try:
+        memory_self_check(BINARY, minimal_env(), cases)
+    except subprocess.TimeoutExpired as exc:
+        record(cases, "memory-method-independent-of-harness", "measure CLI with and without allocation",
+               timeout_problem(exc), "failed", "E00-REQ-13")
 
     cases.append(
         {
@@ -885,8 +535,8 @@ def run_check(out_path):
             "outcome": "passed" if compared_runs > 0 and not decode_failed else "failed",
         }
     )
-    for name in configs:
-        s = configs[name]["stats"]
+    for name, config in configs.items():
+        s = config["stats"]
         cases.append(
             {
                 "id": f"perf-{name}",
@@ -902,21 +552,22 @@ def run_check(out_path):
                     "floor_peak_rss_bytes": s["floor_peak_rss_bytes"],
                     "at_floor": s["at_floor"],
                 },
-                "outcome": "passed",
+                "outcome": perf_outcome(config["duration_runs"], config["memory_runs"], s["memory_method"]),
             }
         )
 
+    outcome = common.overall(cases)
     common.write_report(
         out_path,
         "png",
-        "failed" if failed else "passed",
+        outcome,
         cases,
         binary=str(BINARY.relative_to(common.ROOT)),
         runs=RUNS,
         dynamic_libs=libs,
         configurations=configs,
     )
-    return 1 if failed else 0
+    return {"passed": 0, "failed": 1, "untested": 3}[outcome]
 
 
 def main(argv=None):
@@ -924,7 +575,15 @@ def main(argv=None):
     parser.add_argument("--out", help="report path (default out/<os>/png.json)")
     args = parser.parse_args(argv)
     out_path = Path(args.out) if args.out else common.ROOT / "out" / common.os_key() / "png.json"
-    return run_check(out_path)
+    try:
+        return run_check(out_path)
+    except Exception as exc:
+        print(f"png: unexpected {type(exc).__name__}", file=sys.stderr)
+        try:
+            out_path.unlink(missing_ok=True)
+        except OSError:
+            print("png: could not remove report", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":

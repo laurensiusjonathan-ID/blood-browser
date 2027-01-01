@@ -138,11 +138,20 @@ def compiler_path(pin_override=None):
     return compiler
 
 
+def overall(cases):
+    """Only an explicit not_applicable case can be omitted without penalty."""
+    outcomes = {case["outcome"] for case in cases}
+    if not outcomes or outcomes - {"passed", "untested", "not_applicable"}:
+        return "failed"
+    return "untested" if "untested" in outcomes else "passed"
+
+
 def write_report(path, check, outcome, cases, **data):
     """Write {schema:1, check, outcome, revision, platform, cases, ...data} as JSON.
 
     outcome is "passed", "failed" or "untested". Each case is a dict with at
-    least id, requirement, expected, observed and outcome.
+    least id, requirement, expected, observed and outcome. A case may also
+    be "not_applicable" with a reason in observed.
     """
     report = {
         "schema": 1,
