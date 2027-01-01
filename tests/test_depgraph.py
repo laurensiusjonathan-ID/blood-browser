@@ -15,6 +15,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tools"))
 
 import common  # noqa: E402
+import depgraph  # noqa: E402
 
 DEPGRAPH = ROOT / "tools" / "depgraph.py"
 
@@ -116,6 +117,23 @@ class DepgraphTestCase(unittest.TestCase):
         result = self.run_check(root)
         self.assertEqual(result.returncode, 1)
         self.assertIn("browser.headless -> ui", result.stderr.decode("utf-8", "replace"))
+
+    def test_unlocked_fetched_dependency_is_not_trusted(self):
+        # Its own name is harmless; what it brings in is unknown until it is locked.
+        root = self.make_workspace({"browser.headless": ([], None), "engine": ([], None)})
+        self.write_headless(root, 'Dep { name: "vt", source: .Blood }')
+        result = self.run_check(root)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("unlocked_dependency: vt", result.stderr.decode("utf-8", "replace"))
+        self.assertFalse((root.parent / "report.json").exists())
+
+    def test_engine_rule_covers_workspace_members_only(self):
+        members = {"engine": [{"name": "color", "kind": "blood"}], "helper": []}
+        graph = {"members": [{"name": n, "deps": d} for n, d in members.items()]}
+        self.assertEqual(depgraph.find_violations(graph, [["engine", "color"]])[0], [])
+        graph["members"][0]["deps"].append({"name": "helper", "kind": "workspace"})
+        found = depgraph.find_violations(graph, [])[0]
+        self.assertEqual([v[1] for v in found], ["engine_workspace_dependency"])
 
     def test_unresolvable_locked_package_fails_closed_and_clears_the_old_report(self):
         root = self.make_workspace({"engine": ([], None)})
