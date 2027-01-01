@@ -257,6 +257,20 @@ def expected_cases(reference, files):
         "dribble": broken("timeout", r16),
         # The reply is the grandchild's pid; the harness checks that it died.
         "grandchild": case(r16, [ping_ok], grandchild=True),
+        # The child left its group, so only a kill of the child itself ends it.
+        "escape_hang": broken("timeout", r16),
+        "escape_close": case(r16, [ping_ok], [hello], exit="", bound_ms=1500),
+        # 26 full replies may wait; the 27th is opened but not queued.
+        "never_read": case(
+            r16,
+            ["child:read_resource:ok"] * 16
+            + [ping_ok]
+            + ["child:read_resource:ok"] * 11
+            + ["controller:ping:backlog"],
+            [hello, ""],
+            effects=27,
+            alive=False,
+        ),
         "session_deadline": broken("timeout", r16, bound_ms=1500),
         "stop_reading": broken("timeout", r16),
         "crash": broken("closed", r16, exit="code 101", stderr=(1, 65536)),

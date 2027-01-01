@@ -154,6 +154,7 @@ class Probe:
         )
         self.raw = bytearray()
         self.lines = queue.Queue()
+        self.last = "start"
         self.reader = threading.Thread(target=self._read, daemon=True)
         self.reader.start()
 
@@ -164,10 +165,15 @@ class Probe:
         self.lines.put(None)
 
     def next(self):
-        line = self.lines.get(timeout=LINE_TIMEOUT_S)
+        try:
+            line = self.lines.get(timeout=LINE_TIMEOUT_S)
+        except queue.Empty:
+            raise RuntimeError(f"the controller is stuck: no line for {LINE_TIMEOUT_S} s after {self.last}") from None
         if line is None:
-            raise RuntimeError("probe ended early")
-        return json.loads(line)
+            raise RuntimeError(f"probe ended early after {self.last}")
+        parsed = json.loads(line)
+        self.last = f"{parsed['event']} {parsed['case']}"
+        return parsed
 
     def go(self):
         self.process.stdin.write(b"go\n")
@@ -302,7 +308,7 @@ def run_cases(binaries, data_dir, expected, marker, extra_fd, stderr):
             if line["fds"] != own_count:
                 problems.append("the controller's own descriptor count changed")
             deadline = want.get("bound_ms", line["deadline_ms"])
-            if not want["alive"] and deadline and name != "expired":
+            if (not want["alive"] or "bound_ms" in want) and deadline and name != "expired":
                 if not within_deadline(wall_ms, deadline):
                     problems.append(f"ended after {wall_ms} ms, deadline {deadline} ms")
             probe.go()
@@ -527,10 +533,14 @@ def run_check(out_path):
     stdout = b""
     with tempfile.TemporaryDirectory(prefix="ipc-probe-") as base:
         data_dir = Path(base)
-        files = {name: f"synthetic {name} content\n".encode() for name in ("granted", "other", "secret")}
+        files = {name: f"synthetic {name} content\n".encode() for name in ("granted", "other")}
         files["large"] = b"x" * 70000
+        files["big"] = b"y" * 65536
         for name, content in files.items():
             (data_dir / f"{name}.txt").write_bytes(content)
+        # No session may read it. A FIFO without a writer blocks whoever opens it, so an
+        # open that the controller does not count still stops the run.
+        os.mkfifo(data_dir / "secret.txt")
         extra_path = data_dir / "inherited.txt"
         extra_path.write_text("synthetic inherited descriptor\n")
         extra_fd = os.open(extra_path, os.O_RDONLY)
@@ -544,7 +554,7 @@ def run_check(out_path):
                     )
                     cases += orphan_cases(binaries, data_dir, log)
                     cases += renderer_cases(binaries["renderer"], reference, marker, extra_fd)
-                except (RuntimeError, OSError, ValueError, KeyError, queue.Empty, subprocess.SubprocessError) as error:
+                except (RuntimeError, OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
                     print(f"ipc: harness stopped: {type(error).__name__}: {error}", file=sys.stderr)
                     cases.append(
                         check_case("harness", "E00-REQ-18", "complete", "stopped", [str(error)])

@@ -15,6 +15,9 @@ pub const NESTED_MAX: u64 = 16
 /// Cancelled requests whose replies may still be on the way.
 const CANCELLED_MAX: u64 = 8
 const DECISIONS_MAX: u64 = 256
+/// Bytes that may wait for a child to read them: every reply one call can ask for,
+/// every cancelled request, the live one and a spare for their short errors.
+const BACKLOG_MAX: u64 = (NESTED_MAX + CANCELLED_MAX + 2) * (browser.ipc.HEADER_LEN + browser.ipc.DEFAULT_MAX)
 
 const READ_SLICE_NS: u64 = 5000000
 const WRITE_SLICE_NS: u64 = 1000000
@@ -161,7 +164,7 @@ priv fn Channel.drop_pending(mut channel: Channel, at: u64) {
 
 /// Queues a request and returns its id. Only one request may be live at a time.
 pub fn Channel.begin(mut channel: Channel, op: u8, payload: [u8]) -> u64
-    needs { std.sys.Process, std.sys.Clock, std.sys.Stdio }
+    needs { std.sys.Process, std.sys.Clock, std.sys.Stdio, ControllerSys }
     fails { Fault }
 {
     if channel.child.is_none() {
@@ -207,14 +210,19 @@ pub fn Channel.begin(mut channel: Channel, op: u8, payload: [u8]) -> u64
     let id = channel.next_request
     channel.next_request += 1
     channel.pending.push(Pending { id, op, width, height, expect, nested: 0, cancelled: false })
-    channel.queue(.Request, op, id, payload)
+    let queued: std.Result<(), Fault> = try channel.queue(.Request, op, id, payload)
+    if queued is .Err(fault) {
+        channel.record("controller", op, false, fault.reason())
+        channel.end(fault)
+        fail fault
+    }
     channel.send_now()
     id
 }
 
 /// Writes what the pipe takes at once, so the child can start before `wait`. A
 /// broken pipe is left for `wait` to report.
-priv fn Channel.send_now(mut channel: Channel) needs { std.sys.Process } {
+priv fn Channel.send_now(mut channel: Channel) needs { std.sys.Process, ControllerSys } {
     let taken = std.mem.replace(mut channel.child, .None)
     let .Some(child) = move taken else { return }
     let _ = channel.flush(mut child) ?? 0
@@ -231,7 +239,7 @@ pub fn Channel.cancel(mut channel: Channel, id: u64) {
 /// Reads until the reply to `id`, serving the child's requests on the way.
 /// `deadline_ns` covers the whole exchange: writes, reads and nested requests.
 pub fn Channel.wait(mut channel: Channel, id: u64, deadline_ns: u64) -> Vec<u8>
-    needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Stdio }
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Stdio, ControllerSys }
     fails { Fault }
 {
     if channel.child.is_none() {
@@ -267,7 +275,7 @@ pub fn Channel.wait(mut channel: Channel, id: u64, deadline_ns: u64) -> Vec<u8>
 
 /// `begin` and `wait`.
 pub fn Channel.call(mut channel: Channel, op: u8, payload: [u8], deadline_ns: u64) -> Vec<u8>
-    needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Stdio }
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Stdio, ControllerSys }
     fails { Fault }
 {
     let id = channel.begin(op, payload)?
@@ -276,16 +284,16 @@ pub fn Channel.call(mut channel: Channel, op: u8, payload: [u8], deadline_ns: u6
 
 /// Returns a borrowed-out child to the channel. The slot is empty at that point;
 /// a second child there would be killed, never dropped.
-priv fn Channel.put_back(mut channel: Channel, move child: std.sys.IoChild) needs { std.sys.Process } {
+priv fn Channel.put_back(mut channel: Channel, move child: std.sys.IoChild) needs { std.sys.Process, ControllerSys } {
     let old = move channel.child
     channel.child = .Some(move child)
-    if move old is .Some(extra) { std.sys.IoChild.abort(move extra) }
+    if move old is .Some(extra) { end_child(move extra) }
 }
 
 /// Runs the exchange for `target` (0: the Ready message) and ends the child on a
 /// fatal fault.
 priv fn Channel.drive(mut channel: Channel, target: u64, deadline_ns: u64) -> Vec<u8>
-    needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Stdio }
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Stdio, ControllerSys }
     fails { Fault }
 {
     // `IoChild` is linear: take it out, borrow it, then put it back or consume it.
@@ -388,7 +396,20 @@ priv fn Channel.flush(mut channel: Channel, mut child: std.sys.IoChild) -> u64 f
     n
 }
 
-priv fn Channel.queue(mut channel: Channel, kind: browser.ipc.Kind, op: u8, request: u64, payload: [u8]) {
+/// Fails once the child has left too much unread. A child may answer without ever
+/// reading, so no deadline would end such a session.
+priv fn Channel.queue(mut channel: Channel, kind: browser.ipc.Kind, op: u8, request: u64, payload: [u8])
+    fails { Fault }
+{
+    let waiting = channel.outbox.len() - channel.sent
+    if waiting + browser.ipc.HEADER_LEN + payload.len() > BACKLOG_MAX { fail .Backlog }
+    if channel.sent >= BACKLOG_MAX {
+        // Drop what is already written, so a slow reader cannot grow the buffer either.
+        let rest = std.bytes.Bytes.new()
+        rest.push_bytes(channel.outbox.view_of()[channel.sent..channel.outbox.len()])
+        channel.outbox = move rest
+        channel.sent = 0
+    }
     let header = browser.ipc.Header {
         kind,
         op,
@@ -493,11 +514,11 @@ priv fn Channel.serve(mut channel: Channel, h: browser.ipc.Header, payload: [u8]
     match move verdict {
         .Ok(content) => {
             channel.record("child", h.op, true, "ok")
-            channel.queue(.Reply, h.op, h.request, content.view_of())
+            channel.queue(.Reply, h.op, h.request, content.view_of())?
         },
         .Err(reason) => {
             channel.record("child", h.op, false, reason)
-            channel.queue(.Error, h.op, h.request, std.bytes.of_str(reason).view_of())
+            channel.queue(.Error, h.op, h.request, std.bytes.of_str(reason).view_of())?
         },
     }
 }
@@ -524,12 +545,12 @@ priv fn Channel.decide(mut channel: Channel, op: u8, payload: [u8], cancelled: b
 
 /// Kills the process group, reaps, and logs lengths and known codes only.
 priv fn Channel.reap(mut channel: Channel, move child: std.sys.IoChild, fault: Fault)
-    needs { std.sys.Process, std.sys.Stdio }
+    needs { std.sys.Process, std.sys.Stdio, ControllerSys }
 {
     // A child that closed its pipes may be exiting: give it a moment to say how.
     if fault is .Closed | .Truncated { channel.note_exit(mut child, EXIT_WAIT_NS) }
     channel.drain_stderr(mut child)
-    std.sys.IoChild.abort(move child)
+    end_child(move child)
     channel.pending = Vec.new()
     channel.inbox.clear()
     channel.outbox.clear()
@@ -557,7 +578,7 @@ priv fn Channel.log_end(channel: Channel, reason: str) needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("controller: child ended reason=$reason stderr_bytes=${channel.stderr_len} codes=[${codes.trim()}]")
 }
 
-priv fn Channel.end(mut channel: Channel, fault: Fault) needs { std.sys.Process, std.sys.Stdio } {
+priv fn Channel.end(mut channel: Channel, fault: Fault) needs { std.sys.Process, std.sys.Stdio, ControllerSys } {
     let taken = std.mem.replace(mut channel.child, .None)
     if move taken is .Some(child) { channel.reap(move child, fault) }
 }
@@ -574,22 +595,22 @@ pub struct Summary {
     pub decisions: Vec<Decision>,
 }
 
-priv fn Channel.shutdown(mut channel: Channel) needs { std.sys.Process, std.sys.Stdio } {
+priv fn Channel.shutdown(mut channel: Channel) needs { std.sys.Process, std.sys.Stdio, ControllerSys } {
     let taken = std.mem.replace(mut channel.child, .None)
     let .Some(child) = move taken else { return }
     std.sys.IoChild.close_stdin(mut child)
     channel.note_exit(mut child, CLOSE_WAIT_NS)
     channel.drain_stderr(mut child)
-    std.sys.IoChild.abort(move child)
+    end_child(move child)
     if channel.stderr_len > 0 { channel.log_end("closed_by_controller") }
 }
 
 /// Closes stdin, waits briefly for the child to leave, then kills what is left of its
 /// process group and reaps. Every channel ends here, including a failed one.
-pub fn Channel.close(move channel: Channel) -> Summary needs { std.sys.Process, std.sys.Stdio } {
+pub fn Channel.close(move channel: Channel) -> Summary needs { std.sys.Process, std.sys.Stdio, ControllerSys } {
     let owned = move channel
     owned.shutdown()
     let Channel { child, effects, discarded, stderr_len, exit, decisions, .. } = move owned
-    if move child is .Some(extra) { std.sys.IoChild.abort(move extra) }
+    if move child is .Some(extra) { end_child(move extra) }
     Summary { effects, discarded, stderr_bytes: stderr_len, exit, decisions }
 }

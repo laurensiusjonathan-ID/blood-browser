@@ -130,7 +130,7 @@ priv fn granting(name: str, mode: str, grant: str) -> Setup {
 
 priv fn resources(dir: str) -> Vec<browser.controller.Resource> {
     let map: Vec<browser.controller.Resource> = Vec.new()
-    for name in ["granted", "other", "secret", "large"] {
+    for name in ["granted", "other", "secret", "large", "big"] {
         map.push(browser.controller.Resource { name: name.clone(), path: "$dir/$name.txt" })
     }
     map
@@ -191,7 +191,7 @@ priv fn announce(case: str, channel: browser.controller.Channel) needs { std.sys
 
 /// Runs one step and records its reply and time.
 priv fn attempt(mut channel: browser.controller.Channel, step: Step, deadline_ns: u64, mut out: Event)
-    needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Stdio }
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Stdio, browser.controller.ControllerSys }
 {
     let timer = std.time.Timer.start()
     let result: std.Result<Vec<u8>, browser.controller.Fault> = try channel.call(step.op, step.payload.view_of(), deadline_ns)
@@ -217,7 +217,7 @@ priv fn end_case(mut out: Event) needs { std.sys.Fs, std.sys.Stdio } {
 }
 
 /// Closes the channel and moves what it recorded into the case's last line.
-priv fn take_summary(move channel: browser.controller.Channel, mut out: Event) needs { std.sys.Process, std.sys.Stdio } {
+priv fn take_summary(move channel: browser.controller.Channel, mut out: Event) needs { std.sys.Process, std.sys.Stdio, browser.controller.ControllerSys } {
     let summary = channel.close()
     out.effects += summary.effects
     out.discarded += summary.discarded
@@ -308,7 +308,7 @@ priv fn expiry_case(paths: Paths)
 
 /// Both sessions live: requests overlap and are read in the other order.
 priv fn interleave(mut a: browser.controller.Channel, mut b: browser.controller.Channel, mut out_a: Event, mut out_b: Event)
-    needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Stdio }
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Stdio, browser.controller.ControllerSys }
 {
     let first = read("granted")
     let second = read("other")
@@ -483,6 +483,9 @@ priv fn hostile_cases(paths: Paths)
     plain_case(paths, deadline, one(hello()), OK_NS)
     plain_case(paths, setup("dribble", "dribble"), one(hello()), FAIL_NS)
     plain_case(paths, setup("grandchild", "grandchild"), one(hello()), OK_NS)
+    plain_case(paths, setup("escape_hang", "escape_hang"), one(hello()), FAIL_NS)
+    plain_case(paths, setup("escape_close", "escape_close"), one(hello()), OK_NS)
+    plain_case(paths, granting("never_read", "never_read", "big"), two(hello(), hello()), OK_NS)
     let big: Vec<u8> = Vec.filled(65536, 7)
     plain_case(paths, setup("stop_reading", "stop_reading"), one(ping(big.view_of())), FAIL_NS)
     for mode in ["crash", "close_channel", "garbage_stderr", "stderr_flood", "no_ready"] {

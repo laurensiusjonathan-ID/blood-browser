@@ -9,6 +9,12 @@ pub extern service ChildSys {
     fn fcntl(fd: i32, cmd: i32) -> i32 = "fcntl";
     @target(os = "linux", os = "macos")
     fn close(fd: i32) -> i32 = "close";
+    @target(os = "linux", os = "macos")
+    fn getppid() -> i32 = "getppid";
+    @target(os = "linux", os = "macos")
+    fn getpgid(pid: i32) -> i32 = "getpgid";
+    @target(os = "linux", os = "macos")
+    fn setpgid(pid: i32, pgid: i32) -> i32 = "setpgid";
 }
 
 const F_GETFD: i32 = 1
@@ -113,6 +119,31 @@ priv fn grandchild() -> u32 needs { std.sys.Process } fails { Stop } {
     }
 }
 
+/// Leaves a helper in this process group and moves to the controller's, so that a
+/// kill of the group reaches the helper but not this process.
+priv fn escape_group() needs { std.sys.Process, ChildSys } fails { Stop } {
+    let _ = grandchild()?
+    if ChildSys.setpgid(0, ChildSys.getpgid(ChildSys.getppid())) != 0 { fail .Protocol }
+}
+
+/// Asks for `big` as often as allowed and answers, twice, without reading anything.
+/// The pause lets the controller send the second request, whose id is predictable.
+priv fn never_read(h: browser.ipc.Header, body: [u8])
+    needs { std.sys.Stdio, std.sys.Clock }
+    fails { std.sys.IoError, browser.ipc.LimitError }
+{
+    for turn in 0..2u64 {
+        let header = h
+        header.request = h.request + turn
+        header.kind = .Request
+        header.op = browser.ipc.OP_READ_RESOURCE
+        for _ in 0..16 { send(header, std.bytes.of_str("big").view_of())? }
+        header.op = h.op
+        reply(header, body)?
+        std.time.sleep(std.time.millis(500))
+    }
+}
+
 /// One answer per request, each mode breaking exactly one rule.
 priv fn answer(mode: str, message: Message, served: u64) -> bool
     needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Process, ChildSys }
@@ -208,6 +239,16 @@ priv fn answer(mode: str, message: Message, served: u64) -> bool
             put(wire.view_of()[i..i + 1])?
             std.time.sleep(std.time.millis(100))
         }
+    } else if mode == "escape_hang" {
+        escape_group()?
+        hang()
+    } else if mode == "escape_close" {
+        escape_group()?
+        reply(h, body)?
+        hang()
+    } else if mode == "never_read" {
+        never_read(h, body)?
+        hang()
     } else if mode == "grandchild" {
         reply(h, std.bytes.of_str("${grandchild()?}").view_of())?
     } else {

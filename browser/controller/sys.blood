@@ -1,10 +1,12 @@
-/// The two things std does not offer: this process's id, and closing the door on
-/// inherited descriptors before a spawn (E00-S6).
+/// What std does not offer: this process's id, closing the door on inherited
+/// descriptors before a spawn, and a kill that names one process (E00-S6).
 namespace browser.controller
 
 pub extern service ControllerSys {
     @target(os = "linux", os = "macos")
     fn getpid() -> i32 = "getpid";
+    @target(os = "linux", os = "macos")
+    fn kill(pid: i32, signal: i32) -> i32 = "kill";
     @target(os = "linux")
     fn close_range(nr: i64, ...first: u32, last: u32, flags: u32) -> i64 fails { std.os.Errno } = "syscall";
     @target(os = "macos")
@@ -16,6 +18,7 @@ pub extern service ControllerSys {
 const SYS_CLOSE_RANGE: i64 = 436
 const CLOSE_RANGE_CLOEXEC: u32 = 4
 const F_SETFD: i32 = 2
+const SIGKILL: i32 = 9
 const FD_CLOEXEC: i32 = 1
 
 /// Marks every descriptor above stderr close-on-exec, so a child gets only its three
@@ -34,4 +37,18 @@ priv fn seal_descriptors() needs { ControllerSys } fails { Fault } {
     } else {
         fail .Spawn
     }
+}
+
+/// Kills and reaps a child, whatever it did to its process group.
+///
+/// `IoChild.abort` signals the group, and falls back to the child itself only when
+/// that reached nobody. A child that left a helper behind in its group and moved to
+/// another one would survive, and `abort` would then wait for it without a limit.
+/// The child is not reaped while `pid` is nonzero, so the id cannot be reused yet.
+priv fn end_child(move child: std.sys.IoChild) needs { std.sys.Process, ControllerSys } {
+    let pid = std.sys.IoChild.pid(child)
+    if pid != 0 {
+        let _ = ControllerSys.kill(pid.to_i32(), SIGKILL)
+    }
+    std.sys.IoChild.abort(move child)
 }

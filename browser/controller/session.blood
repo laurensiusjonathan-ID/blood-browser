@@ -40,6 +40,8 @@ priv struct Session {
     RequestId,
     StderrLimit,
     Flood,
+    /// The child does not read what it is sent.
+    Backlog,
     Io,
     Expired,
     /// The channel is already gone.
@@ -65,6 +67,7 @@ pub fn Fault.reason(f: Fault) -> str {
         .RequestId => "request_id",
         .StderrLimit => "stderr_limit",
         .Flood => "flood",
+        .Backlog => "backlog",
         .Io => "io",
         .Expired => "expired",
         .Ended => "ended",
