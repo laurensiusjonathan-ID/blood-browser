@@ -1,9 +1,9 @@
 """Foundation verify driver (E00-S2).
 
 `verify.py [--out DIR]` runs, in order: blood check, blood lint, blood test,
-depgraph check, pattern check. It prints one line `ok|FAIL name (ms)` per
+depgraph, pattern and PNG checks. It prints `ok|FAIL|UNTESTED name (ms)` per
 step, runs every step even after a failure, prints the compiler's own
-diagnostics for check/lint/test failures, and exits 1 if any step failed.
+diagnostics for check/lint/test failures, and exits 1 for failures or untested steps.
 
 This is the shared command for S3, S5 and S6; add steps to the list below.
 """
@@ -17,6 +17,7 @@ from pathlib import Path
 import common
 import depgraph
 import pattern
+import png_probe
 
 
 def blood_step(subcommand):
@@ -34,7 +35,8 @@ def blood_step(subcommand):
 
 def tool_step(run_check, report_name):
     def step(out_dir):
-        return run_check(out_dir / report_name) == 0
+        code = run_check(out_dir / report_name)
+        return None if code == 3 else code == 0
 
     return step
 
@@ -45,11 +47,12 @@ STEPS = (
     ("test", lambda out_dir: blood_step("test")()),
     ("depgraph", tool_step(depgraph.run_check, "depgraph.json")),
     ("pattern", tool_step(pattern.run_check, "pattern.json")),
+    ("png", tool_step(png_probe.run_check, "png.json")),
 )
 
 
 def run_step(step, out_dir):
-    """Whether the step passed. A step that stops early fails; later steps still run."""
+    """True if the step passed, None if it is untested. A step that stops early fails; later steps still run."""
     try:
         return step(out_dir)
     except SystemExit as e:
@@ -78,7 +81,8 @@ def main(argv=None):
         start = time.monotonic()
         ok = run_step(step, out_dir)
         elapsed_ms = int((time.monotonic() - start) * 1000)
-        print(f"{'ok' if ok else 'FAIL'} {name} ({elapsed_ms})")
+        label = "UNTESTED" if ok is None else "ok" if ok else "FAIL"
+        print(f"{label} {name} ({elapsed_ms})")
         failed = failed or not ok
     return 1 if failed else 0
 
