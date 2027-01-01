@@ -1,0 +1,118 @@
+"""macOS window helpers for the window probe (E00-S3).
+
+osascript System Events for focus, bounds, typing, resize and the close
+button (AXPress); screencapture -x -R for an independent screen grab.
+
+Written from Apple's scripting documentation and pkg/ui/README.md; every
+entry point raises MacWinError with a stable error class. UNTESTED locally:
+this code has only run on the macos-15 GitHub Actions runner through CI.
+Typing (Accessibility) and screen capture (Screen Recording) need TCC
+permission on the runner; failures surface as the "tcc_accessibility" and
+"tcc_screen_recording" error classes.
+"""
+
+import os
+import subprocess
+import time
+
+
+class MacWinError(Exception):
+    def __init__(self, errclass, detail):
+        super().__init__(f"{errclass}: {detail}")
+        self.errclass = errclass
+        self.detail = detail
+
+
+OSASCRIPT_TIMEOUT_S = 30
+
+
+def _run(argv, what):
+    try:
+        r = subprocess.run(argv, capture_output=True, text=True, timeout=OSASCRIPT_TIMEOUT_S)
+    except (OSError, subprocess.SubprocessError) as e:
+        raise MacWinError(f"{what}_failed", str(e)) from None
+    if r.returncode != 0:
+        err = (r.stderr or r.stdout).strip()
+        lowered = err.lower()
+        if "assistive access" in lowered or "accessibility" in lowered or "not allowed" in lowered:
+            raise MacWinError("tcc_accessibility", err)
+        raise MacWinError(what, err or f"exit {r.returncode}")
+    return (r.stdout or "").strip()
+
+
+def _process_ref(pid):
+    return f'(first application process whose unix id is {pid})'
+
+
+def focus_app(pid):
+    _run(
+        ["osascript", "-e",
+         f'tell application "System Events" to set frontmost of {_process_ref(pid)} to true'],
+        "focus_app",
+    )
+
+
+def window_bounds(pid):
+    """(x, y, w, h) of the app's window 1 in points, from System Events."""
+    out = _run(
+        ["osascript", "-e",
+         f'tell application "System Events" to tell {_process_ref(pid)} '
+         'to get {position, size} of window 1'],
+        "window_bounds",
+    )
+    parts = [p.strip() for p in out.replace(" missed value", "").split(",")]
+    if len(parts) != 4 or not all(p.lstrip("-").isdigit() for p in parts):
+        raise MacWinError("window_bounds", f"unparsable output: {out!r}")
+    return tuple(int(p) for p in parts)
+
+
+def type_text(text):
+    _run(
+        ["osascript", "-e", f'tell application "System Events" to keystroke "{text}"'],
+        "keystroke",
+    )
+
+
+def resize_window(pid, w, h):
+    _run(
+        ["osascript", "-e",
+         f'tell application "System Events" to tell {_process_ref(pid)} '
+         f'to set size of window 1 to {{{w}, {h}}}'],
+        "resize_window",
+    )
+
+
+def close_window(pid):
+    """AXPress the window's close button (the AXCloseButton subrole)."""
+    _run(
+        ["osascript", "-e",
+         f'tell application "System Events" to tell {_process_ref(pid)} '
+         'to click (first button of window 1 whose subrole is "AXCloseButton")'],
+        "close_window",
+    )
+
+
+def capture_region(x, y, w, h, path):
+    """Grab a screen rectangle to `path` as PNG (needs Screen Recording TCC)."""
+    try:
+        r = subprocess.run(
+            ["screencapture", "-x", "-R", f"{x},{y},{w},{h}", str(path)],
+            capture_output=True, text=True, timeout=OSASCRIPT_TIMEOUT_S,
+        )
+    except (OSError, subprocess.SubprocessError) as e:
+        raise MacWinError("capture_failed", str(e)) from None
+    if r.returncode != 0:
+        err = (r.stderr or r.stdout).strip()
+        lowered = err.lower()
+        if "not authorized" in lowered or "could not be authorized" in lowered or "permission" in lowered:
+            raise MacWinError("tcc_screen_recording", err)
+        raise MacWinError("capture_failed", err or f"exit {r.returncode}")
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        try:
+            if os.path.getsize(path) > 0:
+                return
+        except OSError:
+            pass
+        time.sleep(0.05)
+    raise MacWinError("capture_failed", "screencapture wrote no file")
