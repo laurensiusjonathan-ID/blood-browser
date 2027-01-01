@@ -16,6 +16,7 @@ from pathlib import Path
 import common
 import depgraph
 import pattern
+import png_probe
 
 
 def blood_step(subcommand):
@@ -44,6 +45,7 @@ STEPS = (
     ("test", lambda out_dir: blood_step("test")()),
     ("depgraph", tool_step(depgraph.run_check, "depgraph.json")),
     ("pattern", tool_step(pattern.run_check, "pattern.json")),
+    ("png", tool_step(png_probe.run_check, "png.json")),
 )
 
 
