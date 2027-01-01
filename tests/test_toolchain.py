@@ -13,10 +13,16 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import unittest
+from unittest import mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "tools"))
+
+import toolchain  # noqa: E402
+
 TOOLCHAIN = ROOT / "tools" / "toolchain.py"
 MARKER = "marker-7f3a"
 FAKE_VERSION_OK = "blood 0.0.30 (#b47e811c, store vintage #0a10e4f8)"
@@ -168,6 +174,95 @@ class ToolchainTestCase(unittest.TestCase):
         self.assertIn("2" * 64, stderr)
         self.assert_no_leak(result)
         self.assertFalse(target.exists(), "checksum mismatch must leave nothing installed")
+
+    def fake_install(self, script):
+        """A toolchain whose receipt is valid but whose compiler is `script`."""
+        pin, key = toolchain.load_pin(), platform_key()
+        target = self.tmp / pin["version"]
+        (target / "std-store").mkdir(parents=True)
+        (target / "std-store" / "std.bin").write_text("std\n")
+        blood = target / "blood"
+        blood.write_text(f'#!/bin/sh\nif [ "$1" = --version ]; then echo "{FAKE_VERSION_OK}"; exit; fi\n{script}\n')
+        blood.chmod(0o755)
+        receipt = {
+            "version": pin["version"],
+            "platform": key,
+            "url": pin["archives"][key]["url"],
+            "archive_sha256": pin["archives"][key]["sha256"],
+            "blood_sha256": toolchain.sha256_file(blood),
+            "tree_sha256": toolchain.tree_sha256(target),
+        }
+        (target / "receipt.json").write_text(json.dumps(receipt))
+        return target, pin, key
+
+    def probe_exit(self, **patches):
+        """Runs the probe in this process, on a toolchain under self.tmp."""
+        with mock.patch.multiple(toolchain, TOOLCHAIN_DIR=self.tmp, **patches):
+            with self.assertRaises(SystemExit) as stopped:
+                toolchain.main(["probe", "--out", str(self.report)])
+        return stopped.exception.code
+
+    def test_receipt_covers_every_installed_file(self):
+        target, pin, key = self.fake_install("exit 1")
+        self.assertTrue(toolchain.receipt_ok(target, pin, key))
+        std = target / "std-store" / "std.bin"
+        std.write_text("altered\n")
+        self.assertFalse(toolchain.receipt_ok(target, pin, key))
+        std.unlink()
+        self.assertFalse(toolchain.receipt_ok(target, pin, key))
+
+    def test_altered_installed_compiler_never_runs(self):
+        target, _, _ = self.fake_install("exit 1")
+        ran = self.tmp / "ran"
+        (target / "blood").write_text(f'#!/bin/sh\ntouch "{ran}"\necho "{FAKE_VERSION_OK}"\n')
+        self.assertEqual(self.probe_exit(), 5)
+        self.assertFalse(ran.exists(), "an altered compiler was run")
+
+    def test_compiler_that_is_not_a_program_exits_3(self):
+        junk = self.tmp / "blood"
+        junk.write_bytes(b"\x00\x01\x02 not a program")
+        junk.chmod(0o755)
+        result = run_toolchain("probe", "--compiler", str(junk), "--out", str(self.report))
+        self.assertEqual(result.returncode, 3)
+        stderr = result.stderr.decode("utf-8", "replace")
+        self.assertIn("compiler_not_runnable", stderr)
+        self.assertNotIn("Traceback", stderr)
+        self.assertNotIn(str(self.tmp), stderr)
+        self.assert_no_report()
+
+    def test_two_different_binaries_exit_7(self):
+        # `build -o BINARY`: same output both times, but a different file.
+        self.fake_install(
+            'printf \'#!/bin/sh\\n# %s\\nprintf "blood-probe 1\\\\nchecksum 2426689733\\\\n"\\n\' "$$" > "$3"\n'
+            'chmod +x "$3"'
+        )
+        with mock.patch.object(toolchain, "die", side_effect=toolchain.die) as died:
+            self.assertEqual(self.probe_exit(), 7)
+        self.assertIn("binary_mismatch", died.call_args[0][1])
+        self.assert_no_report()
+
+    def test_unreadable_pin_removes_the_old_report(self):
+        self.report.write_text('{"outcome": "passed"}')
+        bad = self.tmp / "pin.json"
+        bad.write_text("{")
+        owner = sys.modules[toolchain.load_pin.__module__]
+        with mock.patch.object(owner, "PIN_PATH", bad):
+            self.assertEqual(self.probe_exit(), 1)
+        self.assert_no_report()
+
+    def test_timeout_kills_what_the_child_started(self):
+        pid_file = self.tmp / "pid"
+        owner = sys.modules[toolchain.run_child.__module__]
+        with mock.patch.object(owner, "CHILD_TIMEOUT_S", 1):
+            with self.assertRaises(subprocess.TimeoutExpired):
+                toolchain.run_child(["/bin/sh", "-c", f'sleep 60 & echo $! > "{pid_file}"; wait'], cwd=self.tmp)
+        pid = int(pid_file.read_text())
+        for _ in range(50):
+            state = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True).stdout
+            if not state.strip() or state.strip().startswith("Z"):
+                return
+            time.sleep(0.05)
+        self.fail("the grandchild survived the timeout")
 
     def test_probe_passes_with_installed_toolchain(self):
         installed = ROOT / ".toolchain" / "0.0.30" / "blood"

@@ -11,6 +11,7 @@ This is the shared command for S3, S5 and S6; add steps to the list below.
 import argparse
 import sys
 import time
+import traceback
 from pathlib import Path
 
 import common
@@ -34,7 +35,13 @@ def blood_step(subcommand):
 
 def tool_step(run_check, report_name):
     def step(out_dir):
-        return run_check(out_dir / report_name) == 0
+        # An old report must not outlive a check that fails or crashes.
+        (out_dir / report_name).unlink(missing_ok=True)
+        try:
+            return run_check(out_dir / report_name) == 0
+        except Exception:
+            traceback.print_exc()
+            return False
 
     return step
 
