@@ -256,13 +256,41 @@ class ToolchainTestCase(unittest.TestCase):
         with mock.patch.object(owner, "CHILD_TIMEOUT_S", 1):
             with self.assertRaises(subprocess.TimeoutExpired):
                 toolchain.run_child(["/bin/sh", "-c", f'sleep 60 & echo $! > "{pid_file}"; wait'], cwd=self.tmp)
-        pid = int(pid_file.read_text())
+        self.assert_gone(int(pid_file.read_text()))
+
+    def assert_gone(self, pid):
         for _ in range(50):
             state = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True).stdout
             if not state.strip() or state.strip().startswith("Z"):
                 return
             time.sleep(0.05)
-        self.fail("the grandchild survived the timeout")
+        self.fail("a child outlived its parent")
+
+    def test_terminating_the_probe_stops_its_child(self):
+        pid_file = self.tmp / "pid"
+        script = (
+            "import sys; sys.path.insert(0, sys.argv[1]); import toolchain; toolchain.exit_on_signals(); "
+            "toolchain.run_child(['/bin/sh', '-c', 'echo $$ > \"$0\"; exec sleep 60', sys.argv[2]], cwd='/')"
+        )
+        parent = subprocess.Popen([sys.executable, "-c", script, str(ROOT / "tools"), str(pid_file)])
+        self.addCleanup(parent.kill)
+        deadline = time.monotonic() + 10
+        while not (pid_file.exists() and pid_file.read_text().strip()) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        parent.terminate()
+        self.assertEqual(parent.wait(timeout=10), 128 + 15)
+        self.assert_gone(int(pid_file.read_text()))
+
+    def test_timeout_is_not_held_by_a_process_that_left_the_group(self):
+        escape = "import os, time; os.setsid(); time.sleep(6)"
+        owner = sys.modules[toolchain.run_child.__module__]
+        start = time.monotonic()
+        with mock.patch.object(owner, "CHILD_TIMEOUT_S", 1):
+            with self.assertRaises(subprocess.TimeoutExpired):
+                toolchain.run_child(
+                    ["/bin/sh", "-c", '"$0" -c "$1" & wait', sys.executable, escape], cwd=self.tmp
+                )
+        self.assertLess(time.monotonic() - start, 4)
 
     def test_probe_passes_with_installed_toolchain(self):
         installed = ROOT / ".toolchain" / "0.0.30" / "blood"
