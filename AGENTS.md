@@ -13,7 +13,7 @@ A browser written in Blood: one CPU document engine serving a native desktop app
 - Never log or commit cookies, tokens, form values, page content, queries or credentials. The repository is public.
 - Do not force-push to retrigger CI or bypass a failed check. Fix the failure, and fix or technically rebut each review finding.
 - Never commit `.agents/`, `.claude/`, `.zcode/`, `_bmad/` or `_bmad-output/`. They are gitignored; do not force-add them. Commit `skills-lock.json` when skill versions change.
-- Changes to an access boundary (sandbox, IPC, permissions, sessions, network, TLS, automation) need a completed review by someone other than the author, a threat model update and a regression test in the same PR. Put the threat model change in the PR description too. The model is in `_bmad-output/research-blood-browser/research-blood-browser.md`.
+- Changes to an access boundary (sandbox, IPC, permissions, sessions, network, TLS, automation) need both reviews completed (see Review), a threat model update and a regression test in the same PR. Put the threat model change in the PR description too. The model is in `_bmad-output/research-blood-browser/research-blood-browser.md`.
 - Keep CDP, open debugging ports, MCP, built-in agents, Skills, model endpoints or API keys, and Troupe integration out of the MVP.
 - Do not settle an open PRD question (OQ-1 to OQ-10), such as the TLS provider, JS runtime or CLI contract, outside the epic that owns it.
 
@@ -60,6 +60,14 @@ An agent may open and squash-merge its own PR without human approval. Proof repl
 - **Performance claims**: both numbers from the same command, machine and OS, with isolation on. OKR results need a release build, 30 runs per configuration and a separate report per OS.
 - **Checks you did not run**, with the reason.
 
-Merge only when the proof is complete, every CI check that exists passes, and CodeRabbit findings are fixed or rebutted with a concrete reason. Until CI exists (E00 S9), run the story's `Verify` steps yourself and paste the output. Quote the story's requirements in the PR, because reviewers cannot open `_bmad-output/`. CodeRabbit does not start on its own here (the repository has fewer than 10 stars): comment `@coderabbitai review` after opening the PR and after each push. A passing CodeRabbit check that says `Review skipped`, or a `Review limit reached` comment, is not a review; for a limit, wait and ask again.
+Merge only when the proof is complete, every CI check that exists passes, and the review rules below are met. Until CI exists (E00 S9), run the story's `Verify` steps yourself and paste the output. Quote the story's requirements in the PR, because reviewers cannot open `_bmad-output/`.
 
 These need a human: releases and publishing, signing keys and secrets, force-pushing `main`, deleting user data or other people's branches, reference devices and performance thresholds, the incident owner, and product or UX calls no experiment can settle.
+
+## Review
+
+- Every PR needs a review by a Claude agent in a fresh session that did not write the code. Give it the diff, the story and this file, and post its findings and the reviewed commit SHA on the PR.
+- Comment `@coderabbitai review` once when the PR is ready; CodeRabbit does not start on its own here. One completed review per PR is enough unless the PR changes an access boundary.
+- Fix each finding from either reviewer or rebut it with a concrete reason. After a substantial change, have the Claude agent review the new commits too.
+- If CodeRabbit reports `Review limit reached` or `Review rate limited`, do not wait: merge on the Claude review and say so in the PR. If it reports `Review skipped`, fix the cause and request it again. If its review is in progress, wait for it to finish.
+- Exception: a PR that changes an access boundary waits for both reviews, and both must cover its latest substantial change. If CodeRabbit is limited, wait and comment `@coderabbitai review` again. A passing CodeRabbit check is not proof of a review; look for `Review completed`.
