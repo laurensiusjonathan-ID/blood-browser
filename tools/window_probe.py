@@ -30,6 +30,7 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -46,6 +47,7 @@ OPEN_W_PT, OPEN_H_PT = 640, 480
 RESIZE_TO_PX = (600, 440)
 XVFB_SCREEN = "-screen 0 1280x800x24"
 XVFB_GUARD = "WINDOW_PROBE_UNDER_XVFB"
+RUN_MARK = "WINDOW_PROBE_RUN"
 BIN_PATH = common.TOOLCHAIN_DIR / "bin" / "browser-desktop"
 
 
@@ -71,6 +73,18 @@ def processes_in_group(pgid):
     return found
 
 
+def processes_with_mark(mark, proc=Path("/proc")):
+    """Live process ids started with `mark` in their environment (Linux), in any session."""
+    found = []
+    for entry in proc.iterdir():
+        try:
+            if entry.name.isdigit() and mark.encode() in (entry / "environ").read_bytes().split(b"\0"):
+                found.append(int(entry.name))
+        except OSError:
+            pass  # gone already, or another user's process
+    return found
+
+
 # ---------------------------------------------------------------------------
 # App process
 
@@ -79,9 +93,11 @@ class App:
     """The browser.desktop probe process with line-buffered capture."""
 
     def __init__(self, argv, env):
+        # Inherited by every child, also by one that leaves the group and closes its output.
+        self.mark = f"{RUN_MARK}={uuid.uuid4().hex}"
         self.proc = subprocess.Popen(
-            argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            text=True, bufsize=1, env=env, start_new_session=True,
+            argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1,
+            env={**env, RUN_MARK: self.mark.split("=")[1]}, start_new_session=True,
         )
         self.lines = []
         self.err_lines = []
@@ -115,6 +131,8 @@ class App:
         self._t_err.join(timeout=2.0)
         if self._t_out.is_alive() or self._t_err.is_alive():
             raise RuntimeError("a process still holds the app's output")
+        if common.os_key() == "linux" and processes_with_mark(self.mark):
+            raise RuntimeError("a process started by the app is still running")
         leaks = log_leaks_typed_text(self.lines + self.err_lines, typed)
         if leaks:
             raise RuntimeError(f"unexpected event or typed text in the log: {len(leaks)} line(s)")
@@ -262,13 +280,14 @@ def linux_run_scenario(conn, tag, screens_dir, glyphs, resize_to=RESIZE_TO_PX):
                 "resize": {k: resize_ev[k] for k in ("t_ms", "w", "h", "scale_milli")},
                 "close": closed[0] if closed else None,
                 "processes_left_in_group": left,
-                "stderr_lines": err_lines,
+                "stderr_line_count": len(err_lines),
                 "screens": [os.path.relpath(p, common.ROOT) for p in (initial_png, typed_png, resized_png)],
             },
             "outcome": "passed" if (
                 rc == 0 and band_width(band) > limit and len(glyphs[tag]) > limit
                 and redraw and sizes_match(open_ev, window_size, resized_size, scale)
-                and band_width(idle_band) <= limit and not left and closed
+                and band_width(idle_band) <= limit and not left
+                and [e.get("reason") for e in closed] == ["closed"]
             ) else "failed",
         }
         return case, events
@@ -481,12 +500,13 @@ def macos_run_scenario(tag, screens_dir, glyphs, resize_to=RESIZE_TO_PX):
                 },
                 "close": closed[0] if closed else None,
                 "processes_left_in_group": left,
-                "stderr_lines": err_lines,
+                "stderr_line_count": len(err_lines),
             },
             "outcome": "passed" if (
                 rc == 0 and band_width(band) > limit and len(glyphs[tag]) > limit
                 and redraw and sizes_match(open_ev, window_size, resized_size, scale)
-                and band_width(idle_band) <= limit and closed and not left
+                and band_width(idle_band) <= limit and not left
+                and [e.get("reason") for e in closed] == ["closed"]
             ) else "failed",
         }
         return case, events

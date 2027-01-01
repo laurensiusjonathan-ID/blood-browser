@@ -4,6 +4,8 @@ Pixel diff inside a rectangle, event-line parsing, the typed-text log leak
 rejection, and the PNG round trip. Pure Python: no compiler, no display.
 """
 
+import os
+import signal
 import sys
 import tempfile
 import unittest
@@ -86,6 +88,12 @@ class TypedTextLeakTestCase(unittest.TestCase):
         lines = ['{"event":"first_char","t_ms":1,"len":6}']
         self.assertEqual(window_probe.log_leaks_typed_text(lines, "secret"), [])
 
+    def test_app_text_on_stderr_or_in_the_close_reason_is_rejected(self):
+        for line in ("desktop: field text is a", '{"event":"close","t_ms":1,"reason":"a"}'):
+            self.assertEqual(window_probe.log_leaks_typed_text([line], TYPED_CHAR), [line])
+        # The no-display case types nothing and needs this diagnostic.
+        self.assertEqual(window_probe.log_leaks_typed_text(["desktop: window_unavailable"], ""), [])
+
     def test_only_known_event_keys_are_safe_for_both_inputs(self):
         for typed in ("a", "W"):
             lines = [
@@ -120,9 +128,10 @@ class WindowCaseTests(unittest.TestCase):
         first = {x: [1, 2] for x in range(4, 10)}
         for width, rows, expected, different in [
             (6, [1, 2], "failed", False),
+            (10, [1, 2], "failed", True),  # w for W: wider, but no taller
             (6, [3], "failed", True),
             (5, [3], "failed", True),
-            (10, [1, 2], "passed", True),
+            (10, [1, 2, 3], "passed", True),
         ]:
             second = {x: rows for x in range(width)}
             case = window_probe.typed_characters_differ(cases, {"open": first, "reopen": second})
@@ -189,6 +198,19 @@ class WindowCaseTests(unittest.TestCase):
             getattr(app, which).is_alive.return_value = True
             with self.assertRaisesRegex(RuntimeError, "a process still holds the app's output"):
                 window_probe.App.wait_exit(app)
+
+
+    @unittest.skipUnless(sys.platform == "linux", "reads /proc")
+    def test_detached_child_without_our_output_fails(self):
+        script = "setsid sleep 30 >/dev/null 2>&1 </dev/null & exit 2"
+        app = window_probe.App(["/bin/sh", "-c", script], window_probe.common.child_env())
+        try:
+            with self.assertRaisesRegex(RuntimeError, "still running"):
+                app.wait_exit()
+        finally:
+            for pid in window_probe.processes_with_mark(app.mark):
+                os.kill(pid, signal.SIGKILL)
+            app.kill()
 
 
 class ChangedColumnBandTestCase(unittest.TestCase):

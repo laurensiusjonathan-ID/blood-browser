@@ -181,6 +181,11 @@ def check_resize(rgb, width, rect, scale, typed):
     return len(resized), edge and matches
 
 
+def glyph_height(columns):
+    rows = [y for column in columns for y in column]
+    return max(rows) - min(rows) + 1 if rows else 0
+
+
 def typed_characters_differ(cases, glyphs):
     runs = [c["outcome"] for c in cases if c["id"] in ("window_open", "window_reopen")]
     observed = {}
@@ -194,14 +199,17 @@ def typed_characters_differ(cases, glyphs):
             return [ink.get(x, []) for x in range(min(ink), max(ink) + 1)] if ink else []
 
         first, second = (crop(glyphs[tag]) for tag in ("open", "reopen"))
+        # A lower-case w is also wider than a; only the capital is taller too.
+        heights = [glyph_height(ink) for ink in (first, second)]
         observed = {"open_width": len(first), "reopen_width": len(second),
+                    "open_height": heights[0], "reopen_height": heights[1],
                     "different": first != second}
-        if first and first != second and len(second) > len(first):
+        if first and len(second) > len(first) and heights[1] > heights[0]:
             outcome = "passed"
     else:
         observed["error"] = "both window runs must pass"
     return {"id": "typed_characters_differ", "requirement": "E00-REQ-05",
-            "expected": "different glyphs with wider ink on reopen",
+            "expected": "different glyphs with wider and taller ink on reopen",
             "observed": observed, "outcome": outcome}
 
 
@@ -233,16 +241,23 @@ EVENT_KEYS = {
 }
 
 
+CLOSE_REASONS = {"closed", "display_lost"}
+
+
 def log_leaks_typed_text(lines, typed):
-    """Reject unexpected event data before copying anything into a report."""
+    """Reject unexpected output before copying anything into a report.
+
+    After typing, the app has nothing to say on stderr, so any line of its own fails.
+    """
     leaks = []
     for line in lines:
         s = line.strip()
-        if (typed and s == typed) or (len(typed) > 1 and typed in line):
+        if typed and (s == typed or s.startswith("desktop:") or (len(typed) > 1 and typed in line)):
             leaks.append(line)
         elif s.startswith("{"):
             obj = parse_event_line(s)
             if (not obj or obj["event"] not in EVENT_KEYS
-                    or obj.keys() - {"event", "t_ms"} - EVENT_KEYS[obj["event"]]):
+                    or obj.keys() - {"event", "t_ms"} - EVENT_KEYS[obj["event"]]
+                    or obj.get("reason", "closed") not in CLOSE_REASONS):
                 leaks.append(line)
     return leaks
