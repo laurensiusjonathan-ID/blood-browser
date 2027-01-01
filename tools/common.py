@@ -10,6 +10,7 @@ import json
 import os
 import platform
 import re
+import signal
 import subprocess
 import sys
 from pathlib import Path
@@ -85,14 +86,37 @@ def child_env(extra=None):
     return env
 
 
+def exit_on_signals():
+    """Ends with SystemExit on SIGTERM and SIGHUP, so run_child can stop its child."""
+    for number in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(number, lambda received, _frame: sys.exit(128 + received))
+
+
 def run_child(argv, cwd, extra_env=None):
-    return subprocess.run(
-        [str(a) for a in argv],
+    """Like subprocess.run, but a timeout also kills what the child started."""
+    argv = [str(a) for a in argv]
+    child = subprocess.Popen(
+        argv,
         cwd=str(cwd),
         env=child_env(extra_env),
-        capture_output=True,
-        timeout=CHILD_TIMEOUT_S,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        start_new_session=True,
     )
+    try:
+        stdout, stderr = child.communicate(timeout=CHILD_TIMEOUT_S)
+    except BaseException:
+        try:
+            os.killpg(child.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+        # Not communicate(): a process that left the group may still hold the pipes.
+        child.wait()
+        child.stdout.close()
+        child.stderr.close()
+        raise
+    return subprocess.CompletedProcess(argv, child.returncode, stdout, stderr)
 
 
 def git_revision():

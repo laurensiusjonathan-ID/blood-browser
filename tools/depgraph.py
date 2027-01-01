@@ -5,7 +5,8 @@ in DIR and rejects any UI or presentation package reachable from the headless
 path: every workspace member except browser.desktop and probe.
 
 Exit codes: 0 clean (report written), 1 forbidden dependency (one stderr line
-per violation), 2 compiler failure (status only).
+per violation), 2 the graph is unknown: the compiler failed, or a fetched
+dependency is missing from package.lock, so what it brings in cannot be seen.
 """
 
 import argparse
@@ -52,12 +53,12 @@ def walk_workspace_chains(members, start):
     return chains
 
 
-def chain_violations(headless, chain):
+def chain_violations(headless, members, chain):
     """Rule violations for one chain, as (chain, reason) pairs."""
     out = []
     if chain[0] in headless and forbidden(chain[-1]):
         out.append((chain, "forbidden_dependency"))
-    if chain[0] == "engine" and len(chain) == 2:
+    if chain[0] == "engine" and len(chain) == 2 and chain[1] in members:
         out.append((chain, "engine_workspace_dependency"))
     if "browser.desktop" in chain[1:]:
         out.append((chain, "forbidden_dependency"))
@@ -66,7 +67,11 @@ def chain_violations(headless, chain):
 
 def find_violations(graph, fetched_chains):
     """All violations as chains: workspace-walk chains plus fetched-dep chains."""
-    members = {m["name"]: m.get("deps", []) for m in graph["members"]}
+    members = {
+        # Test code runs on the headless path too, so its dependencies count.
+        m["name"]: m.get("deps", []) + m.get("test_deps", [])
+        for m in graph["members"]
+    }
     headless = [name for name in members if name not in NON_HEADLESS]
 
     chains = []
@@ -77,7 +82,7 @@ def find_violations(graph, fetched_chains):
     violations = []
     lines = set()
     for chain in chains:
-        for bad_chain, reason in chain_violations(headless, chain):
+        for bad_chain, reason in chain_violations(headless, members, chain):
             line = f"depgraph: {reason}: " + " -> ".join(bad_chain)
             if line not in lines:
                 lines.add(line)
@@ -98,6 +103,12 @@ def fetched_names(root):
             seen.add(name)
             names.append(name)
     return names
+
+
+def unlocked_names(members, root):
+    """Fetched dependencies that a manifest names but package.lock does not."""
+    named = {dep["name"] for deps in members.values() for dep in deps if dep["kind"] != "workspace"}
+    return sorted(named - set(fetched_names(root)))
 
 
 def fetched_chains(root, compiler):
@@ -149,6 +160,10 @@ def run_check(out_path, root=None):
         for _, _, line in violations:
             print(line, file=sys.stderr)
         return 1
+    unlocked = unlocked_names(members, root)
+    if unlocked:
+        print(f"depgraph: unlocked_dependency: {', '.join(unlocked)}; run blood pkg lock", file=sys.stderr)
+        return 2
 
     cases = [
         {
@@ -173,6 +188,7 @@ def main(argv=None):
     check.add_argument("--root", help="workspace directory (default the repository root)")
     check.add_argument("--out", help="report path (default out/depgraph.json)")
     args = parser.parse_args(argv)
+    common.exit_on_signals()
     out_path = Path(args.out) if args.out else common.ROOT / "out" / "depgraph.json"
     return run_check(out_path, root=Path(args.root) if args.root else None)
 
