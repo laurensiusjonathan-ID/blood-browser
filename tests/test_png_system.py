@@ -121,17 +121,21 @@ esac
         self.assertIn("macOS", cases[0]["observed"])
 
     def mac_runtime(self, baseline, lines, compiler=True):
-        def program(images):
-            body = 'test "$DYLD_PRINT_LIBRARIES" = 1 || exit 2\necho "dyld[7]: <EF-56> $0" >&2\n'
-            return body + "\n".join(f"echo {shlex.quote(line)} >&2" for line in images)
+        # Real programs cannot stand in here: on a Mac, dyld adds its own lines to them.
+        def run(argv, env, *_):
+            if argv[0] == "/fake/cc":
+                Path(argv[-1]).write_bytes(b"")
+                return 0, b"", b"", 0, 0
+            self.assertEqual(env["DYLD_PRINT_LIBRARIES"], "1")
+            images = lines if argv[0] == self.binary else baseline
+            text = "\n".join([f"dyld[7]: <EF-56> {argv[0]}", "other output", *images])
+            return 0, b"", text.encode(), 0, 0
 
-        (self.root / "cc").unlink(missing_ok=True)
-        if compiler:
-            empty = self.script("empty-program", program(baseline))
-            self.script("cc", f'test "$2" = -o || exit 2\n/bin/cp {shlex.quote(str(empty))} "$3"')
         cases = []
-        with mock.patch.object(common, "os_key", return_value="macos"):
-            probe.dri_case(self.script("fake", program(lines)), {}, cases)
+        with mock.patch.object(common, "os_key", return_value="macos"), \
+                mock.patch("shutil.which", return_value="/fake/cc" if compiler else None), \
+                mock.patch.object(system, "run_once", side_effect=run):
+            probe.dri_case(self.binary, {}, cases)
         self.assertEqual(cases[1]["id"], "runtime-libraries")
         return cases[1]
 

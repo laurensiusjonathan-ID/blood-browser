@@ -414,12 +414,10 @@ class RegressionTest(unittest.TestCase):
         alpha = build_png(2, 2, fixture_rows(load_fixture(ALPHA)))
         binary = self.fake(self.png)
         binary.write_text(f"""#!{sys.executable}
-import os, sys
+import sys
 from pathlib import Path
 if {fail}:
     sys.exit(1)
-if 'DYLD_PRINT_LIBRARIES' in os.environ:
-    print('dyld[7]: <AB-12> /usr/lib/libSystem.B.dylib', file=sys.stderr)
 target = sys.argv[2]
 data = {alpha!r} if 'alpha' in sys.argv else {self.png!r}
 if target == '-':
@@ -434,13 +432,6 @@ else:
         tool.write_text('#!/bin/sh\necho "$2:"\necho /usr/lib/libSystem.B.dylib\n' if mac else
                         "#!/bin/sh\necho 'libc.so.6 => /lib/libc.so.6 (0xabc)'\n")
         tool.chmod(0o755)
-        if mac:
-            # Stands in for the C compiler and for the empty program it would build.
-            cc = self.root / "cc"
-            cc.write_text("#!/bin/sh\nprintf '%s\\n' '#!/bin/sh' "
-                          "'echo \"dyld[7]: <AB-12> /usr/lib/libSystem.B.dylib\" >&2' > \"$3\"\n"
-                          "/bin/chmod 755 \"$3\"\n")
-            cc.chmod(0o755)
         patch = self.stack.enter_context
         patch(mock.patch.dict(os.environ, PATH=str(self.root)))
         patch(mock.patch.object(common, "os_key", return_value="macos" if mac else "linux"))
@@ -464,6 +455,11 @@ else:
             for owner in {probe, sys.modules[probe.network_case.__module__]}:
                 patch(mock.patch.object(owner, "run_once", side_effect=emulate))
             patch(mock.patch.object(probe, "memory_self_check", return_value=True))
+            # Tested on its own in test_png_system.py.
+            png_system = sys.modules[probe.network_case.__module__]
+            patch(mock.patch.object(png_system.shutil, "which", return_value="/usr/bin/true"))
+            images = (0, {"/usr/lib/libSystem.B.dylib"})
+            patch(mock.patch.object(png_system, "dyld_images", return_value=images))
         status = probe.run_check(self.report)
         report = json.loads(self.report.read_text())
         return status, report["outcome"], {case["id"]: case for case in report["cases"]}
