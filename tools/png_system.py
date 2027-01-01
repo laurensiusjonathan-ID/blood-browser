@@ -239,26 +239,47 @@ def file_hits(lines):
 DYLD_LINE = re.compile(r"^dyld\[\d+\]: (?:<[^>]*> )?(/.*)$")
 
 
+WINDOW_LIBS = ("AppKit", "CoreGraphics", "HIToolbox", "Metal", "OpenGL", "QuartzCore", "SkyLight")
+
+
+def dyld_images(argv, env):
+    """Every image dyld loads for a run, including later dlopen calls."""
+    code, _, err, _, _ = run_once(argv, {**env, "DYLD_PRINT_LIBRARIES": "1"})
+    lines = map(DYLD_LINE.match, err.decode(errors="replace").splitlines())
+    own = os.path.realpath(argv[0])
+    return code, {match[1] for match in lines if match and os.path.realpath(match[1]) != own}
+
+
 def mac_runtime_case(binary, env, cases):
-    """dyld itself lists every image it loads, including later dlopen calls."""
-    expected = "dyld loads only the CLI and allowed libraries"
-    try:
-        code, _, err, _, _ = run_once(
-            [binary, "--probe-png", "-"], {**env, "DYLD_PRINT_LIBRARIES": "1"}
-        )
-    except subprocess.TimeoutExpired as exc:
-        record(cases, "runtime-libraries", expected, timeout_problem(exc), "failed")
+    """Compare with an empty C program: macOS itself can load hundreds of frameworks into
+    any process, which a fixed allowlist would blame on the CLI."""
+    expected = "dyld loads nothing for the CLI that it does not load for an empty C program"
+    compiler = shutil.which("cc")
+    if not compiler:
+        record(cases, "runtime-libraries", expected, "cc not installed, so no empty program", "untested")
         return
-    loaded = [m[1] for m in map(DYLD_LINE.match, err.decode(errors="replace").splitlines()) if m]
-    own = os.path.realpath(binary)
-    libs = [path for path in loaded if os.path.realpath(path) != own]
-    hits = [path for path in libs if not allowed_mac(path)]
+    with tempfile.TemporaryDirectory() as tmp:
+        source, empty = Path(tmp) / "empty.c", Path(tmp) / "empty"
+        source.write_text("int main(void) { return 0; }\n")
+        try:
+            built, *_ = run_once([compiler, source, "-o", empty], minimal_env(), TOOL_TIMEOUT_S)
+            if built or not empty.is_file():
+                record(cases, "runtime-libraries", expected, {"empty_program_build_exit": built}, "failed")
+                return
+            empty_code, baseline = dyld_images([empty], env)
+            code, images = dyld_images([binary, "--probe-png", "-"], env)
+        except subprocess.TimeoutExpired as exc:
+            record(cases, "runtime-libraries", expected, timeout_problem(exc), "failed")
+            return
+    hits = sorted(path for path in images - baseline if not allowed_mac(path))
     observed = {
-        "method": "DYLD_PRINT_LIBRARIES", "exit": code, "loaded": len(libs), "hits": hits[:20],
-        "limitation": "a failed attempt to load a library would not be seen",
+        "method": "DYLD_PRINT_LIBRARIES", "exit": [empty_code, code],
+        "loaded": {"empty_program": len(baseline), "cli": len(images)}, "hits": hits[:20],
+        "window_libs_in_any_process": sorted({Path(path).name for path in baseline} & set(WINDOW_LIBS)),
+        "limitation": "a failed load, or a load of a library the empty program also has, would not be seen",
     }
-    record(cases, "runtime-libraries", expected, observed,
-           "passed" if code == 0 and libs and not hits else "failed")
+    ok = code == empty_code == 0 and baseline and images and not hits
+    record(cases, "runtime-libraries", expected, observed, "passed" if ok else "failed")
 
 
 def dri_case(binary, env, cases):

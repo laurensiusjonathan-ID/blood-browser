@@ -120,19 +120,39 @@ esac
         self.assertEqual(cases[0]["outcome"], "not_applicable")
         self.assertIn("macOS", cases[0]["observed"])
 
-    def test_macos_runtime_libraries_come_from_dyld(self):
+    def mac_runtime(self, baseline, lines, compiler=True):
+        def program(images):
+            body = 'test "$DYLD_PRINT_LIBRARIES" = 1 || exit 2\necho "dyld[7]: <EF-56> $0" >&2\n'
+            return body + "\n".join(f"echo {shlex.quote(line)} >&2" for line in images)
+
+        (self.root / "cc").unlink(missing_ok=True)
+        if compiler:
+            empty = self.script("empty-program", program(baseline))
+            self.script("cc", f'test "$2" = -o || exit 2\n/bin/cp {shlex.quote(str(empty))} "$3"')
+        cases = []
+        with mock.patch.object(common, "os_key", return_value="macos"):
+            probe.dri_case(self.script("fake", program(lines)), {}, cases)
+        self.assertEqual(cases[1]["id"], "runtime-libraries")
+        return cases[1]
+
+    def test_macos_runtime_libraries_are_compared_with_an_empty_program(self):
+        frameworks = "/System/Library/Frameworks"
         system_lib = "dyld[7]: <AB-12> /usr/lib/libSystem.B.dylib"
-        appkit = "dyld[7]: <CD-34> /System/Library/Frameworks/AppKit.framework/Versions/C/AppKit"
-        for lines, outcome in [([system_lib], "passed"), ([system_lib, appkit], "failed"), ([], "failed")]:
-            with self.subTest(lines=lines):
-                own = f"dyld[7]: <EF-56> {self.root / 'fake'}"
-                body = 'test "$DYLD_PRINT_LIBRARIES" = 1 || exit 2\n'
-                body += "\n".join(f"echo {shlex.quote(line)} >&2" for line in [own, *lines])
-                cases = []
-                with mock.patch.object(common, "os_key", return_value="macos"):
-                    probe.dri_case(self.script("fake", body), {}, cases)
-                self.assertEqual(cases[1]["id"], "runtime-libraries")
-                self.assertEqual(cases[1]["outcome"], outcome)
+        graphics = f"dyld[7]: <AB-13> {frameworks}/CoreGraphics.framework/Versions/A/CoreGraphics"
+        appkit = f"dyld[7]: <CD-34> {frameworks}/AppKit.framework/Versions/C/AppKit"
+        for baseline, lines, outcome in [
+            ([system_lib], [system_lib], "passed"),
+            ([system_lib, graphics], [system_lib, graphics], "passed"),
+            ([system_lib, graphics], [system_lib, graphics, appkit], "failed"),
+            ([system_lib], [], "failed"),
+            ([], [system_lib], "failed"),
+        ]:
+            with self.subTest(baseline=baseline, lines=lines):
+                self.assertEqual(self.mac_runtime(baseline, lines)["outcome"], outcome)
+        case = self.mac_runtime([system_lib, graphics], [system_lib, graphics, appkit])
+        self.assertIn("AppKit", str(case["observed"]["hits"]))
+        self.assertEqual(case["observed"]["window_libs_in_any_process"], ["CoreGraphics"])
+        self.assertEqual(self.mac_runtime([system_lib], [system_lib], compiler=False)["outcome"], "untested")
 
     def trace(self, lines, control=DRI):
         cases = []

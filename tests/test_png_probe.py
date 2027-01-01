@@ -434,6 +434,13 @@ else:
         tool.write_text('#!/bin/sh\necho "$2:"\necho /usr/lib/libSystem.B.dylib\n' if mac else
                         "#!/bin/sh\necho 'libc.so.6 => /lib/libc.so.6 (0xabc)'\n")
         tool.chmod(0o755)
+        if mac:
+            # Stands in for the C compiler and for the empty program it would build.
+            cc = self.root / "cc"
+            cc.write_text("#!/bin/sh\nprintf '%s\\n' '#!/bin/sh' "
+                          "'echo \"dyld[7]: <AB-12> /usr/lib/libSystem.B.dylib\" >&2' > \"$3\"\n"
+                          "/bin/chmod 755 \"$3\"\n")
+            cc.chmod(0o755)
         patch = self.stack.enter_context
         patch(mock.patch.dict(os.environ, PATH=str(self.root)))
         patch(mock.patch.object(common, "os_key", return_value="macos" if mac else "linux"))
@@ -479,7 +486,7 @@ else:
         self.assertEqual((code, outcome), (0, "passed"))
         self.assertIn("works with the network denied", cases["no-network"]["expected"])
         self.assertIn("ignored attempt would not be seen", str(cases["no-network"]["observed"]))
-        self.assertIn("failed attempt to load", str(cases["runtime-libraries"]["observed"]))
+        self.assertIn("a failed load", str(cases["runtime-libraries"]["observed"]))
 
 
 if __name__ == "__main__":
