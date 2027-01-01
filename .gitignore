@@ -9,3 +9,7 @@
 /_bmad/
 /_bmad-output/
 /_bmad-bkp/
+/.toolchain/
+/out/
+__pycache__/
+/.termul/

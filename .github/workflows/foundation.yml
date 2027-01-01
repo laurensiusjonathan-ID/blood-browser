@@ -1,0 +1,49 @@
+name: foundation
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: foundation-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  toolchain:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: linux
+            runner: ubuntu-24.04
+          - os: macos
+            runner: macos-15
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+          # Test the reviewed commit, so reports name a revision that exists on the branch.
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: Install pinned Blood toolchain
+        run: python3 tools/toolchain.py install
+      - name: Probe the Blood toolchain
+        run: python3 tools/toolchain.py probe --out out/${{ matrix.os }}/toolchain.json
+      - name: Run toolchain unit tests
+        run: python3 -m unittest tests.test_toolchain -v
+      - name: Run probe package tests
+        working-directory: probe
+        run: $(python3 ../tools/toolchain.py path) test
+      - name: Upload probe reports
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: foundation-${{ matrix.os }}
+          path: out/

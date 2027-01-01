@@ -1,0 +1,15 @@
+{
+  "version": "0.0.30",
+  "tag": "v0.0.30",
+  "commit": "c28f09053cb2fdabfd3bd6ee6aa8222ad3614309",
+  "archives": {
+    "linux-x86_64": {
+      "url": "https://github.com/anomalyco/blood/releases/download/v0.0.30/blood-0.0.30-linux-x86_64.tar.gz",
+      "sha256": "634709a5df3dcea0b6922ad6d48c426cfe92987f1457c4a13e678ab4915cf1ab"
+    },
+    "macos-arm64": {
+      "url": "https://github.com/anomalyco/blood/releases/download/v0.0.30/blood-0.0.30-macos-arm64.tar.gz",
+      "sha256": "302e8fa1c7cdf15822870f8c4577eb7fd1f4796f06beedba6f545f2ac55007ed"
+    }
+  }
+}
