@@ -34,13 +34,7 @@ def blood_step(subcommand):
 
 def tool_step(run_check, report_name):
     def step(out_dir):
-        # An old report must not outlive a check that fails or crashes.
-        (out_dir / report_name).unlink(missing_ok=True)
-        try:
-            return run_check(out_dir / report_name) == 0
-        except Exception:
-            traceback.print_exc()
-            return False
+        return run_check(out_dir / report_name) == 0
 
     return step
 
@@ -54,6 +48,20 @@ STEPS = (
 )
 
 
+def run_step(step, out_dir):
+    """Whether the step passed. A step that stops early fails; later steps still run."""
+    try:
+        return step(out_dir)
+    except SystemExit as e:
+        # die() has already said why. A signal (128 + n) ends the whole run.
+        if isinstance(e.code, int) and e.code > 128:
+            raise
+        return False
+    except Exception:
+        traceback.print_exc()
+        return False
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="verify.py", description=__doc__)
     parser.add_argument("--out", help="report directory (default out/<os>)")
@@ -61,10 +69,14 @@ def main(argv=None):
     common.exit_on_signals()
     out_dir = Path(args.out) if args.out else common.ROOT / "out" / common.os_key()
 
+    # First, so that no step below can leave an old passing report behind.
+    for name, _ in STEPS:
+        (out_dir / f"{name}.json").unlink(missing_ok=True)
+
     failed = False
     for name, step in STEPS:
         start = time.monotonic()
-        ok = step(out_dir)
+        ok = run_step(step, out_dir)
         elapsed_ms = int((time.monotonic() - start) * 1000)
         print(f"{'ok' if ok else 'FAIL'} {name} ({elapsed_ms})")
         failed = failed or not ok

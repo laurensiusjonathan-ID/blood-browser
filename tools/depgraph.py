@@ -67,7 +67,11 @@ def chain_violations(headless, members, chain):
 
 def find_violations(graph, fetched_chains):
     """All violations as chains: workspace-walk chains plus fetched-dep chains."""
-    members = {m["name"]: m.get("deps", []) for m in graph["members"]}
+    members = {
+        # Test code runs on the headless path too, so its dependencies count.
+        m["name"]: m.get("deps", []) + m.get("test_deps", [])
+        for m in graph["members"]
+    }
     headless = [name for name in members if name not in NON_HEADLESS]
 
     chains = []

@@ -101,16 +101,30 @@ class PatternTestCase(unittest.TestCase):
             self.assertIn("synthetic reason", stderr)
             self.assertIn('"outcome": "failed"', report.read_text())
 
-    def test_verify_drops_the_old_report_when_a_check_crashes(self):
-        def crash(out_path):
+    def run_verify(self, steps, out_dir):
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with mock.patch.object(verify, "STEPS", steps), \
+                contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            status = verify.main(["--out", str(out_dir)])
+        return status, stdout.getvalue(), stderr.getvalue()
+
+    def test_verify_survives_a_step_that_stops_and_drops_old_reports(self):
+        def crash(out_dir):
             raise KeyError("synthetic")
 
-        with tempfile.TemporaryDirectory() as d, contextlib.redirect_stderr(io.StringIO()) as stderr:
-            report = Path(d) / "x.json"
-            report.write_text('{"outcome": "passed"}')
-            self.assertFalse(verify.tool_step(crash, "x.json")(Path(d)))
-            self.assertFalse(report.exists())
-            self.assertIn("KeyError", stderr.getvalue())
+        def compiler_missing(out_dir):
+            sys.exit(3)
+
+        with tempfile.TemporaryDirectory() as d:
+            for name in ("one", "two"):
+                (Path(d) / f"{name}.json").write_text('{"outcome": "passed"}')
+            status, stdout, stderr = self.run_verify(
+                (("one", compiler_missing), ("two", crash), ("three", lambda out_dir: True)), d
+            )
+            self.assertEqual(status, 1)
+            self.assertEqual([line.rsplit(" ", 1)[0] for line in stdout.splitlines()], ["FAIL one", "FAIL two", "ok three"])
+            self.assertIn("KeyError", stderr)
+            self.assertEqual(list(Path(d).iterdir()), [])
 
     def test_empty_output_is_rejected(self):
         problems = pattern.compare("", self.reference)
