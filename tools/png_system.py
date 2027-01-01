@@ -227,6 +227,8 @@ def traced_paths(lines):
 
 def file_hits(lines):
     dri, libraries = set(), set()
+    # strace names no directory for some calls, so a path after this could be misread.
+    dri.update("changed directory" for line in lines if re.search(r"\bf?chdir\(", line))
     for path in traced_paths(lines):
         if path == "/dev/dri" or path.startswith("/dev/dri/"):
             dri.add(path)
@@ -245,9 +247,16 @@ WINDOW_LIBS = ("AppKit", "CoreGraphics", "HIToolbox", "Metal", "OpenGL", "Quartz
 def dyld_images(argv, env):
     """Every image dyld loads for a run, including later dlopen calls."""
     code, _, err, _, _ = run_once(argv, {**env, "DYLD_PRINT_LIBRARIES": "1"})
-    lines = map(DYLD_LINE.match, err.decode(errors="replace").splitlines())
     own = os.path.realpath(argv[0])
-    return code, {match[1] for match in lines if match and os.path.realpath(match[1]) != own}
+    images = set()
+    for line in err.decode(errors="replace").splitlines():
+        match = DYLD_LINE.match(line)
+        if match and os.path.realpath(match[1]) != own:
+            images.add(match[1])
+        elif not match and line.startswith("dyld["):
+            # Kept whole, so an unknown form is an extra image and not a blind spot.
+            images.add(re.sub(r"^dyld\[\d+\]: ", "", line))
+    return code, images
 
 
 def mac_runtime_case(binary, env, cases):
@@ -299,7 +308,7 @@ def dri_case(binary, env, cases):
             record(cases, case_id, expectation, "strace not installed", "untested")
         return
 
-    leader = [tracer, "-f", "-y", "-e", "trace=%file", "-s", "4096"]
+    leader = [tracer, "-f", "-y", "-e", "trace=%file,fchdir", "-s", "4096"]
     try:
         code, lines = trace_syscalls(leader, [binary, "--probe-png", "-"], env)
         dri, libraries = file_hits(lines)

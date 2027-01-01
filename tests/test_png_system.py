@@ -144,6 +144,7 @@ esac
             ([system_lib], [system_lib], "passed"),
             ([system_lib, graphics], [system_lib, graphics], "passed"),
             ([system_lib, graphics], [system_lib, graphics, appkit], "failed"),
+            ([system_lib], [system_lib, "dyld[7]: move <CD-34> @rpath/AppKit"], "failed"),
             ([system_lib], [], "failed"),
             ([], [system_lib], "failed"),
         ]:
@@ -168,6 +169,7 @@ esac
                      'openat(AT_FDCWD</dev/dri>, "card1", O_RDWR) = -1 EPERM',
                      'stat("/dev/dri/card0", 0x7ffd) = -1 ENOENT',
                      'newfstatat(AT_FDCWD</tmp>, "/dev/dri/card0", 0x7ffd, 0) = -1 ENOENT',
+                     'chdir("/dev") = 0', '7 fchdir(3</dev>) = 0',
                      'openat(AT_FDCWD, "/tmp/link", O_RDONLY) = 3</dev/dri/renderD128>']:
             with self.subTest(line=line):
                 cases, _ = self.trace([line])
@@ -195,7 +197,7 @@ esac
         self.assertEqual(trace.call_count, 2)
         run, control = trace.call_args_list
         self.assertEqual(run.args[0], control.args[0])
-        self.assertEqual(run.args[0][:5], ["strace", "-f", "-y", "-e", "trace=%file"])
+        self.assertEqual(run.args[0][:5], ["strace", "-f", "-y", "-e", "trace=%file,fchdir"])
         self.assertIn("dir_fd", control.args[1][-1])
 
     def test_broken_positive_control_fails(self):
