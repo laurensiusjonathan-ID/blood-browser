@@ -23,6 +23,7 @@ if a mandatory case is untested).
 
 import argparse
 import json
+import math
 import os
 import platform
 import shutil
@@ -32,6 +33,7 @@ import sys
 import threading
 import time
 import zlib
+from collections import Counter
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -170,6 +172,37 @@ def changed_column_band(changed):
 
 def band_width(band):
     return 0 if band is None else band[1] - band[0] + 1
+
+
+INK_MIN_DELTA = 40
+INK_INSET_PT = 4
+
+
+def caret_limit(px_per_pt):
+    """The widest column band a caret alone can cover at this scale."""
+    return math.ceil(CARET_MAX_BAND_PX * px_per_pt)
+
+
+def ink_columns(rgb, width, rect, px_per_pt):
+    """How many columns of the field hold something other than its background.
+
+    Typing also erases the placeholder, so changed pixels alone do not prove that
+    a character was drawn. After typing, the field must still hold more ink than a
+    caret. The border is left out because its corners are rounded.
+    """
+    inset = round(INK_INSET_PT * px_per_pt)
+    x0, y0, x1, y1 = rect[0] + inset, rect[1] + inset, rect[2] - inset, rect[3] - inset
+    pixels = {
+        (x, y): rgb[(y * width + x) * 3:(y * width + x) * 3 + 3]
+        for y in range(y0, y1) for x in range(x0, x1)
+    }
+    if not pixels:
+        return 0
+    background = Counter(pixels.values()).most_common(1)[0][0]
+    return len({
+        x for (x, _), p in pixels.items()
+        if max(abs(a - b) for a, b in zip(p, background)) > INK_MIN_DELTA
+    })
 
 
 def parse_event_line(line):
@@ -358,6 +391,8 @@ def linux_run_scenario(conn, tag, screens_dir, resize_to=RESIZE_TO_PX):
         band = changed_column_band(changed)
 
         scale_milli = open_ev["scale_milli"]
+        limit = caret_limit(scale_milli / 1000)
+        ink = ink_columns(grab2, width, rect, scale_milli / 1000)
         exp_w = round(resize_to[0] * 1000 / scale_milli)
         exp_h = round(resize_to[1] * 1000 / scale_milli)
         conn.resize_window(wid, resize_to[0], resize_to[1])
@@ -387,8 +422,8 @@ def linux_run_scenario(conn, tag, screens_dir, resize_to=RESIZE_TO_PX):
             "requirement": "E00-REQ-05, E00-REQ-06",
             "expected": (
                 f"window {OPEN_W_PT}x{OPEN_H_PT}pt opens focused; two grabs without typing differ "
-                f"inside the field rectangle only within a {CARET_MAX_BAND_PX}px caret band or not at all; "
-                f"the first typed character changes pixels across a wider band inside the field rectangle; "
+                f"inside the field rectangle only within a {limit}px caret band or not at all; "
+                f"the first typed character changes pixels across a wider band inside the field rectangle and leaves more ink there than a caret; "
                 f"native resize reports w={exp_w} h={exp_h}; WM_DELETE_WINDOW close exits 0 within 10s "
                 f"with no process left in pgid {pgid}"
             ),
@@ -398,10 +433,12 @@ def linux_run_scenario(conn, tag, screens_dir, resize_to=RESIZE_TO_PX):
                 "field_pt": ff_ev.get("field_pt"),
                 "field_changed_pixels": len(changed),
                 "field_changed_column_band_px": band_width(band),
+                "typed_ink_columns": ink,
+                "caret_limit_px": limit,
                 "negative_control": {
                     "changed_pixels": len(idle_changed),
                     "changed_column_band_px": band_width(idle_band),
-                    "caret_only": band_width(idle_band) <= CARET_MAX_BAND_PX,
+                    "caret_only": band_width(idle_band) <= limit,
                 },
                 "resize": {k: resize_ev[k] for k in ("t_ms", "w", "h", "scale_milli")},
                 "close": closed[0] if closed else None,
@@ -410,8 +447,8 @@ def linux_run_scenario(conn, tag, screens_dir, resize_to=RESIZE_TO_PX):
                 "screens": [os.path.relpath(p, common.ROOT) for p in (initial_png, typed_png)],
             },
             "outcome": "passed" if (
-                rc == 0 and len(changed) > 0 and band_width(band) > CARET_MAX_BAND_PX
-                and band_width(idle_band) <= CARET_MAX_BAND_PX and not left and closed
+                rc == 0 and band_width(band) > limit and ink > limit
+                and band_width(idle_band) <= limit and not left and closed
                 and open_ev.get("w") == OPEN_W_PT and open_ev.get("h") == OPEN_H_PT
             ) else "failed",
         }
@@ -508,6 +545,8 @@ def macos_run_scenario(tag, screens_dir, resize_to=RESIZE_TO_PX):
     try:
         _, open_ev = app.wait_event("open")
         _, ff_ev = app.wait_event("first_frame")
+        if ff_ev.get("focused") is not True:
+            raise RuntimeError(f"field not focused on open: {ff_ev}")
         events += [open_ev, ff_ev]
         pid = app.proc.pid
         macwin.focus_app(pid)
@@ -543,6 +582,8 @@ def macos_run_scenario(tag, screens_dir, resize_to=RESIZE_TO_PX):
 
         changed = diff_pixels(grab1, grab2, gw, field_rect)
         band = changed_column_band(changed)
+        limit = caret_limit(px_per_pt)
+        ink = ink_columns(grab2, gw, field_rect, px_per_pt)
 
         exp_w, exp_h = resize_to
         macwin.resize_window(pid, exp_w, exp_h)
@@ -564,6 +605,7 @@ def macos_run_scenario(tag, screens_dir, resize_to=RESIZE_TO_PX):
             raise RuntimeError(f"typed text leaked into the log: {len(leaks)} line(s)")
         closed = [e for e in out_events(out_lines) if e["event"] == "close"]
         events += closed
+        left = macwin.processes_in_group(pid)
         case = {
             "id": f"window_{tag}",
             "requirement": "E00-REQ-05, E00-REQ-06",
@@ -572,17 +614,20 @@ def macos_run_scenario(tag, screens_dir, resize_to=RESIZE_TO_PX):
                 "exit_rc": rc,
                 "field_changed_pixels": len(changed),
                 "field_changed_column_band_px": band_width(band),
+                "typed_ink_columns": ink,
+                "caret_limit_px": limit,
                 "negative_control": {
                     "changed_pixels": len(idle_changed),
                     "changed_column_band_px": band_width(idle_band),
-                    "caret_only": band_width(idle_band) <= CARET_MAX_BAND_PX,
+                    "caret_only": band_width(idle_band) <= limit,
                 },
                 "close": closed[0] if closed else None,
+                "processes_left_in_group": left,
                 "stderr_lines": err_lines,
             },
             "outcome": "passed" if (
-                rc == 0 and len(changed) > 0 and band_width(band) > CARET_MAX_BAND_PX
-                and band_width(idle_band) <= CARET_MAX_BAND_PX and closed
+                rc == 0 and band_width(band) > limit and ink > limit
+                and band_width(idle_band) <= limit and closed and not left
             ) else "failed",
         }
         return case, events

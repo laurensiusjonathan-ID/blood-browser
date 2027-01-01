@@ -104,6 +104,37 @@ class ChangedColumnBandTestCase(unittest.TestCase):
         )
 
 
+class InkColumnsTestCase(unittest.TestCase):
+    """Erasing the placeholder changes many pixels but leaves only the caret."""
+
+    RECT = (0, 0, 60, 20)
+
+    def field(self, columns):
+        rgb = bytearray(rgb_screen(60, 20, (38, 38, 43)))
+        for x in columns:
+            for y in range(6, 14):
+                at = (y * 60 + x) * 3
+                rgb[at:at + 3] = bytes((249, 249, 249))
+        return bytes(rgb)
+
+    def test_erased_placeholder_with_only_a_caret_is_not_a_character(self):
+        before, after = self.field(range(8, 50)), self.field((8, 9))
+        band = window_probe.changed_column_band(window_probe.diff_pixels(before, after, 60, self.RECT))
+        self.assertGreater(window_probe.band_width(band), window_probe.caret_limit(1))
+        self.assertLessEqual(
+            window_probe.ink_columns(after, 60, self.RECT, 1), window_probe.caret_limit(1)
+        )
+
+    def test_drawn_character_leaves_ink(self):
+        after = self.field((9, 10, 11, 12, 13, 14, 16, 17))
+        self.assertGreater(
+            window_probe.ink_columns(after, 60, self.RECT, 1), window_probe.caret_limit(1)
+        )
+
+    def test_caret_limit_follows_the_display_scale(self):
+        self.assertEqual(window_probe.caret_limit(2), 6)
+
+
 class PngRoundTripTestCase(unittest.TestCase):
     def test_rgb_round_trip(self):
         import tempfile

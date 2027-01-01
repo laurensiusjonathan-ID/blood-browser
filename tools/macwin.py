@@ -44,6 +44,14 @@ def _process_ref(pid):
     return f'(first application process whose unix id is {pid})'
 
 
+def processes_in_group(pgid):
+    """Live process ids in `pgid`. The app is started as its own group leader."""
+    r = subprocess.run(["pgrep", "-g", str(pgid)], capture_output=True, text=True, timeout=10)
+    if r.returncode not in (0, 1):
+        raise MacWinError("process_list", f"pgrep exit {r.returncode}")
+    return [int(line) for line in r.stdout.split()]
+
+
 def focus_app(pid):
     _run(
         ["osascript", "-e",
