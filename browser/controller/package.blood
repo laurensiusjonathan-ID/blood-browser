@@ -1,0 +1,9 @@
+/// The controller: spawns child processes and makes every access decision (E00-S6).
+/// `browser.controller.probe` is the test driver for tools/ipc_probe.py.
+Package {
+    name: "browser.controller"
+    entry: "browser.controller.probe.main"
+    caps: [.Stdio, .Env, .Fs, .Process, .Clock, .Random]
+    deps: [Dep { name: "browser.ipc" }]
+    ffi: Ffi { symbols: ["syscall", "fcntl", "getdtablesize", "getpid"] }
+}

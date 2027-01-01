@@ -1,0 +1,103 @@
+/// Sessions, grants, faults and the decision record (E00-S6).
+namespace browser.controller
+
+/// What the caller decides about a child before it exists. Nothing the child sends
+/// can add to it.
+pub struct Policy {
+    pub origin: u64,
+    /// Resource names this session may read. Empty means none.
+    pub grants: Vec<str>,
+    /// The session's whole lifetime; no operation outlives it.
+    pub lifetime_ns: u64,
+}
+
+/// A name the controller maps to a file it chose. A name from a child is only ever
+/// compared with `name`; it is never joined into a path.
+pub struct Resource {
+    pub name: str,
+    pub path: str,
+}
+
+/// `id` is a correlation check between the two ends of one pipe. It is not logged.
+priv struct Session {
+    id: u64,
+    origin: u64,
+    grants: Vec<str>,
+    lifetime_ns: u64,
+}
+
+/// Why an operation was denied. `fatal` faults end the child.
+@derive(Eq, Show, Copy) pub enum Fault {
+    Spawn,
+    Timeout,
+    Closed,
+    Truncated,
+    Framing,
+    Size,
+    Descriptor,
+    Session,
+    Origin,
+    RequestId,
+    StderrLimit,
+    Flood,
+    Io,
+    Expired,
+    /// The channel is already gone.
+    Ended,
+    /// The child answered with an Error message.
+    Refused,
+    /// The controller refused its own request before sending it.
+    Limit,
+    Busy,
+}
+
+pub fn Fault.reason(f: Fault) -> str {
+    match f {
+        .Spawn => "spawn",
+        .Timeout => "timeout",
+        .Closed => "closed",
+        .Truncated => "truncated",
+        .Framing => "framing",
+        .Size => "size",
+        .Descriptor => "descriptor",
+        .Session => "session",
+        .Origin => "origin",
+        .RequestId => "request_id",
+        .StderrLimit => "stderr_limit",
+        .Flood => "flood",
+        .Io => "io",
+        .Expired => "expired",
+        .Ended => "ended",
+        .Refused => "refused",
+        .Limit => "limit",
+        .Busy => "busy",
+    }
+}
+
+pub fn Fault.fatal(f: Fault) -> bool {
+    !(f is .Refused | .Limit | .Busy | .Ended)
+}
+
+/// One decision. It holds codes only: no name, payload or session id.
+@derive(std.Json)
+pub struct Decision {
+    /// "controller" for a request the controller sent, "child" for one it received.
+    pub by: str,
+    pub op: str,
+    pub allowed: bool,
+    pub reason: str,
+}
+
+pub fn op_name(op: u8) -> str {
+    if op == browser.ipc.OP_NONE {
+        "ready"
+    } else if op == browser.ipc.OP_PING {
+        "ping"
+    } else if op == browser.ipc.OP_RENDER {
+        "render"
+    } else if op == browser.ipc.OP_READ_RESOURCE {
+        "read_resource"
+    } else {
+        "unknown"
+    }
+}

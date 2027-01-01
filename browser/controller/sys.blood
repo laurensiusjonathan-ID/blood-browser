@@ -1,0 +1,37 @@
+/// The two things std does not offer: this process's id, and closing the door on
+/// inherited descriptors before a spawn (E00-S6).
+namespace browser.controller
+
+pub extern service ControllerSys {
+    @target(os = "linux", os = "macos")
+    fn getpid() -> i32 = "getpid";
+    @target(os = "linux")
+    fn close_range(nr: i64, ...first: u32, last: u32, flags: u32) -> i64 fails { std.os.Errno } = "syscall";
+    @target(os = "macos")
+    fn fcntl(fd: i32, cmd: i32, ...arg: i32) -> i32 = "fcntl";
+    @target(os = "macos")
+    fn getdtablesize() -> i32 = "getdtablesize";
+}
+
+const SYS_CLOSE_RANGE: i64 = 436
+const CLOSE_RANGE_CLOEXEC: u32 = 4
+const F_SETFD: i32 = 2
+const FD_CLOEXEC: i32 = 1
+
+/// Marks every descriptor above stderr close-on-exec, so a child gets only its three
+/// pipes even when this process was handed a descriptor without that flag.
+priv fn seal_descriptors() needs { ControllerSys } fails { Fault } {
+    if std.os.target() is .Linux {
+        let marked = ControllerSys.close_range(SYS_CLOSE_RANGE, 3, std.u32.MAX, CLOSE_RANGE_CLOEXEC) catch {
+            std.os.Errno { .. } => -1
+        }
+        if marked != 0 { fail .Spawn }
+    } else if std.os.target() is .MacOs {
+        // Most numbers are not open, so EBADF is expected.
+        for fd in 3..ControllerSys.getdtablesize() {
+            let _ = ControllerSys.fcntl(fd, F_SETFD, FD_CLOEXEC)
+        }
+    } else {
+        fail .Spawn
+    }
+}
