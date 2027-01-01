@@ -1,4 +1,5 @@
-/// Headless CLI client: dumps the engine pattern as text (E00-S2).
+/// Headless CLI client: dumps the engine pattern as text (E00-S2) and writes
+/// the shared CPU pattern as PNG with no window backend (E00-S5, probe form).
 namespace browser.headless
 
 /// Renders a frame as "WxH\nr0c0 r0c1\nr1c0 r1c1\n" from Frame.pixel alone.
@@ -15,13 +16,46 @@ priv fn dump(f: engine.Frame) -> std.bytes.Bytes {
     out
 }
 
-pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, engine.FrameError } {
+/// Replaces `path` with `png`: an exclusive temp file in the same directory,
+/// flushed, then renamed over the target. On any failure the temp file is
+/// removed and an existing target is left unchanged.
+priv fn write_png(path: str, png: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_durable(path, png, .Ordered)?
+}
+
+/// Prints the probe usage to stderr.
+priv fn usage() needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("usage: browser.headless --dump-pattern")
+    std.sys.Stdio.eprintln("       browser.headless --probe-png PATH|- [--sample alpha]")
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, engine.FrameError, image.Error } {
     let a = std.os.args()
-    if a.len() != 1 || a[0] != "--dump-pattern" {
-        std.sys.Stdio.eprintln("usage: browser.headless --dump-pattern")
-        return 2
+    if a.len() == 1 && a[0] == "--dump-pattern" {
+        let f = engine.pattern()?
+        std.sys.Stdio.write_out(dump(f).view_of())?
+        return 0
     }
-    let f = engine.pattern()?
-    std.sys.Stdio.write_out(dump(f).view_of())?
-    0
+    if a.len() >= 2 && a[0] == "--probe-png" {
+        let alpha = a.len() == 4 && a[2] == "--sample" && a[3] == "alpha"
+        if a.len() != 2 && !alpha {
+            usage()
+            return 2
+        }
+        let f = if alpha { engine.alpha_sample()? } else { engine.pattern()? }
+        let png = png_bytes(f)?
+        if a[1] == "-" {
+            std.sys.Stdio.write_out(png.view_of())?
+            return 0
+        }
+        write_png(a[1], png.view_of()) catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("headless: write_failed")
+                return 1
+            }
+        }
+        return 0
+    }
+    usage()
+    2
 }

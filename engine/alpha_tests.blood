@@ -1,0 +1,17 @@
+/// Tests for engine.alpha_sample (E00-S5).
+namespace engine
+
+test "alpha_sample has the four alpha levels in row order" {
+    let f = alpha_sample()?
+    assert f.width == 2
+    assert f.height == 2
+    assert Frame.pixel(f, 0, 0) == 0xFF000000u32
+    assert Frame.pixel(f, 1, 0) == 0x00FF0001u32
+    assert Frame.pixel(f, 0, 1) == 0x0000FF80u32
+    assert Frame.pixel(f, 1, 1) == 0xFFFFFFFFu32
+}
+
+test "alpha_sample keeps RGB behind zero alpha" {
+    let f = alpha_sample()?
+    assert Frame.pixel(f, 0, 0) >> 8 == 0xFF0000u32
+}

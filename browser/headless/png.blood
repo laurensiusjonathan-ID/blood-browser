@@ -1,0 +1,27 @@
+/// PNG export for the headless probe (E00-S5).
+///
+/// A Frame is strided; PNG wants tightly packed rows, so the padding bytes
+/// are dropped before encoding. The encoding itself is the `image` package's
+/// job: RGB8 for a fully opaque frame, RGBA8 otherwise, straight alpha kept.
+namespace browser.headless
+
+/// Tightly packed RGBA8 pixels of `f`, one row after the other.
+priv fn packed(f: engine.Frame) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    for y in 0..f.height {
+        let row = y.to_u64() * f.stride
+        for x in 0..f.width {
+            let o = row + x.to_u64() * 4
+            out.push(f.pixels[o])
+            out.push(f.pixels[o + 1])
+            out.push(f.pixels[o + 2])
+            out.push(f.pixels[o + 3])
+        }
+    }
+    out
+}
+
+/// Encodes `f` as PNG bytes.
+pub fn png_bytes(f: engine.Frame) -> Vec<u8> fails { image.Error } {
+    image.png_encode(image.Image { w: f.width, h: f.height, pixels: packed(f) })?
+}
