@@ -28,10 +28,15 @@ def forbidden(name):
     return name == "ui" or name.startswith("ui.") or name in FORBIDDEN_EXACT
 
 
-def walk_workspace_chains(members, start):
-    """Every dependency chain from `start` that follows kind == "workspace" edges.
+class Unresolved(Exception):
+    """The compiler could not explain a locked package, so the graph is unknown."""
 
-    Each chain is a list of member names beginning with `start`.
+
+def walk_workspace_chains(members, start):
+    """Every dependency chain from `start`, through workspace members.
+
+    Each chain is a list of names beginning with `start`. A fetched package ends
+    its chain here; `blood pkg why` covers what it pulls in.
     """
     chains = []
     seen = {start}
@@ -39,11 +44,9 @@ def walk_workspace_chains(members, start):
     while stack:
         chain = stack.pop()
         for dep in members.get(chain[-1], []):
-            if dep["kind"] != "workspace":
-                continue
             extended = chain + [dep["name"]]
             chains.append(extended)
-            if dep["name"] not in seen:
+            if dep["kind"] == "workspace" and dep["name"] not in seen:
                 seen.add(dep["name"])
                 stack.append(extended)
     return chains
@@ -101,26 +104,26 @@ def fetched_chains(root, compiler):
     """Dependency chains reported by `blood pkg why` for every locked name.
 
     Each chain is a list of package names whose first element is a workspace
-    member. Names the compiler cannot resolve are skipped.
+    member. Raises Unresolved rather than skipping a name it cannot explain.
     """
     chains = []
     for name in fetched_names(root):
         result = common.run_child([compiler, "pkg", "why", name, "--json"], cwd=root)
         if result.returncode != 0:
-            continue
+            raise Unresolved(name)
         try:
-            data = json.loads(result.stdout.decode("utf-8", "replace"))
-        except (ValueError, UnicodeDecodeError):
-            continue
-        for chain in data.get("chains", []):
-            nodes = chain.get("nodes", [])
-            if nodes:
-                chains.append(nodes)
+            found = [chain["nodes"] for chain in json.loads(result.stdout)["chains"]]
+        except (KeyError, TypeError, ValueError):
+            raise Unresolved(name) from None
+        if not found or not all(found):
+            raise Unresolved(name)
+        chains.extend(found)
     return chains
 
 
 def run_check(out_path, root=None):
     root = Path(root) if root else common.ROOT
+    Path(out_path).unlink(missing_ok=True)
     compiler = common.compiler_path()
     result = common.run_child([compiler, "pkg", "graph", "--json"], cwd=root)
     if result.returncode != 0:
@@ -136,7 +139,12 @@ def run_check(out_path, root=None):
         print("depgraph: compiler_failed: blood pkg graph produced unreadable output", file=sys.stderr)
         return 2
 
-    violations, members = find_violations(graph, fetched_chains(root, compiler))
+    try:
+        fetched = fetched_chains(root, compiler)
+    except Unresolved as e:
+        print(f"depgraph: compiler_failed: cannot explain locked package {e}", file=sys.stderr)
+        return 2
+    violations, members = find_violations(graph, fetched)
     if violations:
         for _, _, line in violations:
             print(line, file=sys.stderr)
@@ -153,7 +161,7 @@ def run_check(out_path, root=None):
         for name in member_names
     ]
     common.write_report(
-        out_path, "depgraph", "passed", cases, root=str(root), graph=members
+        out_path, "depgraph", "passed", cases, graph=members
     )
     return 0
 

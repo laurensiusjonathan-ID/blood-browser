@@ -104,6 +104,28 @@ class DepgraphTestCase(unittest.TestCase):
             "depgraph: forbidden_dependency: browser.headless -> helper -> ui.app", stderr
         )
 
+    def write_headless(self, root, dep):
+        (root / "browser_headless" / "package.blood").write_text(
+            'Package { name: "browser.headless", entry: "browser.headless.main", deps: [' + dep + "] }\n"
+        )
+
+    def test_unlocked_fetched_ui_dependency_is_rejected(self):
+        root = self.make_workspace({"browser.headless": ([], None), "engine": ([], None)})
+        self.write_headless(root, 'Dep { name: "ui", source: .Blood, allow_ffi: true }')
+        self.assertFalse((root / "package.lock").exists())
+        result = self.run_check(root)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("browser.headless -> ui", result.stderr.decode("utf-8", "replace"))
+
+    def test_unresolvable_locked_package_fails_closed_and_clears_the_old_report(self):
+        root = self.make_workspace({"engine": ([], None)})
+        (root / "package.lock").write_text('Lock { deps: [ LockedDep { name: "ghost" } ] }\n')
+        (root.parent / "report.json").write_text('{"outcome": "passed"}')
+        result = self.run_check(root)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("compiler_failed", result.stderr.decode("utf-8", "replace"))
+        self.assertFalse((root.parent / "report.json").exists())
+
     def test_clean_graph_passes_and_writes_the_graph_report(self):
         import json
 
