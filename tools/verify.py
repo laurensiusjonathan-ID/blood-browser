@@ -58,6 +58,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(prog="verify.py", description=__doc__)
     parser.add_argument("--out", help="report directory (default out/<os>)")
     args = parser.parse_args(argv)
+    common.exit_on_signals()
     out_dir = Path(args.out) if args.out else common.ROOT / "out" / common.os_key()
 
     failed = False

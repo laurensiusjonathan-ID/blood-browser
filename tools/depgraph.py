@@ -184,6 +184,7 @@ def main(argv=None):
     check.add_argument("--root", help="workspace directory (default the repository root)")
     check.add_argument("--out", help="report path (default out/depgraph.json)")
     args = parser.parse_args(argv)
+    common.exit_on_signals()
     out_path = Path(args.out) if args.out else common.ROOT / "out" / "depgraph.json"
     return run_check(out_path, root=Path(args.root) if args.root else None)
 

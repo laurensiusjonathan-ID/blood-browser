@@ -34,6 +34,7 @@ from common import (
     TOOLCHAIN_DIR,
     compiler_path,
     die,
+    exit_on_signals,
     git_revision,
     load_pin,
     platform_info,
@@ -285,6 +286,7 @@ def main(argv=None):
     probe.set_defaults(func=cmd_probe)
 
     args = parser.parse_args(argv)
+    exit_on_signals()
     try:
         return args.func(args)
     except subprocess.TimeoutExpired:
