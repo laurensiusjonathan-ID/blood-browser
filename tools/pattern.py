@@ -163,6 +163,7 @@ def main(argv=None):
     check = sub.add_parser("check", help="build both clients and compare their dumps with the reference")
     check.add_argument("--out", help="report path (default out/pattern.json)")
     args = parser.parse_args(argv)
+    common.exit_on_signals()
     out_path = Path(args.out) if args.out else common.ROOT / "out" / "pattern.json"
     return run_check(out_path)
 

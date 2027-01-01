@@ -66,7 +66,7 @@ def run_once(argv, env, timeout=None):
         except BaseException:
             try:
                 os.killpg(proc.pid, signal.SIGKILL)
-            except ProcessLookupError:
+            except (ProcessLookupError, PermissionError):
                 pass
             proc.wait()
             raise

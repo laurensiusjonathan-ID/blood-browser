@@ -34,7 +34,8 @@ def manifest(name, deps=(), entry=None):
 
 class DepgraphTestCase(unittest.TestCase):
     def setUp(self):
-        if not common.compiler_path().is_file():
+        # compiler_path() ends the process when the compiler is missing, so look first.
+        if not (common.TOOLCHAIN_DIR / common.load_pin()["version"] / "blood").is_file():
             self.skipTest("pinned compiler not installed; run tools/toolchain.py install")
 
     def make_workspace(self, members, broken=None):
@@ -126,6 +127,18 @@ class DepgraphTestCase(unittest.TestCase):
         self.assertEqual(result.returncode, 2)
         self.assertIn("unlocked_dependency: vt", result.stderr.decode("utf-8", "replace"))
         self.assertFalse((root.parent / "report.json").exists())
+
+    def test_test_dependencies_follow_the_same_rules(self):
+        root = self.make_workspace({"browser.headless": ([], None), "engine": ([], None), "ui": ([], None)})
+        package = root / "browser_headless" / "package.blood"
+        for dep, status, reason in (
+            ('Dep { name: "ui" }', 1, "browser.headless -> ui"),
+            ('Dep { name: "vt", source: .Blood }', 2, "unlocked_dependency: vt"),
+        ):
+            package.write_text('Package { name: "browser.headless", caps: [], test_deps: [' + dep + "] }\n")
+            result = self.run_check(root)
+            self.assertEqual(result.returncode, status, dep)
+            self.assertIn(reason, result.stderr.decode("utf-8", "replace"))
 
     def test_engine_rule_covers_workspace_members_only(self):
         members = {"engine": [{"name": "color", "kind": "blood"}], "helper": []}
