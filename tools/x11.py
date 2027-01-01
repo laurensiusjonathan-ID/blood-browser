@@ -8,8 +8,11 @@ for independent pixel grabs. Derived from the proven E00-S3 window spike.
 import ctypes
 import ctypes.util
 import os
+import select
 import subprocess
+import tempfile
 import time
+from contextlib import contextmanager
 
 ClientMessage = 33
 RevertToPointerRoot = 1
@@ -154,6 +157,8 @@ def wait_for_window(pid, timeout=10.0):
 
 
 def type_key(key):
+    if key.isupper():
+        key = "shift+" + key.lower()
     subprocess.run(["xdotool", "key", key], check=True)
 
 
@@ -182,3 +187,38 @@ def screen_size():
             w, h = dims.split("x")
             return int(w), int(h)
     raise X11Error("xdpyinfo reported no dimensions")
+
+
+@contextmanager
+def temporary_display():
+    """A second, authenticated Xvfb that the display-loss case can stop."""
+    with tempfile.TemporaryDirectory() as tmp:
+        auth = os.path.join(tmp, "Xauthority")
+        env = {**os.environ, "XAUTHORITY": auth}
+        # Xvfb reads the cookie on startup. Add the dynamically allocated
+        # display number to the client's authority file once it is known.
+        cookie = os.urandom(16).hex()
+
+        def authorize(display):
+            subprocess.run(["xauth", "source", "-"], env=env, check=True,
+                           input=f"add {display} . {cookie}\n", text=True)
+
+        open(auth, "wb").close()
+        authorize(":0")
+        server = subprocess.Popen(
+            ["Xvfb", "-displayfd", "1", "-nolisten", "tcp", "-auth", auth],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        )
+        try:
+            if not select.select([server.stdout], [], [], 10)[0]:
+                raise X11Error("temporary Xvfb timed out")
+            number = server.stdout.readline().strip()
+            if not number.isdigit():
+                raise X11Error("temporary Xvfb failed to start")
+            display = ":" + number.decode("ascii")
+            authorize(display)
+            yield server, {"DISPLAY": display, "XAUTHORITY": auth}
+        finally:
+            server.kill()
+            server.wait()
+            server.stdout.close()

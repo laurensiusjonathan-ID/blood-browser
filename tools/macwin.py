@@ -75,8 +75,9 @@ def window_bounds(pid):
 
 
 def type_text(text):
+    modifiers = " using shift down" if text.isupper() else ""
     _run(
-        ["osascript", "-e", f'tell application "System Events" to keystroke "{text}"'],
+        ["osascript", "-e", f'tell application "System Events" to keystroke "{text.lower()}"{modifiers}'],
         "keystroke",
     )
 

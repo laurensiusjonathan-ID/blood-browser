@@ -5,8 +5,10 @@ rejection, and the PNG round trip. Pure Python: no compiler, no display.
 """
 
 import sys
+import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tools"))
@@ -67,7 +69,7 @@ class TypedTextLeakTestCase(unittest.TestCase):
             '{"event":"first_frame","t_ms":46,"focused":true,"field_pt":[16,16,608,32]}',
             '{"event":"first_char","t_ms":120,"len":1}',
             '{"event":"resize","t_ms":200,"w":600,"h":440,"scale_milli":1000}',
-            '{"event":"close","t_ms":300,"reason":"wm_delete"}',
+            '{"event":"close","t_ms":300,"reason":"closed"}',
             "ui linux: some diagnostic",
         ]
         self.assertEqual(window_probe.log_leaks_typed_text(lines, TYPED_CHAR), [])
@@ -78,11 +80,115 @@ class TypedTextLeakTestCase(unittest.TestCase):
 
     def test_multichar_typed_text_rejected_anywhere(self):
         lines = ["ui: user typed secret", '{"event":"x","t_ms":1}']
-        self.assertEqual(window_probe.log_leaks_typed_text(lines, "secret"), [lines[0]])
+        self.assertEqual(window_probe.log_leaks_typed_text(lines, "secret"), lines)
 
     def test_multichar_absent_passes(self):
         lines = ['{"event":"first_char","t_ms":1,"len":6}']
         self.assertEqual(window_probe.log_leaks_typed_text(lines, "secret"), [])
+
+    def test_only_known_event_keys_are_safe_for_both_inputs(self):
+        for typed in ("a", "W"):
+            lines = [
+                '{"event":"first_char","t_ms":1,"len":1,"ch":"' + typed + '"}',
+                '{"event":"unknown","t_ms":1}',
+                '{"event":"first_frame","t_ms":2,"len":0}',
+                '{"event":"open","t_ms":3,"extra":null}',
+                typed,
+            ]
+            self.assertEqual(window_probe.log_leaks_typed_text(lines, typed), lines)
+            self.assertEqual(window_probe.log_leaks_typed_text(
+                ['{"event":"first_frame","t_ms":1,"gpu_us":34,"focused":true}'], typed), [])
+
+
+class WindowCaseTests(unittest.TestCase):
+    def test_native_sizes_and_report_must_agree(self):
+        event = {"w": 640, "h": 480}
+        for scale in (1, 2):
+            size = (640 * scale, 480 * scale)
+            self.assertTrue(window_probe.sizes_match(event, size, (600, 440), scale))
+            self.assertFalse(window_probe.sizes_match(event, (500, 300), (600, 440), scale))
+            self.assertFalse(window_probe.sizes_match(event, size, size, scale))
+            self.assertFalse(window_probe.sizes_match({}, size, (600, 440), scale))
+
+    def test_resized_field_preserves_padding_in_points(self):
+        field = window_probe.resized_field((16, 44, 608, 32), -40)
+        self.assertEqual(field, (16, 44, 568, 32))
+        self.assertEqual(window_probe.field_rect_px(2, 4, field, 2000), (34, 92, 1170, 156))
+
+    def test_crop_ignores_position_and_requires_wider_reopen(self):
+        cases = [{"id": name, "outcome": "passed"} for name in ("window_open", "window_reopen")]
+        first = {x: [1, 2] for x in range(4, 10)}
+        for width, rows, expected, different in [
+            (6, [1, 2], "failed", False),
+            (6, [3], "failed", True),
+            (5, [3], "failed", True),
+            (10, [1, 2], "passed", True),
+        ]:
+            second = {x: rows for x in range(width)}
+            case = window_probe.typed_characters_differ(cases, {"open": first, "reopen": second})
+            self.assertEqual(case["outcome"], expected)
+            self.assertEqual(case["observed"]["different"], different)
+
+    def test_comparison_requires_both_window_runs(self):
+        for outcome in ("untested", "failed"):
+            for tag in ("window_open", "window_reopen"):
+                cases = [{"id": tag, "outcome": outcome}]
+                result = window_probe.typed_characters_differ(cases, {})
+                self.assertEqual(result["outcome"], outcome)
+
+    def test_exit_requires_native_evidence_but_allows_no_server_untested(self):
+        names = ["window_open", "window_reopen", "typed_characters_differ"]
+        cases = [{"id": name, "outcome": "passed"} for name in names]
+        cases.append({"id": "req06_no_window_server", "outcome": "untested"})
+        self.assertEqual(window_probe.exit_code(cases), 0)
+        for case in cases[:3]:
+            case["outcome"] = "untested"
+            self.assertEqual(window_probe.exit_code(cases), 3)
+            case["outcome"] = "failed"
+            self.assertEqual(window_probe.exit_code(cases), 1)
+            case["outcome"] = "passed"
+        self.assertEqual(window_probe.exit_code([]), 3)
+
+    def test_mac_permission_denial_propagates_to_report_and_exit(self):
+        import json
+        import macwin
+
+        with tempfile.TemporaryDirectory() as d, \
+                mock.patch.object(window_probe.common, "os_key", return_value="macos"), \
+                mock.patch.object(window_probe.common, "exit_on_signals"), \
+                mock.patch.object(window_probe, "build_app"), \
+                mock.patch.object(window_probe, "App") as app, \
+                mock.patch.object(macwin, "focus_app", side_effect=macwin.MacWinError(
+                    "tcc_accessibility", "not allowed assistive access")), \
+                mock.patch("builtins.print"):
+            app.return_value.wait_event.return_value = (0, {"focused": True})
+            self.assertEqual(window_probe.main(["--out", d]), 3)
+            report = json.loads((Path(d) / "window.json").read_text())
+            self.assertEqual(report["outcome"], "untested")
+            self.assertEqual([case["outcome"] for case in report["cases"]], ["untested"] * 4)
+            self.assertEqual(app.return_value.kill.call_count, 2)
+
+    def test_build_failure_removes_only_previous_window_evidence(self):
+        with tempfile.TemporaryDirectory() as d:
+            out = Path(d)
+            (out / "screens").mkdir()
+            files = [out / "window.json", out / "screens/old.png", out / "other.json"]
+            for path in files:
+                path.touch()
+            with mock.patch.object(window_probe.common, "os_key", return_value="macos"), \
+                    mock.patch.object(window_probe.common, "exit_on_signals"), \
+                    mock.patch.object(window_probe, "build_app", side_effect=SystemExit(2)), \
+                    self.assertRaises(SystemExit):
+                window_probe.main(["--out", d])
+            self.assertEqual([path.exists() for path in files], [False, False, True])
+
+    def test_either_output_pipe_left_open_fails(self):
+        for which in ("_t_out", "_t_err"):
+            app = mock.Mock()
+            app._t_out.is_alive.return_value = app._t_err.is_alive.return_value = False
+            getattr(app, which).is_alive.return_value = True
+            with self.assertRaisesRegex(RuntimeError, "a process still holds the app's output"):
+                window_probe.App.wait_exit(app)
 
 
 class ChangedColumnBandTestCase(unittest.TestCase):
@@ -134,11 +240,29 @@ class InkColumnsTestCase(unittest.TestCase):
     def test_caret_limit_follows_the_display_scale(self):
         self.assertEqual(window_probe.caret_limit(2), 6)
 
+    def test_glyph_survives_resize_but_black_wrong_and_clipped_frames_fail(self):
+        rect = (0, 0, 44, 32)
+
+        def frame(field_width=44, glyph_width=8, caret=False):
+            data = bytearray()
+            for y in range(32):
+                for x in range(60):
+                    ink = (8 <= x < 8 + glyph_width and 12 <= y < 20)
+                    ink |= caret and x == 13 and 8 <= y < 24
+                    data.extend(bytes([255 if ink else (38 if x < field_width else 25)]) * 3)
+            return bytes(data)
+
+        typed = window_probe.field_ink(frame(caret=True), 60, rect, 1)
+        self.assertEqual(len(typed), 7)
+        self.assertNotIn(13 - 4, typed)
+        self.assertEqual(window_probe.check_resize(frame(), 60, rect, 1, typed), (8, True))
+        for bad in (bytes(60 * 32 * 3), frame(60), frame(glyph_width=15),
+                    frame(glyph_width=0, caret=True)):
+            self.assertFalse(window_probe.check_resize(bad, 60, rect, 1, typed)[1])
+
 
 class PngRoundTripTestCase(unittest.TestCase):
     def test_rgb_round_trip(self):
-        import tempfile
-
         w, h = 7, 5
         px = bytearray()
         for y in range(h):
@@ -152,8 +276,6 @@ class PngRoundTripTestCase(unittest.TestCase):
         self.assertEqual(back, bytes(px))
 
     def test_read_png_decodes_grab_like_image(self):
-        import tempfile
-
         w, h = 32, 24
         a = rgb_screen(w, h, (1, 2, 3))
         b = bytearray(a)

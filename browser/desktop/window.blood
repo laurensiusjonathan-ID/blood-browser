@@ -24,6 +24,7 @@ priv struct Msg {
 }
 
 priv struct WinState {
+    pub titlebar_pt: f32 = 0.0
     pub text: str = ""
     pub first_char_seen: bool = false
     pub first_char_pending: bool = false
@@ -60,7 +61,7 @@ priv fn draw(s: WinState, mut v: ui.View<Msg>) {
     // Colors from DESIGN.md dark roles: coal surface, slate field, white text.
     let root_st = v.style(ui.Style {
         bg: .Some(ui.Color.srgb(25u8, 25u8, 28u8, 1.0))
-        pad: ui.Insets.all(PAD_PT)
+        pad: ui.Insets { top: PAD_PT + s.titlebar_pt, left: PAD_PT, right: PAD_PT, bottom: PAD_PT }
         radius: 0.0
     })
     let field_st = v.style(ui.Style {
@@ -117,8 +118,12 @@ priv fn run_window_probe() -> u8 needs { ui.WindowHost, std.sys.Stdio } {
         return 2u8
     }
     let (disp_sc, ui_sc, scale) = effective_display_scale(sh)
-    emit_line("{\"event\":\"open\",\"t_ms\":${elapsed_ms(std.perf.now_ns(), start_ns)},\"w\":640,\"h\":480,\"scale_milli\":${to_milli(scale)}}")
-
+    // On macOS the backing size is available immediately. Linux wgpu only
+    // exposes pixel_size for headless targets, so use the first native resize.
+    let px = sh.pixel_size()
+    let vw_pt = px.w.to_f32() / scale
+    let vh_pt = px.h.to_f32() / scale
+    let had_display = sh.window_display().is_some()
     let w = ui.Scene.open<Msg>(64u64, WIN_W_PT, WIN_H_PT)
     let text_sys = ui.OutlineText { advance: 8.5 }
     let ev: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(
@@ -128,27 +133,31 @@ priv fn run_window_probe() -> u8 needs { ui.WindowHost, std.sys.Stdio } {
 
     // First present, then focus the field and re-present so it starts focused.
     let gpu_us: u64 = 0u64
-    let init_kind = w.step_with(WinState {}, mut sh, text_sys, draw)
+    // The native clearance is in logical points and zero on Linux.
+    let app = WinState { titlebar_pt: sh.titlebar_insets().top }
+    let init_kind = w.step_with(app, mut sh, text_sys, draw)
     if !(init_kind is ui.engine.FrameKind.Idle) {
         gpu_us = sh.present(mut w, init_kind, w.wants_frame())
     }
     let field_id = ui.key("root").child("url")
-    let app = WinState {}
     w.input_with(mut app, ui.Input.Focus { id: field_id }, draw, on)
     let focus_kind = w.step_with(app, mut sh, text_sys, draw)
     if !(focus_kind is ui.engine.FrameKind.Idle) {
         gpu_us = sh.present(mut w, focus_kind, w.wants_frame())
     }
-    let focused = w.focused() == field_id
-    let fr = w.rect_of(field_id) ?? ui.Rect.new(0.0, 0.0, 0.0, 0.0)
-    let ff_ns = std.perf.now_ns()
-    emit_line("{\"event\":\"first_frame\",\"t_ms\":${elapsed_ms(ff_ns, start_ns)},\"focused\":${if focused { "true" } else { "false" }},\"gpu_us\":${gpu_us},\"field_pt\":[${fr.x.to_i64()},${fr.y.to_i64()},${fr.w.to_i64()},${fr.h.to_i64()}]}")
-
-    let vw_pt = WIN_W_PT
-    let vh_pt = WIN_H_PT
+    let opened = false
+    let display_lost = false
     let close_reason = "exit"
     let running = true
     while running {
+        if !opened && vw_pt > 0.0 && vh_pt > 0.0 {
+            opened = true
+            emit_line("{\"event\":\"open\",\"t_ms\":${elapsed_ms(std.perf.now_ns(), start_ns)},\"w\":${(vw_pt + 0.5).to_i64()},\"h\":${(vh_pt + 0.5).to_i64()},\"scale_milli\":${to_milli(scale)}}")
+            let focused = w.focused() == field_id
+            let fr = w.rect_of(field_id) ?? ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+            let ff_ns = std.perf.now_ns()
+            emit_line("{\"event\":\"first_frame\",\"t_ms\":${elapsed_ms(ff_ns, start_ns)},\"focused\":${if focused { "true" } else { "false" }},\"gpu_us\":${gpu_us},\"field_pt\":[${fr.x.to_i64()},${fr.y.to_i64()},${fr.w.to_i64()},${fr.h.to_i64()}]}")
+        }
         let n = {
             let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev, 0u64, 16u64)
             sh.poll_window(16u64, mut into, mut w, text_sys)
@@ -157,7 +166,9 @@ priv fn run_window_probe() -> u8 needs { ui.WindowHost, std.sys.Stdio } {
         for i in 0u64..n {
             let cur = ev.get(i)
             if cur.kind == ui.engine.EV_QUIT {
-                close_reason = "wm_delete"
+                // Linux sends EV_QUIT for both WM_DELETE_WINDOW and a dead shell.
+                display_lost = std.os.linux() && had_display && sh.window_display().is_none()
+                close_reason = if display_lost { "display_lost" } else { "closed" }
                 running = false
                 break
             }
@@ -172,7 +183,7 @@ priv fn run_window_probe() -> u8 needs { ui.WindowHost, std.sys.Stdio } {
             }
             let alive = sh.route_event_with(cur, mut w, mut app, draw, on)
             if !alive || app.quit_requested {
-                close_reason = if cur.kind == ui.engine.EV_QUIT { "wm_delete" } else { "quit" }
+                close_reason = "quit"
                 running = false
                 break
             }
@@ -184,7 +195,7 @@ priv fn run_window_probe() -> u8 needs { ui.WindowHost, std.sys.Stdio } {
             emit_line("{\"event\":\"first_char\",\"t_ms\":${elapsed_ms(app.first_char_ns, start_ns)},\"len\":${app.first_char_len}}")
         }
 
-        if resize_pending {
+        if opened && resize_pending {
             let (_, _, s2) = effective_display_scale(sh)
             scale = s2
             emit_line("{\"event\":\"resize\",\"t_ms\":${elapsed_ms(std.perf.now_ns(), start_ns)},\"w\":${vw_pt.to_i64()},\"h\":${vh_pt.to_i64()},\"scale_milli\":${to_milli(scale)}}")
@@ -198,5 +209,9 @@ priv fn run_window_probe() -> u8 needs { ui.WindowHost, std.sys.Stdio } {
 
     sh.close()
     emit_line("{\"event\":\"close\",\"t_ms\":${elapsed_ms(std.perf.now_ns(), start_ns)},\"reason\":\"$close_reason\"}")
+    if display_lost {
+        std.sys.Stdio.eprintln("desktop: display_lost")
+        return 1u8
+    }
     0u8
 }
