@@ -215,7 +215,9 @@ def _append_cases(cases, groups, modes, os_key, args, is_smoke, host, expected_s
     need = args.runs if is_smoke else bs.MIN_BASELINE_RUNS
     if "desktop" in modes:
         if tcc_untested_reason:
-            desk_stats = groups.get(f"{os_key}_desktop", {}).get("statistics") or {}
+            desk = groups.get(f"{os_key}_desktop") or {}
+            desk_stats = desk.get("statistics") or {}
+            desk_raw = desk.get("raw_samples") or {}
             for cid, req, skey in (
                 ("frame-origin-desktop", "E00-REQ-22, E00-REQ-23", None),
                 ("desktop-startup", "E00-REQ-24", "startup"),
@@ -223,12 +225,24 @@ def _append_cases(cases, groups, modes, os_key, args, is_smoke, host, expected_s
             ):
                 if any(c["id"] == cid for c in cases):
                     continue
-                obs = {"untested_reason": tcc_untested_reason}
-                if skey and skey in desk_stats:
-                    obs = {**desk_stats[skey], **obs}
+                if skey is None:
+                    cases.append({
+                        "id": cid, "requirement": req, "expected": f"{need} valid desktop runs",
+                        "observed": {"untested_reason": tcc_untested_reason}, "outcome": "untested",
+                    })
+                    continue
+                stats = desk_stats.get(skey) or {}
+                samples = desk_raw.get(skey) or []
+                if stats.get("valid_runs", 0) >= need:
+                    outcome, obs = "passed", stats
+                elif any(not s.get("valid") for s in samples):
+                    outcome, obs = "failed", stats
+                else:
+                    outcome = "untested"
+                    obs = {**stats, "untested_reason": tcc_untested_reason}
                 cases.append({
                     "id": cid, "requirement": req, "expected": f"{need} valid desktop runs",
-                    "observed": obs, "outcome": "untested",
+                    "observed": obs, "outcome": outcome,
                 })
         elif f"{os_key}_desktop" in groups:
             st = groups[f"{os_key}_desktop"]["statistics"]["startup"]
