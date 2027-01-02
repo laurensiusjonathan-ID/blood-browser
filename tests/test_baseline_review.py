@@ -601,6 +601,44 @@ class CpuSnapshotValidationTests(unittest.TestCase):
                 self.assertFalse(ok)
                 self.assertIn("missing_idle_cpu", reasons)
 
+    def test_kill_returns_within_3s_when_detached_helper_holds_stdout_open(self):
+        parent_code = (
+            "import subprocess, sys, time\n"
+            "h = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(6)'], "
+            "stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env={}, start_new_session=True)\n"
+            "print(f'HELPER_PID={h.pid}', flush=True)\n"
+            "time.sleep(30)\n"
+        )
+        app = br.BaselineApp([sys.executable, "-c", parent_code], dict(os.environ))
+        helper_pid = None
+        try:
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline and helper_pid is None:
+                with app.lock:
+                    for line in app.lines:
+                        if line.startswith("HELPER_PID="):
+                            helper_pid = int(line.split("=", 1)[1].strip())
+                            break
+                time.sleep(0.02)
+            self.assertIsNotNone(helper_pid, "parent did not report detached helper pid")
+
+            t0 = time.monotonic()
+            app.kill()
+            elapsed = time.monotonic() - t0
+            self.assertLess(elapsed, 3.0, f"kill() blocked for {elapsed:.2f}s while helper held stdout open")
+            self.assertTrue(app.proc.stderr.closed)
+        finally:
+            if helper_pid is not None:
+                try:
+                    os.kill(helper_pid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError):
+                    pass
+            app._t_out.join(timeout=3.0)
+            app._t_err.join(timeout=3.0)
+            for t, p in ((app._t_out, app.proc.stdout), (app._t_err, app.proc.stderr)):
+                if p and not p.closed and not t.is_alive():
+                    p.close()
+
 
 class RealCliAndRendererDeathTests(unittest.TestCase):
     def setUp(self):

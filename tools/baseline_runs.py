@@ -79,8 +79,8 @@ class BaselineApp(window_probe.App):
                 pass
         self._t_out.join(timeout=1.0)
         self._t_err.join(timeout=1.0)
-        for pipe in (self.proc.stdout, self.proc.stderr):
-            if pipe:
+        for thread, pipe in ((self._t_out, self.proc.stdout), (self._t_err, self.proc.stderr)):
+            if pipe and not thread.is_alive():
                 try:
                     pipe.close()
                 except OSError:
