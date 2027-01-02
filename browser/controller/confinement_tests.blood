@@ -48,3 +48,26 @@ test "an inherited filter cannot vouch for a child that only claims confinement"
     assert !added_filter(CONFINED, "Seccomp_filters:\tbad\n")
     assert !added_filter("Seccomp_filters:\t1\nSeccomp_filters:\t2\n", CONFINED)
 }
+
+test "each Linux observation can independently veto launch" {
+    let parent = "Seccomp_filters:\t0\n"
+    let pipes: Vec<str> = ["0", "1", "2"]
+    assert linux_decision(CONFINED, parent, pipes) == ""
+    // Installing a filter without NoNewPrivs requires CAP_SYS_ADMIN.
+    assert linux_decision("NoNewPrivs: 0\nSeccomp: 2\nSeccomp_filters: 1", parent, pipes) == "no_new_privs"
+    assert linux_decision("NoNewPrivs: 1\nSeccomp: 0\nSeccomp_filters: 0", parent, pipes) == "seccomp_mode"
+    assert linux_decision(CONFINED, CONFINED, pipes) == "seccomp_count"
+    assert linux_decision(CONFINED, parent, ["0", "1", "2", "3"]) == "descriptors"
+}
+
+test "macOS requires sandbox membership and every denial including network" {
+    assert mac_decision(1, [1, 1, 1], 1) == ""
+    for result in [0i32, -1] {
+        assert mac_decision(result, [1, 1, 1], 1) == "seatbelt"
+        assert mac_decision(1, [result, 1, 1], 1) == "file_read"
+        assert mac_decision(1, [1, result, 1], 1) == "file_read"
+        assert mac_decision(1, [1, 1, result], 1) == "file_read"
+        assert mac_decision(1, [1, 1, 1], result) == "network"
+    }
+    assert mac_decision(1, [1, 1], 1) == "file_read"
+}

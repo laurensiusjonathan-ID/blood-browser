@@ -106,19 +106,25 @@ priv fn linux_cause(pid: u32) -> str needs { std.sys.Fs } {
         std.sys.IoError { .. } => return "status",
         std.Malformed { .. } => return "status",
     }
-    let parsed: std.Result<KernelView, ViewError> = try parse_status(status)
-    let .Ok(view) = parsed else { return "status" }
-    if view.no_new_privs != 1 { return "no_new_privs" }
-    // 2 is SECCOMP_MODE_FILTER.
-    if view.seccomp != 2 { return "seccomp" }
     let parent = try { std.sys.Fs.read_text("/proc/thread-self/status")? } catch {
         std.sys.IoError { .. } => return "status",
         std.Malformed { .. } => return "status",
     }
-    if !added_filter(status, parent) { return "seccomp" }
     let names: Vec<str> = Vec.new()
     let entries = std.sys.Fs.list("/proc/$pid/fd") catch { std.sys.IoError { .. } => return "descriptors" }
     for e in entries { names.push(e.name.clone()) }
+    linux_decision(status, parent, names)
+}
+
+/// Decide from a complete kernel snapshot. Keep causes distinct even if a
+/// child fails multiple checks, including a missing versus inherited filter.
+priv fn linux_decision(status: str, parent: str, names: Vec<str>) -> str {
+    let parsed: std.Result<KernelView, ViewError> = try parse_status(status)
+    let .Ok(view) = parsed else { return "status" }
+    if view.no_new_privs != 1 { return "no_new_privs" }
+    // 2 is SECCOMP_MODE_FILTER.
+    if view.seccomp != 2 { return "seccomp_mode" }
+    if !added_filter(status, parent) { return "seccomp_count" }
     if !only_stdio(names) { return "descriptors" }
     ""
 }
@@ -127,11 +133,21 @@ priv fn linux_cause(pid: u32) -> str needs { std.sys.Fs } {
 /// 0 is allowed and anything else an error.
 priv fn mac_cause(pid: i32) -> str needs { ControllerSys, std.mem.Arena } {
     if !(std.os.target() is .MacOs) { return "unsupported" }
-    if ControllerSys.sandbox_check_any(pid, 0, SANDBOX_FILTER_NONE) != 1 { return "seatbelt" }
+    let active = ControllerSys.sandbox_check_any(pid, 0, SANDBOX_FILTER_NONE)
+    let reads: Vec<i32> = []
     for path in MAC_OUTSIDE {
         let target = std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => return "file_read" }
-        if ControllerSys.sandbox_check_path(pid, c"file-read-data", SANDBOX_FILTER_PATH, target) != 1 { return "file_read" }
+        reads.push(ControllerSys.sandbox_check_path(pid, c"file-read-data", SANDBOX_FILTER_PATH, target))
     }
-    if ControllerSys.sandbox_check_op(pid, c"network-outbound", SANDBOX_FILTER_NONE) != 1 { return "network" }
+    mac_decision(active, reads, ControllerSys.sandbox_check_op(pid, c"network-outbound", SANDBOX_FILTER_NONE))
+}
+
+priv fn mac_decision(active: i32, reads: Vec<i32>, outbound: i32) -> str {
+    if active != 1 { return "seatbelt" }
+    if reads.len() != MAC_OUTSIDE.len() { return "file_read" }
+    for decision in reads {
+        if decision != 1 { return "file_read" }
+    }
+    if outbound != 1 { return "network" }
     ""
 }
