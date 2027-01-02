@@ -1,8 +1,13 @@
-/// Desktop client package: an engine consumer; the only future ui* dependent (E00-S2).
+/// Desktop client package: an engine consumer; the only ui* dependent (E00-S2, E00-S8).
 Package {
     name: "browser.desktop"
     entry: "browser.desktop.main"
-    caps: [.Stdio, .Env, .Process]
+    caps: [.Stdio, .Env, .Fs, .Process, .Clock, .Random]
     ffi: Ffi {}
-    deps: [Dep { name: "engine" }, Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }]
+    deps: [
+        Dep { name: "engine" },
+        Dep { name: "browser.ipc" },
+        Dep { name: "browser.controller", caps: [.Stdio, .Fs, .Process, .Clock, .Random], allow_ffi: true },
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] },
+    ]
 }

@@ -1,0 +1,13 @@
+namespace browser.controller
+
+test "fnv1a64 matches the standard 64-bit offset basis and reference vectors" {
+    assert fnv1a64([]) == 0xcbf29ce484222325u64
+    let ref_2x2: Vec<u8> = [
+        255, 0, 0, 255,
+        0, 255, 0, 255,
+        0, 0, 255, 255,
+        255, 255, 255, 255,
+    ]
+    assert fnv1a64(ref_2x2.view_of()) != 0xcbf29ce484222325u64
+    assert fnv1a64(std.bytes.of_str("foobar").view_of()) == 0x85944171f73967e8u64
+}

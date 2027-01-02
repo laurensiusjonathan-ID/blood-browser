@@ -1,0 +1,18 @@
+namespace browser.headless
+
+test "isolated args accept valid combinations and reject malformed ones" {
+    assert parse_isolated_args(["--isolated", "--output", "/tmp/a.png"]).is_some()
+    assert parse_isolated_args([
+        "--isolated", "--output", "/tmp/a.png", "--width", "64", "--height", "32", "--renderer", "/bin/r",
+    ]).is_some()
+    assert parse_isolated_args(["--isolated"]).is_none()
+    assert parse_isolated_args(["--isolated", "--output", "-"]).is_none()
+    assert parse_isolated_args(["--isolated", "--output", ""]).is_none()
+    assert parse_isolated_args(["--isolated", "--output", "/tmp/a.png", "--output", "/tmp/b.png"]).is_none()
+    assert parse_isolated_args(["--isolated", "--output", "/tmp/a.png", "--width", "0"]).is_none()
+    assert parse_isolated_args(["--isolated", "--output", "/tmp/a.png", "--height", "99999"]).is_none()
+    assert parse_isolated_args(["--isolated", "--output", "/tmp/a.png", "--width", "4096", "--height", "4096"]).is_none()
+    assert parse_isolated_args(["--isolated", "--output", "/tmp/a.png", "--bogus", "1"]).is_none()
+    assert parse_isolated_args(["--isolated", "--output", "/tmp/a.png", "--renderer", ""]).is_none()
+    assert parse_isolated_args(["--isolated", "--output", "/tmp/a.png", "--width"]).is_none()
+}

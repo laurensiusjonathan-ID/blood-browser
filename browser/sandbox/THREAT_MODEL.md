@@ -62,3 +62,43 @@ The renderer receives pipes. Linux traces and fault injections cover both
 the actual renderer and the single-grant test child. The IPC report includes
 the maximum-size Linux frame and measured kernel limits. An unavailable
 required probe leaves the isolation result untested.
+
+## Baseline clients in E00-S8
+
+`browser.headless --isolated --output FILE` and `browser.desktop --baseline-probe`
+are the first production clients of `browser.controller`. Both start
+`browser.renderer` exclusively through `browser.controller.open_renderer` (which
+calls `Channel.open`) with an empty environment, zero resource grants and kernel
+confinement verification before sending `OP_RENDER`. `browser.desktop` opens the
+renderer before initializing `ui.Window`, so the child is forked while desktop is
+single-threaded and holds no display or GPU descriptors. If confinement is
+refused, neither client requests a frame, uploads pixels or writes an output
+file; both print a refusal diagnostic to stderr and exit 3 with no fallback.
+
+What stays unprotected:
+
+- All limits in "Limits of controller verification" still apply to both clients:
+  Linux `/proc` cannot inspect Landlock rules or seccomp BPF instructions,
+  macOS uses private `sandbox_check` APIs without `PDEATHSIG` or `RLIMIT_AS`,
+  and neither check detects a pre-confinement helper or a substituted binary
+  that installs a permissive filter and lies in `Ready`.
+- Both client processes themselves run unconfined. `browser.desktop` holds
+  display-server and GPU access; `browser.headless` holds filesystem write
+  access to `--output FILE`. Any bug in `browser.ipc` frame validation,
+  `Presenter`, the UI/GPU stack or the PNG encoder when handling opaque RGBA8
+  bytes from a compromised renderer executes with the client's privileges.
+- `--renderer PATH` selects which executable `Channel.open` spawns. It never
+  weakens or skips confinement verification, but trusting the installed
+  renderer binary (and preventing binary substitution on disk) remains a
+  packaging and release-integrity problem for E03.
+- The external checks in `tools/baseline.py` (`/proc/<pid>/status`,
+  `/proc/<pid>/fd`, `/proc/<pid>/io` and `strace -f` on Linux) verify
+  measurement integrity for the harness; they are not a runtime security
+  boundary.
+- The harness's combined desktop memory sum discovers processes via the
+  parent-child tree, process group and environment mark. A helper that detaches
+  from the process tree, changes its process group and clears its environment
+  is not counted.
+- `browser.desktop --baseline-probe` polls its renderer's liveness via
+  `Channel.check_alive` (non-blocking `waitid`) about every 250 ms and once at
+  close, reporting `desktop: renderer_lost` and exiting 1 if the child dies.

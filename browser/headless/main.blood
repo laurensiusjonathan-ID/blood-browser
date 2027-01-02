@@ -27,14 +27,18 @@ priv fn write_png(path: str, png: [u8]) needs { std.sys.Fs } fails { std.sys.IoE
 priv fn usage() needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("usage: browser.headless --dump-pattern")
     std.sys.Stdio.eprintln("       browser.headless --probe-png PATH|- [--sample alpha]")
+    std.sys.Stdio.eprintln("       browser.headless --isolated --output FILE [--width N] [--height N] [--renderer PATH]")
 }
 
-pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, engine.FrameError, image.Error } {
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, engine.FrameError, image.Error } {
     let a = std.os.args()
     if a.len() == 1 && a[0] == "--dump-pattern" {
         let f = engine.pattern()?
         std.sys.Stdio.write_out(dump(f).view_of())?
         return 0
+    }
+    if !a.is_empty() && a[0] == "--isolated" {
+        return provide { browser.controller.ControllerSys } { run_isolated(a.view_of()) }
     }
     if a.len() >= 2 && a[0] == "--probe-png" {
         let alpha = a.len() == 4 && a[2] == "--sample" && a[3] == "alpha"

@@ -1,0 +1,344 @@
+/// Desktop baseline probe mode (E00-S8, E00-REQ-22 to E00-REQ-25).
+///
+/// Starts `browser.renderer` strictly through `browser.controller.open_renderer`
+/// before opening the native window, verifies confinement, requests the same
+/// synthetic reference pattern over IPC for the exact page device rectangle,
+/// uploads it through the existing `Presenter.present`, focuses the Address
+/// field, keeps the confined renderer alive until window close, and closes and
+/// reaps it cleanly on exit. No option or fallback may skip isolation.
+namespace browser.desktop
+
+priv const ALIVE_CHECK_NS: u64 = 250000000u64
+
+priv struct BaselineArgs {
+    width: u64,
+    height: u64,
+    renderer: Option<str>,
+}
+
+priv struct BpState {
+    pub text: str = ""
+    pub titlebar_pt: f32 = 0.0
+    pub page_w_pt: f32 = 0.0
+    pub page_h_pt: f32 = 0.0
+    pub img: ui.ImageId = ui.ImageId.none()
+    pub first_char_seen: bool = false
+    pub first_char_pending: bool = false
+    pub first_char_len: u64 = 0u64
+    pub first_char_ns: u64 = 0u64
+    pub quit_requested: bool = false
+}
+
+@derive(Copy, Eq)
+priv enum BpMsgKind { TextChanged, Quit }
+
+priv struct BpMsg {
+    pub kind: BpMsgKind
+    pub text: str = ""
+}
+
+priv fn bp_on_field_change(move next: str) -> BpMsg {
+    BpMsg { kind: BpMsgKind.TextChanged, text: move next }
+}
+
+priv fn bp_on(mut s: BpState, move msg: BpMsg, move cmds: ui.Cmds<BpMsg>) -> ui.Cmds<BpMsg> {
+    match msg.kind {
+        .TextChanged => {
+            s.text = move msg.text
+            if !s.first_char_seen && !s.text.is_empty() {
+                s.first_char_seen = true
+                s.first_char_pending = true
+                s.first_char_len = s.text.len()
+                s.first_char_ns = std.perf.now_ns()
+            }
+        }
+        .Quit => {
+            s.quit_requested = true
+            cmds.quit()
+        }
+    }
+    move cmds
+}
+
+priv fn bp_draw(s: BpState, mut v: ui.View<BpMsg>) {
+    let root_st = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(25u8, 25u8, 28u8, 1.0))
+        pad: ui.Insets { top: PAD_PT + s.titlebar_pt, left: PAD_PT, right: PAD_PT, bottom: PAD_PT }
+        radius: 0.0
+    })
+    let field_st = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(38u8, 38u8, 43u8, 1.0))
+        color: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 1.0))
+        radius: 9.0
+    })
+    let img_st = v.style(ui.Style { radius: 0.0 })
+    v.col("root", ui.Box { h: .Fill, gap: 0.0, style: root_st }) { mut v =>
+        v.key(ui.KeyIn.Escape, ui.Mods {}, BpMsg { kind: BpMsgKind.Quit })
+        v.field("url", "Address", s.text,
+            ui.FieldSpec {
+                w: ui.Sizing.Fill
+                h: ui.Sizing.Fixed { pt: FIELD_H_PT }
+                style: field_st
+            },
+            bp_on_field_change)
+        v.spacer("gap", ui.Sizing.Fixed { pt: 0.0 }, ui.Sizing.Fixed { pt: GAP_PT })
+        v.image_styled("page", ui.Size { w: s.page_w_pt, h: s.page_h_pt }, s.img, img_st)
+    }
+}
+
+priv fn parse_baseline_args(a: [str]) -> Option<BaselineArgs> {
+    if a.is_empty() || a[0] != "--baseline-probe" { return .None }
+    let width = PROBE_W_PT.to_u64()
+    let height = PROBE_H_PT.to_u64()
+    let has_w = false
+    let has_h = false
+    let renderer: Option<str> = .None
+    let i = 1u64
+    while i < a.len() {
+        let opt = a[i]
+        if i + 1u64 >= a.len() { return .None }
+        let val = a[i + 1u64]
+        if opt == "--width" {
+            if has_w || !u64_arg(val) { return .None }
+            let n = parse_u64_arg(val)
+            if n == 0u64 || n > engine.MAX_SIDE.to_u64() { return .None }
+            width = n
+            has_w = true
+        } else if opt == "--height" {
+            if has_h || !u64_arg(val) { return .None }
+            let n = parse_u64_arg(val)
+            if n == 0u64 || n > engine.MAX_SIDE.to_u64() { return .None }
+            height = n
+            has_h = true
+        } else if opt == "--renderer" {
+            if renderer.is_some() || val.is_empty() { return .None }
+            renderer = .Some(val.clone())
+        } else {
+            return .None
+        }
+        i += 2u64
+    }
+    .Some(BaselineArgs { width, height, renderer })
+}
+
+pub fn baseline_options_valid(a: [str]) -> bool {
+    parse_baseline_args(a).is_some()
+}
+
+priv fn elapsed_us(now_ns: u64, since_ns: u64) -> u64 {
+    if now_ns <= since_ns { 0u64 } else { (now_ns - since_ns) / 1000u64 }
+}
+
+pub fn run_baseline_probe() -> u8
+    needs {
+        ui.WindowHost,
+        std.sys.Stdio,
+        std.sys.Env,
+        std.sys.Fs,
+        std.sys.Process,
+        std.sys.Clock,
+        std.sys.Random,
+        browser.controller.ControllerSys,
+    }
+{
+    let start_ns = std.perf.now_ns()
+    std.sys.Process.ignore_sigpipe()
+    let args = std.os.args()
+    let .Some(cfg) = parse_baseline_args(args.view_of()) else {
+        std.sys.Stdio.eprintln("desktop: bad_arguments")
+        return 2u8
+    }
+
+    let renderer_path = match cfg.renderer {
+        .Some(p) => p.clone(),
+        .None => browser.controller.default_renderer_path() catch {
+            _ => {
+                std.sys.Stdio.eprintln("desktop: renderer_path_unavailable")
+                return 1u8
+            },
+        },
+    }
+
+    // Start and verify the renderer BEFORE ui.Window.open so spawn happens
+    // while desktop is single-threaded and holds no display/GPU descriptors.
+    let launch = browser.controller.Launch.new()
+    let opened: std.Result<browser.controller.RendererSession, browser.controller.Fault> =
+        try browser.controller.open_renderer(
+            renderer_path,
+            browser.controller.RENDERER_LIFETIME_NS,
+            mut launch,
+        )
+    let .Ok(session) = move opened else {
+        if launch.cause.is_empty() || launch.cause == "spawn" {
+            std.sys.Stdio.eprintln("desktop: renderer_failed:spawn")
+            return 1u8
+        }
+        std.sys.Stdio.eprintln("desktop: sandbox_refused:${launch.cause}")
+        return 3u8
+    }
+    let after_sandbox_ns = std.perf.now_ns()
+    let browser.controller.RendererSession { channel, verdict } = move session
+
+    let sh = ui.Window.open(cfg.width.to_f32(), cfg.height.to_f32(), "Blood Browser", .Dark, ui.SurfaceMode.Standard {})
+    if !sh.is_open() {
+        let _ = channel.close()
+        std.sys.Stdio.eprintln("desktop: window_unavailable")
+        return 2u8
+    }
+    let after_window_ns = std.perf.now_ns()
+
+    let (_, _, scale) = effective_display_scale(sh)
+    let px = sh.pixel_size()
+    let vw_pt = if px.w > 0 { px.w.to_f32() / scale } else { cfg.width.to_f32() }
+    let vh_pt = if px.h > 0 { px.h.to_f32() / scale } else { cfg.height.to_f32() }
+    let titlebar_pt = sh.titlebar_insets().top
+    let (page_w_pt, page_h_pt) = page_pt(vw_pt, vh_pt, titlebar_pt)
+    let (pw, ph) = page_px(page_w_pt, page_h_pt, scale)
+
+    let rendered: std.Result<browser.controller.RenderedFrame, browser.controller.Fault> =
+        try browser.controller.request_reference_frame(mut channel, pw.to_u32(), ph.to_u32())
+    let after_render_ns = std.perf.now_ns()
+    let .Ok(frame_data) = move rendered else {
+        let _ = channel.close()
+        sh.close()
+        std.sys.Stdio.eprintln("desktop: render_failed")
+        return 1u8
+    }
+
+    let built: std.Result<engine.Frame, engine.FrameError> =
+        try engine.Frame.new(frame_data.width, frame_data.height, frame_data.stride, move frame_data.pixels)
+    let .Ok(frame) = move built else {
+        let _ = channel.close()
+        sh.close()
+        std.sys.Stdio.eprintln("desktop: frame_invalid")
+        return 1u8
+    }
+
+    let p = Presenter.new()
+    let pres_res = Presenter.present(mut p, mut sh, frame)
+    if pres_res is PresentResult.Rejected {
+        let _ = channel.close()
+        sh.close()
+        std.sys.Stdio.eprintln("desktop: frame_rejected:${reason_str(p.reason)}")
+        return 1u8
+    }
+    let presented_sha = if p.current_idx == POOL_NONE { 0u64 } else { fnv1a64(p.pool[p.current_idx].bytes.view_of()) }
+    if presented_sha != frame_data.frame_sha {
+        let _ = channel.close()
+        sh.close()
+        std.sys.Stdio.eprintln("desktop: frame_hash_mismatch")
+        return 1u8
+    }
+
+    let s = BpState {
+        titlebar_pt: titlebar_pt
+        page_w_pt: page_w_pt
+        page_h_pt: page_h_pt
+        img: p.img
+    }
+    let w = ui.Scene.open<BpMsg>(64u64, vw_pt, vh_pt)
+    let text_sys = ui.OutlineText { advance: 8.5 }
+    let field_id = ui.key("root").child("url")
+    let page_id = ui.key("root").child("page")
+
+    let kind0 = w.step_with(s, mut sh, text_sys, bp_draw)
+    if !(kind0 is ui.engine.FrameKind.Idle) {
+        let _ = sh.present(mut w, kind0, w.wants_frame())
+    }
+    w.input_with(mut s, ui.Input.Focus { id: field_id }, bp_draw, bp_on)
+    let kind1 = w.step_with(s, mut sh, text_sys, bp_draw)
+    if !(kind1 is ui.engine.FrameKind.Idle) {
+        let _ = sh.present(mut w, kind1, w.wants_frame())
+    }
+    let after_present_ns = std.perf.now_ns()
+
+    let focused = w.focused() == field_id
+    let fr = w.rect_of(field_id) ?? ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+    let pr = w.rect_of(page_id) ?? ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+    let rect_str = "[${dev(pr.x, scale)},${dev(pr.y, scale)},${dev(pr.w, scale)},${dev(pr.h, scale)}]"
+    let field_str = "[${fr.x.to_i64()},${fr.y.to_i64()},${fr.w.to_i64()},${fr.h.to_i64()}]"
+    let ready_us = elapsed_us(after_present_ns, start_ns)
+    let sandbox_us = elapsed_us(after_sandbox_ns, start_ns)
+    let window_us = elapsed_us(after_window_ns, after_sandbox_ns)
+    let render_us = elapsed_us(after_render_ns, after_window_ns)
+    let present_us = elapsed_us(after_present_ns, after_render_ns)
+
+    let output_ok = emit_line("{\"event\":\"ready\",\"t_ms\":${ready_us / 1000u64},\"ready_us\":$ready_us,\"sandbox_us\":$sandbox_us,\"window_us\":$window_us,\"render_us\":$render_us,\"present_us\":$present_us,\"w\":${(vw_pt + 0.5).to_i64()},\"h\":${(vh_pt + 0.5).to_i64()},\"width\":${frame_data.width},\"height\":${frame_data.height},\"rect\":$rect_str,\"field_pt\":$field_str,\"scale_milli\":${to_milli(scale)},\"titlebar_milli\":${to_milli(titlebar_pt)},\"focused\":${if focused { "true" } else { "false" }},\"frame_sha\":${frame_data.frame_sha},\"sandbox\":\"verified\",\"sandbox_os\":${verdict.os},\"sandbox_layers\":${verdict.layers},\"sandbox_abi\":${verdict.abi},\"renderer_pid\":${verdict.pid}}")
+
+    let ev: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(
+        16u64,
+        ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 },
+    )
+    let had_display = sh.window_display().is_some()
+    let display_lost = false
+    let renderer_lost = false
+    let close_reason = "closed"
+    let last_alive_ns = std.perf.now_ns()
+    let running = output_ok
+    while running {
+        let n = {
+            let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev, 0u64, 16u64)
+            sh.poll_window(16u64, mut into, mut w, text_sys)
+        }
+        for i in 0u64..n {
+            let cur = ev.get(i)
+            if cur.kind == ui.engine.EV_QUIT {
+                display_lost = std.os.linux() && had_display && sh.window_display().is_none()
+                close_reason = if display_lost { "display_lost" } else { "closed" }
+                running = false
+                break
+            }
+            let alive = sh.route_event_with(cur, mut w, mut s, bp_draw, bp_on)
+            if !alive || s.quit_requested {
+                close_reason = "quit"
+                running = false
+                break
+            }
+        }
+        if !running { break }
+
+        let now_ns = std.perf.now_ns()
+        if now_ns >= last_alive_ns && now_ns - last_alive_ns >= ALIVE_CHECK_NS {
+            last_alive_ns = now_ns
+            if !channel.check_alive() {
+                renderer_lost = true
+                close_reason = "renderer_lost"
+                running = false
+                break
+            }
+        }
+
+        let kind = w.step_with(s, mut sh, text_sys, bp_draw)
+        if !(kind is ui.engine.FrameKind.Idle) {
+            let _ = sh.present(mut w, kind, w.wants_frame())
+        }
+        if s.first_char_pending {
+            s.first_char_pending = false
+            let fc_us = elapsed_us(std.perf.now_ns(), start_ns)
+            let input_us = elapsed_us(s.first_char_ns, start_ns)
+            output_ok = output_ok && emit_line("{\"event\":\"first_char\",\"t_ms\":${fc_us / 1000u64},\"t_us\":$fc_us,\"input_us\":$input_us,\"len\":${s.first_char_len}}")
+            if !output_ok { break }
+        }
+    }
+
+    if !display_lost && std.os.linux() && had_display && sh.window_display().is_none() {
+        display_lost = true
+        close_reason = "display_lost"
+    }
+    if !display_lost && !renderer_lost && !channel.check_alive() {
+        renderer_lost = true
+        close_reason = "renderer_lost"
+    }
+    let summary = channel.close()
+    sh.close()
+    output_ok = output_ok && emit_line("{\"event\":\"close\",\"t_ms\":${elapsed_ms(std.perf.now_ns(), start_ns)},\"reason\":\"$close_reason\",\"renderer_dispatched\":${summary.dispatched}}")
+    if display_lost {
+        std.sys.Stdio.eprintln("desktop: display_lost")
+        return 1u8
+    }
+    if renderer_lost {
+        std.sys.Stdio.eprintln("desktop: renderer_lost")
+        return 1u8
+    }
+    if output_ok { 0u8 } else { 1u8 }
+}

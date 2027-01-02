@@ -1,0 +1,44 @@
+/// Confined test renderer that changes pixel (3, 1) from red to opaque cyan
+/// (0, 255, 255, 255) so the baseline harness proves clients display and encode
+/// the isolated child's actual pixels rather than a local pattern (E00-S8).
+namespace testchild.altered
+
+pub const ALTER_X: u32 = 3
+pub const ALTER_Y: u32 = 1
+
+pub fn altered_pattern(width: u32, height: u32) -> engine.Frame fails { engine.FrameError } {
+    let frame = engine.pattern_scaled(width, height)?
+    if ALTER_X < frame.width && ALTER_Y < frame.height {
+        let at = ALTER_Y.to_u64() * frame.stride + ALTER_X.to_u64() * 4
+        let cyan: Vec<u8> = [0u8, 255u8, 255u8, 255u8]
+        frame.pixels.copy_from_slice(at, cyan.view_of(), 0u64, 4u64)
+    }
+    frame
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    provide { browser.sandbox.SandboxSys } {
+        browser.renderer.serve.run_renderer { w, h => try altered_pattern(w, h) }
+    }
+}
+
+test "altered_pattern changes only pixel (3, 1) to opaque cyan" {
+    let ref_res: std.Result<engine.Frame, engine.FrameError> = try engine.pattern_scaled(16, 8)
+    let alt_res: std.Result<engine.Frame, engine.FrameError> = try altered_pattern(16, 8)
+    let .Ok(ref_f) = move ref_res else { assert false; return }
+    let .Ok(alt_f) = move alt_res else { assert false; return }
+    assert ref_f.width == alt_f.width && ref_f.height == alt_f.height
+    let diffs: u64 = 0
+    for y in 0..alt_f.height {
+        for x in 0..alt_f.width {
+            let rp = engine.Frame.pixel(ref_f, x, y)
+            let ap = engine.Frame.pixel(alt_f, x, y)
+            if rp != ap {
+                assert x == ALTER_X && y == ALTER_Y
+                assert ap == 0x00FFFFFFu32
+                diffs += 1
+            }
+        }
+    }
+    assert diffs == 1
+}

@@ -1,0 +1,11 @@
+/// Test driver for tools/ipc_probe.py and tools/sandbox_probe.py (E00-S6, E00-S7).
+/// Kept in its own workspace member so `browser.controller` stays a library for clients.
+Package {
+    name: "browser.controller.probe"
+    entry: "browser.controller.probe.main"
+    caps: [.Stdio, .Env, .Fs, .Process, .Clock, .Random]
+    deps: [
+        Dep { name: "browser.ipc" },
+        Dep { name: "browser.controller", caps: [.Stdio, .Env, .Fs, .Process, .Clock, .Random], allow_ffi: true },
+    ]
+}

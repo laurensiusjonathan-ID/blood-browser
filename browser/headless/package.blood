@@ -1,7 +1,12 @@
-/// Headless CLI client package: an engine consumer with no UI (E00-S2).
+/// Headless CLI client package: an engine consumer with no UI (E00-S2, E00-S8).
 Package {
     name: "browser.headless"
     entry: "browser.headless.main"
-    caps: [.Stdio, .Env, .Fs]
-    deps: [Dep { name: "engine" }, Dep { name: "image", source: .Blood }]
+    caps: [.Stdio, .Env, .Fs, .Process, .Clock, .Random]
+    deps: [
+        Dep { name: "engine" },
+        Dep { name: "browser.ipc" },
+        Dep { name: "browser.controller", caps: [.Stdio, .Fs, .Process, .Clock, .Random], allow_ffi: true },
+        Dep { name: "image", source: .Blood },
+    ]
 }

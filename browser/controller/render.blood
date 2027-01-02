@@ -1,0 +1,120 @@
+/// Shared isolated-renderer client helpers for desktop and headless (E00-S8).
+///
+/// Every renderer starts through `Channel.open`, with an empty environment and
+/// zero resource grants. No option or fallback may skip confinement checks.
+namespace browser.controller
+
+pub const RENDERER_READY_NS: u64 = 10000000000
+pub const RENDERER_CALL_NS: u64 = 10000000000
+pub const RENDERER_LIFETIME_NS: u64 = 600000000000
+
+/// Controller's confinement verdict for a started renderer child.
+@derive(Copy, Eq, Show)
+pub struct SandboxVerdict {
+    pub verified: bool,
+    pub os: u32,
+    pub layers: u32,
+    pub abi: u32,
+    pub pid: u32,
+}
+
+/// An open, confinement-verified renderer channel paired with its verdict.
+pub struct RendererSession {
+    pub channel: Channel,
+    pub verdict: SandboxVerdict,
+}
+
+/// One tightly packed RGBA8 frame received from the isolated renderer.
+pub struct RenderedFrame {
+    pub width: u32,
+    pub height: u32,
+    pub stride: u64,
+    pub pixels: Vec<u8>,
+    pub frame_sha: u64,
+}
+
+/// FNV-1a 64-bit hash of tightly packed RGBA8 pixel bytes.
+pub fn fnv1a64(bytes: [u8]) -> u64 {
+    let hash = 0xcbf29ce484222325u64
+    for i in 0..bytes.len() {
+        hash = std.u64.wrapping_mul(hash ^ bytes[i].to_u64(), 0x100000001b3u64)
+    }
+    hash
+}
+
+/// Resolves the sibling `browser-renderer` executable next to the running client.
+pub fn default_renderer_path() -> str needs { std.sys.Process } fails { Fault } {
+    let self_exe = std.sys.Process.self_path() catch {
+        std.sys.IoError { .. } => fail .Spawn,
+    }
+    let dir = std.path.parent(self_exe) catch {
+        std.NotFound { .. } => ".",
+    }
+    std.path.join(dir, "browser-renderer")
+}
+
+/// Starts `program` exclusively through `Channel.open`, verifies confinement,
+/// and returns the live session. Refuses any unconfined child before any IPC
+/// request is dispatched.
+pub fn open_renderer(
+    program: str,
+    lifetime_ns: u64,
+    mut launch: Launch,
+) -> RendererSession
+    needs { std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, ControllerSys }
+    fails { Fault }
+{
+    let policy = Policy { origin: 1, grants: Vec.new(), lifetime_ns }
+    let channel = Channel.open(
+        program,
+        [],
+        [],
+        move policy,
+        Vec.new(),
+        RENDERER_READY_NS,
+        mut launch,
+    )?
+    let .Some(claim) = launch.claim else {
+        let _ = channel.close()
+        fail .Unconfined
+    }
+    if !launch.cause.is_empty() || !browser.ipc.ready_matches(claim, this_os()) {
+        let _ = channel.close()
+        fail .Unconfined
+    }
+    let verdict = SandboxVerdict {
+        verified: true,
+        os: claim.os,
+        layers: claim.layers,
+        abi: claim.abi,
+        pid: channel.pid(),
+    }
+    RendererSession { channel: move channel, verdict }
+}
+
+/// Requests the synthetic reference pattern at `(width, height)` over IPC and
+/// returns the validated tightly packed RGBA8 pixels and their FNV-1a hash.
+pub fn request_reference_frame(mut channel: Channel, width: u32, height: u32) -> RenderedFrame
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Stdio, ControllerSys }
+    fails { Fault }
+{
+    let req = browser.ipc.RenderRequest {
+        pattern: browser.ipc.PATTERN_REFERENCE,
+        width,
+        height,
+    }
+    let encoded = browser.ipc.encode_render_request(req)
+    let reply = channel.call(browser.ipc.OP_RENDER, encoded.view_of(), RENDERER_CALL_NS)?
+    let checked: std.Result<(), browser.ipc.LimitError> =
+        try browser.ipc.check_frame(reply.view_of(), width, height)
+    if checked is .Err(_) { fail .Descriptor }
+    let pixels = reply.view_of()[browser.ipc.FRAME_DESC_LEN..reply.len()].to_vec()
+    let sha = fnv1a64(pixels.view_of())
+    RenderedFrame {
+        width,
+        height,
+        stride: width.to_u64() * 4,
+        pixels,
+        frame_sha: sha,
+    }
+}

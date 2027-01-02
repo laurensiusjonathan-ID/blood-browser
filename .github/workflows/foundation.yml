@@ -78,3 +78,14 @@ jobs:
           path: |
             out/${{ matrix.os }}/frame.json
             out/${{ matrix.os }}/screens/frame_*.png
+      - name: Smoke test the baseline harness (E00-S8)
+        run: python3 tools/baseline.py --runs 3 --settle 2 --out out/${{ matrix.os }}
+      - name: Upload baseline smoke report and raw samples (E00-S8)
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: foundation-${{ matrix.os }}-baseline-smoke
+          path: |
+            out/${{ matrix.os }}/baseline.json
+            out/${{ matrix.os }}/baseline_raw.json
+            out/${{ matrix.os }}/screens/baseline_*.png

@@ -25,6 +25,14 @@ FORBIDDEN_EXACT = {"gpu", "shader", "motion", "objc", "browser.desktop"}
 LOCK_NAME_RE = re.compile(r'\bname: "([A-Za-z0-9_][A-Za-z0-9_.-]*)"')
 
 
+# Packages that are test drivers/fixtures: no product package may depend on them.
+TEST_PACKAGES = {"browser.controller.probe"}
+
+
+def is_test_package(name):
+    return name.startswith("testchild.") or name in TEST_PACKAGES
+
+
 def forbidden(name):
     return name == "ui" or name.startswith("ui.") or name in FORBIDDEN_EXACT
 
@@ -68,7 +76,7 @@ def chain_violations(headless, members, chain):
         out.append((chain, "sandbox_dependency"))
     if chain[0] == "browser.renderer" and chain[-1] == "browser.controller":
         out.append((chain, "renderer_controller_dependency"))
-    if not chain[0].startswith("testchild.") and any(n.startswith("testchild.") for n in chain[1:]):
+    if not is_test_package(chain[0]) and any(is_test_package(n) for n in chain[1:]):
         out.append((chain, "test_child_dependency"))
     return out
 

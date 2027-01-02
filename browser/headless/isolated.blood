@@ -1,0 +1,157 @@
+/// Headless isolated PNG mode (E00-S8, E00-REQ-22/23/26).
+///
+/// Starts `browser.renderer` strictly through `browser.controller.open_renderer`,
+/// requests the synthetic reference frame after confinement is verified, closes
+/// the renderer cleanly, encodes via the existing PNG encoder, writes atomically
+/// to `--output FILE`, and prints one JSON line with the frame FNV-1a hash,
+/// sandbox verdict, and monotonic microsecond timestamps.
+namespace browser.headless
+
+/// Default frame size matches desktop's 480x360pt Linux page rectangle (1x).
+pub const DEFAULT_ISOLATED_W: u32 = 448
+pub const DEFAULT_ISOLATED_H: u32 = 284
+
+priv struct IsolatedArgs {
+    output: str,
+    width: u32,
+    height: u32,
+    renderer: Option<str>,
+}
+
+priv fn parse_side(raw: str) -> Option<u32> {
+    let parsed: Option<u64> = try std.num.parse_u64(raw)
+    let .Some(n) = parsed else { return .None }
+    if n == 0 || n > engine.MAX_SIDE.to_u64() { return .None }
+    .Some(n.to_u32())
+}
+
+priv fn parse_isolated_args(args: [str]) -> Option<IsolatedArgs> {
+    if args.is_empty() || args[0] != "--isolated" { return .None }
+    let output = ""
+    let has_output = false
+    let width = DEFAULT_ISOLATED_W
+    let has_width = false
+    let height = DEFAULT_ISOLATED_H
+    let has_height = false
+    let renderer: Option<str> = .None
+    let i: u64 = 1
+    while i < args.len() {
+        let opt = args[i]
+        if i + 1 >= args.len() { return .None }
+        let val = args[i + 1]
+        if opt == "--output" {
+            if has_output || val.is_empty() || val == "-" { return .None }
+            output = val.clone()
+            has_output = true
+        } else if opt == "--width" {
+            if has_width { return .None }
+            let .Some(w) = parse_side(val) else { return .None }
+            width = w
+            has_width = true
+        } else if opt == "--height" {
+            if has_height { return .None }
+            let .Some(h) = parse_side(val) else { return .None }
+            height = h
+            has_height = true
+        } else if opt == "--renderer" {
+            if renderer.is_some() || val.is_empty() { return .None }
+            renderer = .Some(val.clone())
+        } else {
+            return .None
+        }
+        i += 2
+    }
+    if !has_output { return .None }
+    let valid_len: Option<u64> = try browser.ipc.render_reply_len(width, height)
+    if valid_len.is_none() { return .None }
+    .Some(IsolatedArgs { output, width, height, renderer })
+}
+
+priv fn run_isolated_inner(cfg: IsolatedArgs) -> u8
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, browser.controller.ControllerSys }
+{
+    let start_ns = std.perf.now_ns()
+    let renderer_path = match cfg.renderer {
+        .Some(p) => p.clone(),
+        .None => browser.controller.default_renderer_path() catch {
+            _ => {
+                std.sys.Stdio.eprintln("headless: renderer_path_unavailable")
+                return 1
+            },
+        },
+    }
+
+    let launch = browser.controller.Launch.new()
+    let opened: std.Result<browser.controller.RendererSession, browser.controller.Fault> =
+        try browser.controller.open_renderer(
+            renderer_path,
+            browser.controller.RENDERER_LIFETIME_NS,
+            mut launch,
+        )
+    let .Ok(session) = move opened else {
+        if launch.cause.is_empty() || launch.cause == "spawn" {
+            std.sys.Stdio.eprintln("headless: renderer_failed:spawn")
+            return 1
+        }
+        std.sys.Stdio.eprintln("headless: sandbox_refused:${launch.cause}")
+        return 3
+    }
+    let after_open_ns = std.perf.now_ns()
+    let browser.controller.RendererSession { channel, verdict } = move session
+
+    let rendered: std.Result<browser.controller.RenderedFrame, browser.controller.Fault> =
+        try browser.controller.request_reference_frame(mut channel, cfg.width, cfg.height)
+    let after_render_ns = std.perf.now_ns()
+    let summary = channel.close()
+    let .Ok(frame_data) = move rendered else {
+        std.sys.Stdio.eprintln("headless: render_failed")
+        return 1
+    }
+
+    let built: std.Result<engine.Frame, engine.FrameError> =
+        try engine.Frame.new(frame_data.width, frame_data.height, frame_data.stride, move frame_data.pixels)
+    let .Ok(frame) = move built else {
+        std.sys.Stdio.eprintln("headless: frame_invalid")
+        return 1
+    }
+
+    let encode_start_ns = std.perf.now_ns()
+    let encoded: std.Result<Vec<u8>, image.Error> = try png_bytes(frame)
+    let .Ok(png) = move encoded else {
+        std.sys.Stdio.eprintln("headless: encode_failed")
+        return 1
+    }
+    let after_encode_ns = std.perf.now_ns()
+
+    let wrote: std.Result<(), std.sys.IoError> = try write_png(cfg.output, png.view_of())
+    if wrote is .Err(_) {
+        std.sys.Stdio.eprintln("headless: write_failed")
+        return 1
+    }
+    let end_ns = std.perf.now_ns()
+
+    let total_us = if end_ns > start_ns { (end_ns - start_ns) / 1000 } else { 0 }
+    let open_us = if after_open_ns > start_ns { (after_open_ns - start_ns) / 1000 } else { 0 }
+    let render_us = if after_render_ns > after_open_ns { (after_render_ns - after_open_ns) / 1000 } else { 0 }
+    let encode_us = if after_encode_ns > encode_start_ns { (after_encode_ns - encode_start_ns) / 1000 } else { 0 }
+    let write_us = if end_ns > after_encode_ns { (end_ns - after_encode_ns) / 1000 } else { 0 }
+    let t_ms = total_us / 1000
+
+    let line = "{\"event\":\"png\",\"t_ms\":$t_ms,\"total_us\":$total_us,\"open_us\":$open_us,\"render_us\":$render_us,\"encode_us\":$encode_us,\"write_us\":$write_us,\"width\":${frame_data.width},\"height\":${frame_data.height},\"frame_sha\":${frame_data.frame_sha},\"sandbox\":\"verified\",\"sandbox_os\":${verdict.os},\"sandbox_layers\":${verdict.layers},\"sandbox_abi\":${verdict.abi},\"renderer_pid\":${verdict.pid},\"renderer_dispatched\":${summary.dispatched}}\n"
+    let printed: std.Result<(), std.sys.IoError> = try std.sys.Stdio.write_out(std.bytes.of_str(line).view_of())
+    if printed is .Err(_) {
+        std.sys.Stdio.eprintln("headless: stdout_write_failed")
+        return 1
+    }
+    0
+}
+
+pub fn run_isolated(args: [str]) -> u8
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, browser.controller.ControllerSys }
+{
+    let .Some(cfg) = parse_isolated_args(args) else {
+        usage()
+        return 2
+    }
+    run_isolated_inner(cfg)
+}
