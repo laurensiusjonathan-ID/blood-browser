@@ -30,6 +30,7 @@ import common  # noqa: E402
 
 PNG_SIGNATURE = bytes([137, 80, 78, 71, 13, 10, 26, 10])
 MAX_DECOMPRESSED_BYTES = 16 * 1024 * 1024
+MAX_JSON_NESTING_DEPTH = 5
 
 # Common OS/CI nouns that legitimately appear in English prose or os_version
 # strings ("Ubuntu 24.04", "ci_runner_not_reference_device"). Even when USER
@@ -109,12 +110,28 @@ STATIC_RULES = (
     ("token", re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")),
     ("token", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")),
     ("token", re.compile(r"(?i)\bAuthorization\s*:\s*(?:Bearer|Basic|Token)\s+[A-Za-z0-9._~+/=-]{8,}")),
+    ("token", re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{16,}")),
     ("token", re.compile(r"\b(?:sk|pk)_(?:live|test)_[A-Za-z0-9]{16,}\b")),
     ("token", re.compile(r"\bsk-[A-Za-z0-9_-]{20,}\b")),
     ("token", re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b")),
     ("synthetic_marker", re.compile(r"\bSYNTHETIC_SECRET\b")),
     ("synthetic_marker", re.compile(r"\bmarker-[0-9a-f]{4,}\b")),
     ("synthetic_marker", re.compile(r"\bWINDOW_PROBE_RUN=[0-9a-f]{8,}\b")),
+)
+
+QUOTED_KV_RE = re.compile(r'"([^"\\\r\n]{1,80})"\s*:\s*"((?:[^"\\\r\n]|\\.){8,})"')
+ESCAPED_QUOTED_KV_RE = re.compile(
+    r'\\+"([^"\\\r\n]{1,80})\\+"\s*:\s*\\+"((?:[^"\\\r\n]|\\[^"\\\r\n]){8,})\\+"'
+)
+QUOTED_NV_RE = re.compile(
+    r'"name"\s*:\s*"([^"\\\r\n]{1,80})"\s*,\s*"value"\s*:\s*"((?:[^"\\\r\n]|\\.){8,})"'
+    r'|"value"\s*:\s*"((?:[^"\\\r\n]|\\.){8,})"\s*,\s*"name"\s*:\s*"([^"\\\r\n]{1,80})"',
+    re.IGNORECASE,
+)
+ESCAPED_QUOTED_NV_RE = re.compile(
+    r'\\+"name\\+"\s*:\s*\\+"([^"\\\r\n]{1,80})\\+"\s*,\s*\\+"value\\+"\s*:\s*\\+"((?:[^"\\\r\n]|\\[^"\\\r\n]){8,})\\+"'
+    r'|\\+"value\\+"\s*:\s*\\+"((?:[^"\\\r\n]|\\[^"\\\r\n]){8,})\\+"\s*,\s*\\+"name\\+"\s*:\s*\\+"([^"\\\r\n]{1,80})\\+"',
+    re.IGNORECASE,
 )
 
 STANDARD_BINARY_PNG_CHUNKS = frozenset({
@@ -222,19 +239,36 @@ def scan_text(text, literals, regexes):
             if pattern.search(sample):
                 add(rule, detail)
 
+        for m in QUOTED_KV_RE.finditer(sample):
+            if CREDENTIAL_KEY_RE.search(m.group(1)) and len(m.group(2).strip()) >= 8:
+                add("credential_key", "quoted_key_value")
+
+        for m in ESCAPED_QUOTED_KV_RE.finditer(sample):
+            if CREDENTIAL_KEY_RE.search(m.group(1)) and len(m.group(2).strip()) >= 8:
+                add("credential_key", "escaped_quoted_key_value")
+
+        for detail, pat in (("quoted_name_value", QUOTED_NV_RE), ("escaped_quoted_name_value", ESCAPED_QUOTED_NV_RE)):
+            for m in pat.finditer(sample):
+                n, v = (m.group(1), m.group(2)) if m.group(1) is not None else (m.group(4), m.group(3))
+                if CREDENTIAL_KEY_RE.search(n) and len(v.strip()) >= 8:
+                    add("credential_key", detail)
+
     return hits
 
 
-def scan_json_text(text, literals, regexes):
-    """If text parses as JSON, scan every decoded key, string value, and credential key/value pair."""
+def _try_parse_json_container(text):
     stripped = text.strip()
-    if not stripped or stripped[0] not in "{[\"":
-        return []
+    if not stripped or stripped[0] not in "{[":
+        return None
     try:
         parsed = json.loads(stripped)
     except ValueError:
-        return []
+        return None
+    return parsed if isinstance(parsed, (dict, list)) else None
 
+
+def scan_json_text(text, literals, regexes):
+    """Scan JSON documents, JSON lines, nested JSON strings (to depth 5), and credential pairs."""
     hits = []
     seen = set()
 
@@ -244,23 +278,68 @@ def scan_json_text(text, literals, regexes):
             seen.add(key)
             hits.append(key)
 
-    def walk(obj):
+    def scan_nested_json_str(s, depth):
+        inner = _try_parse_json_container(s)
+        if inner is not None:
+            if depth >= MAX_JSON_NESTING_DEPTH:
+                add("nested_json_depth", "json_nesting_limit")
+            else:
+                walk(inner, depth + 1)
+            return
+        if "\n" in s:
+            for line in s.splitlines():
+                line_obj = _try_parse_json_container(line)
+                if line_obj is not None:
+                    if depth >= MAX_JSON_NESTING_DEPTH:
+                        add("nested_json_depth", "json_nesting_limit")
+                    else:
+                        walk(line_obj, depth + 1)
+
+    def walk(obj, depth):
         if isinstance(obj, str):
             for hit in scan_text(obj, literals, regexes):
                 add(*hit)
+            scan_nested_json_str(obj, depth)
         elif isinstance(obj, dict):
+            lower_map = {}
             for k, v in obj.items():
                 if isinstance(k, str):
+                    lower_map[k.lower()] = v
                     for hit in scan_text(k, literals, regexes):
                         add(*hit)
                     if CREDENTIAL_KEY_RE.search(k) and isinstance(v, str) and len(v.strip()) >= 8:
                         add("credential_key", "json_key_value")
-                walk(v)
+                walk(v, depth)
+            pair_name = lower_map.get("name")
+            pair_val = lower_map.get("value")
+            if (
+                isinstance(pair_name, str)
+                and CREDENTIAL_KEY_RE.search(pair_name)
+                and isinstance(pair_val, str)
+                and len(pair_val.strip()) >= 8
+            ):
+                add("credential_key", "json_name_value")
         elif isinstance(obj, list):
             for item in obj:
-                walk(item)
+                walk(item, depth)
 
-    walk(parsed)
+    stripped = text.strip()
+    parsed_whole = False
+    if stripped and stripped[0] in '{["':
+        try:
+            parsed = json.loads(stripped)
+            parsed_whole = True
+        except ValueError:
+            parsed = None
+        if parsed_whole:
+            walk(parsed, 0)
+
+    if not parsed_whole:
+        for line in text.splitlines():
+            line_obj = _try_parse_json_container(line)
+            if line_obj is not None:
+                walk(line_obj, 0)
+
     return hits
 
 

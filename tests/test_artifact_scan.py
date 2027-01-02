@@ -300,6 +300,65 @@ class ArtifactScanTests(unittest.TestCase):
             _, f_big = asc.scan_paths([p_big], env={}, include_hostname=False)
         self.assertTrue(any(f["rule"] == "png_corrupt" and "safety limit" in f["detail"] for f in f_big), f_big)
 
+    def test_nested_json_jsonl_log_credentials_name_value_and_bare_bearer(self):
+        import json as _json
+
+        # 1. Nested JSON object inside a decoded string (depths 1 and 5 clean vs secret; depth 6 fails)
+        def wrap_json(inner_obj, depth):
+            cur = inner_obj
+            for _ in range(depth):
+                cur = {"nested": _json.dumps(cur)}
+            return _json.dumps(cur)
+
+        # Depth 5 clean passes
+        p_clean5 = self.tmp / "depth5_clean.json"
+        p_clean5.write_text(wrap_json({"ok": True}, 5), encoding="utf-8")
+        _, f_c5 = asc.scan_paths([p_clean5], env={}, include_hostname=False)
+        self.assertEqual(f_c5, [], f"depth 5 clean failed: {f_c5}")
+
+        # Depth 5 with hidden name/value credential pair fails
+        p_sec5 = self.tmp / "depth5_secret.json"
+        p_sec5.write_text(wrap_json({"name": "Authorization", "value": "opaquevalue123"}, 5), encoding="utf-8")
+        _, f_s5 = asc.scan_paths([p_sec5], env={}, include_hostname=False)
+        self.assertTrue(any(f["rule"] == "credential_key" for f in f_s5), f"depth 5 secret missed: {f_s5}")
+
+        # Depth 6 even without a secret is a finding, not a pass
+        p_d6 = self.tmp / "depth6_clean.json"
+        p_d6.write_text(wrap_json({"ok": True}, 6), encoding="utf-8")
+        _, f_d6 = asc.scan_paths([p_d6], env={}, include_hostname=False)
+        self.assertTrue(any(f["rule"] == "nested_json_depth" for f in f_d6), f"depth 6 missed: {f_d6}")
+
+        # 2. JSON lines (NDJSON) starting with { or [
+        p_jsonl = self.tmp / "events.jsonl"
+        p_jsonl.write_text(
+            '{"event": "start"}\n'
+            '[{"name": "api_key", "value": "supersecret99"}]\n',
+            encoding="utf-8",
+        )
+        _, f_jl = asc.scan_paths([p_jsonl], env={}, include_hostname=False)
+        self.assertTrue(any(f["rule"] == "credential_key" for f in f_jl), f"JSONL missed: {f_jl}")
+
+        # 3. Log lines with plain and escaped quotes, name/value pairs, and bare Bearer
+        cases = (
+            ("log_plain.txt", '2027-01-02 ERROR {"Authorization": "opaquevalue123"}\n', "credential_key"),
+            ("log_esc.txt", '2027-01-02 ERROR {\\"api_key\\": \\"opaquevalue123\\"}\n', "credential_key"),
+            ("log_nv_plain.txt", '2027-01-02 req {"name": "cookie", "value": "session=123456"}\n', "credential_key"),
+            ("log_nv_esc.txt", '2027-01-02 req {\\"name\\": \\"password\\", \\"value\\": \\"my-pass-1234\\"}\n', "credential_key"),
+            ("json_nv.json", '{"headers": [{"name": "Authorization", "value": "opaquevalue123"}]}\n', "credential_key"),
+            ("bare_bearer.txt", "sent Bearer abcdef0123456789xyz to server\n", "token"),
+        )
+        for fname, content, want_rule in cases:
+            p = self.tmp / fname
+            p.write_text(content, encoding="utf-8")
+            _, findings = asc.scan_paths([p], env={}, include_hostname=False)
+            self.assertTrue(any(f["rule"] == want_rule for f in findings), f"{fname} missed {want_rule}: {findings}")
+
+        # Short Bearer (<16 chars) without Authorization header is not flagged
+        p_short = self.tmp / "short_bearer.txt"
+        p_short.write_text("Bearer shorttoken\n", encoding="utf-8")
+        _, f_short = asc.scan_paths([p_short], env={}, include_hostname=False)
+        self.assertEqual(f_short, [])
+
     def test_runs_under_faked_darwin_arm64_platform(self):
         (self.tmp / "ok.json").write_text('{"ok": true}\n', encoding="utf-8")
         with mock.patch.object(common, "os_key", return_value="macos"), mock.patch.object(
