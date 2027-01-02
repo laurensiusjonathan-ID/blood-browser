@@ -151,10 +151,12 @@ class Scenario:
         ev = self.app.event("present", "resize")
         return rect, ev
 
-    def unchanged(self, before, rect, ev, previous, reason, diagnostic=True):
+    def unchanged(self, before, rect, ev, previous, reason, diagnostic=lambda: True):
         # An early grab could still contain the previous drawable.
         time.sleep(0.3)
         after = self.conn.grab()
+        # Read stderr only now: its reader thread can lag behind stdout.
+        diagnostic = diagnostic()
         changed = changes(before, after, rect)
         same_frame = all(ev[k] == previous[k] for k in ("frame_id", "frame_sha", "rect"))
         alive = self.app.proc.poll() is None
@@ -217,7 +219,8 @@ class Scenario:
         self.app.send("pixel 4294967296 1 00ffffff")
         self.app.send("release")
         response = self.app.event("released")
-        self.unchanged(before, rect, response, ev, "", self.app.err_lines.count("desktop: bad_command") == 2)
+        self.unchanged(before, rect, response, ev, "",
+                       lambda: self.app.err_lines.count("desktop: bad_command") == 2)
 
         self.hold_release()
         self.storm(baseline)
