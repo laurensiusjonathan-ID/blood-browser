@@ -64,8 +64,23 @@ def sha256_file(path):
     return h.hexdigest()
 
 
+def wgpu_wrapper():
+    """The wgpu-clang wrapper path when it is installed (E00-S3)."""
+    return TOOLCHAIN_DIR / "wgpu" / "bin" / "wgpu-clang"
+
+
 def child_env(extra=None):
     env = {key: os.environ[key] for key in CHILD_ENV_KEYS if key in os.environ}
+    # On Linux the ui renderer needs the wgpu-native wrapper as BLOOD_CC when
+    # the caller did not choose a compiler (E00-S3). macOS uses the system clang.
+    if (
+        platform.system() == "Linux"
+        and "BLOOD_CC" not in env
+        and not os.environ.get("BLOOD_CC")
+    ):
+        wrapper = wgpu_wrapper()
+        if wrapper.is_file() and os.access(wrapper, os.X_OK):
+            env["BLOOD_CC"] = str(wrapper)
     if extra:
         env.update(extra)
     return env

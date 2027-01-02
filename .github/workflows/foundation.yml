@@ -39,6 +39,14 @@ jobs:
       - name: Run probe package tests
         working-directory: probe
         run: $(python3 ../tools/toolchain.py path) test
+      - name: Install Linux UI build dependencies (E00-S3)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang-19 lld-19 libwayland-dev libxcb1-dev libxcb-randr0-dev libxkbcommon-dev libfreetype-dev libharfbuzz-dev libfontconfig-dev mesa-vulkan-drivers xvfb xdotool ffmpeg x11-utils x11-xserver-utils
+      - name: Install wgpu-native (E00-S3)
+        if: runner.os == 'Linux'
+        run: python3 tools/wgpu.py install
       - name: Install strace and GNU time (Linux)
         if: matrix.os == 'linux'
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends strace time
@@ -46,9 +54,17 @@ jobs:
         run: python3 tools/verify.py --out out/${{ matrix.os }}
       - name: Run all unit tests
         run: python3 -m unittest discover -s tests -v
+      - name: Probe the desktop window (E00-S3)
+        run: python3 tools/window_probe.py --out out/${{ matrix.os }}
       - name: Upload probe reports
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: foundation-${{ matrix.os }}
           path: out/
+      - name: Upload window probe screens (E00-S3)
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: foundation-${{ matrix.os }}-window
+          path: out/${{ matrix.os }}/screens/

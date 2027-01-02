@@ -1,0 +1,226 @@
+/// Desktop window loop and probe status lines (E00-S3, E00-REQ-05/06).
+///
+/// One native window, one focused "Address" field. Stdout gets one JSON
+/// object per line: open, first_frame, first_char (length only, never the
+/// typed text), resize, close. Failure to open a window prints
+/// `desktop: window_unavailable` on stderr and exits 2.
+namespace browser.desktop
+
+priv const WIN_W_PT: f32 = 640.0
+priv const WIN_H_PT: f32 = 480.0
+priv const PAD_PT: f32 = 16.0
+priv const FIELD_H_PT: f32 = 32.0
+
+@derive(Copy, Eq)
+priv enum MsgKind {
+    TextChanged
+    Quit
+}
+
+priv struct Msg {
+    pub kind: MsgKind
+    pub len: u64 = 0u64
+    pub text: str = ""
+}
+
+priv struct WinState {
+    pub titlebar_pt: f32 = 0.0
+    pub text: str = ""
+    pub first_char_seen: bool = false
+    pub first_char_pending: bool = false
+    pub first_char_len: u64 = 0u64
+    pub first_char_ns: u64 = 0u64
+    pub quit_requested: bool = false
+}
+
+priv fn on_field_change(move next: str) -> Msg {
+    let len = next.len()
+    Msg { kind: MsgKind.TextChanged, len: len, text: move next }
+}
+
+priv fn on(mut s: WinState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match msg.kind {
+        .TextChanged => {
+            s.text = move msg.text
+            if !s.first_char_seen && !s.text.is_empty() {
+                s.first_char_seen = true
+                s.first_char_pending = true
+                s.first_char_len = s.text.len()
+                s.first_char_ns = std.perf.now_ns()
+            }
+        }
+        .Quit => {
+            s.quit_requested = true
+            cmds.quit()
+        }
+    }
+    move cmds
+}
+
+priv fn draw(s: WinState, mut v: ui.View<Msg>) {
+    // Colors from DESIGN.md dark roles: coal surface, slate field, white text.
+    let root_st = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(25u8, 25u8, 28u8, 1.0))
+        pad: ui.Insets { top: PAD_PT + s.titlebar_pt, left: PAD_PT, right: PAD_PT, bottom: PAD_PT }
+        radius: 0.0
+    })
+    let field_st = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(38u8, 38u8, 43u8, 1.0))
+        color: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 1.0))
+        radius: 9.0
+    })
+    v.col("root", ui.Box { h: .Fill, gap: 0.0, style: root_st }) { mut v =>
+        v.key(ui.KeyIn.Escape, ui.Mods {}, Msg { kind: MsgKind.Quit })
+        v.field("url", "Address", s.text,
+            ui.FieldSpec {
+                w: ui.Sizing.Fill
+                h: ui.Sizing.Fixed { pt: FIELD_H_PT }
+                style: field_st
+            },
+            on_field_change)
+    }
+}
+
+/// False when stdout did not take the line; the caller then closes and fails.
+priv fn emit_line(line: str) -> bool needs { std.sys.Stdio } {
+    let out = line.clone()
+    out.push("\n")
+    match try std.sys.Stdio.write_out(out) {
+        .Ok(_) => true
+        .Err(_) => {
+            std.sys.Stdio.eprintln("desktop: stdout_write_failed")
+            false
+        }
+    }
+}
+
+priv fn elapsed_ms(now_ns: u64, start_ns: u64) -> u64 {
+    if now_ns <= start_ns { 0u64 } else { (now_ns - start_ns) / 1000000u64 }
+}
+
+priv fn to_milli(v: f32) -> u64 {
+    if !(v > 0.0) { return 0u64 }
+    let s = v * 1000.0 + 0.5
+    s.to_u64()
+}
+
+priv fn effective_display_scale(sh: ui.Window) -> (f32, f32, f32) needs { ui.WindowHost } {
+    let ui_sc = sh.ui_scale()
+    let disp_sc = match sh.window_display() {
+        .Some(m) => if m.scale > 0.0 { m.scale } else { 1.0 }
+        .None => 1.0
+    }
+    let total = if disp_sc * ui_sc > 0.0 { disp_sc * ui_sc } else { 1.0 }
+    (disp_sc, ui_sc, total)
+}
+
+priv fn run_window_probe() -> u8 needs { ui.WindowHost, std.sys.Stdio, std.sys.Process } {
+    let start_ns = std.perf.now_ns()
+    // A display or reader that goes away during a write must end in an error, not in a silent kill.
+    std.sys.Process.ignore_sigpipe()
+
+    let sh = ui.Window.open(WIN_W_PT, WIN_H_PT, "Blood Browser", .Dark, ui.SurfaceMode.Standard {})
+    if !sh.is_open() {
+        std.sys.Stdio.eprintln("desktop: window_unavailable")
+        return 2u8
+    }
+    let (disp_sc, ui_sc, scale) = effective_display_scale(sh)
+    // On macOS the backing size is available immediately. Linux wgpu only
+    // exposes pixel_size for headless targets, so use the first native resize.
+    let px = sh.pixel_size()
+    let vw_pt = px.w.to_f32() / scale
+    let vh_pt = px.h.to_f32() / scale
+    let had_display = sh.window_display().is_some()
+    let w = ui.Scene.open<Msg>(64u64, WIN_W_PT, WIN_H_PT)
+    let text_sys = ui.OutlineText { advance: 8.5 }
+    let ev: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(
+        16u64,
+        ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 },
+    )
+
+    // First present, then focus the field and re-present so it starts focused.
+    let gpu_us: u64 = 0u64
+    // The native clearance is in logical points and zero on Linux.
+    let app = WinState { titlebar_pt: sh.titlebar_insets().top }
+    let init_kind = w.step_with(app, mut sh, text_sys, draw)
+    if !(init_kind is ui.engine.FrameKind.Idle) {
+        gpu_us = sh.present(mut w, init_kind, w.wants_frame())
+    }
+    let field_id = ui.key("root").child("url")
+    w.input_with(mut app, ui.Input.Focus { id: field_id }, draw, on)
+    let focus_kind = w.step_with(app, mut sh, text_sys, draw)
+    if !(focus_kind is ui.engine.FrameKind.Idle) {
+        gpu_us = sh.present(mut w, focus_kind, w.wants_frame())
+    }
+    let opened = false
+    let display_lost = false
+    let output_ok = true
+    let close_reason = "exit"
+    let running = true
+    while running {
+        if !opened && vw_pt > 0.0 && vh_pt > 0.0 {
+            opened = true
+            output_ok = output_ok && emit_line("{\"event\":\"open\",\"t_ms\":${elapsed_ms(std.perf.now_ns(), start_ns)},\"w\":${(vw_pt + 0.5).to_i64()},\"h\":${(vh_pt + 0.5).to_i64()},\"scale_milli\":${to_milli(scale)}}")
+            let focused = w.focused() == field_id
+            let fr = w.rect_of(field_id) ?? ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+            let ff_ns = std.perf.now_ns()
+            output_ok = output_ok && emit_line("{\"event\":\"first_frame\",\"t_ms\":${elapsed_ms(ff_ns, start_ns)},\"focused\":${if focused { "true" } else { "false" }},\"gpu_us\":${gpu_us},\"field_pt\":[${fr.x.to_i64()},${fr.y.to_i64()},${fr.w.to_i64()},${fr.h.to_i64()}]}")
+        }
+        if !output_ok { break }
+        let n = {
+            let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev, 0u64, 16u64)
+            sh.poll_window(16u64, mut into, mut w, text_sys)
+        }
+        let resize_pending = false
+        for i in 0u64..n {
+            let cur = ev.get(i)
+            if cur.kind == ui.engine.EV_QUIT {
+                // Linux sends EV_QUIT for both WM_DELETE_WINDOW and a dead shell.
+                display_lost = std.os.linux() && had_display && sh.window_display().is_none()
+                close_reason = if display_lost { "display_lost" } else { "closed" }
+                running = false
+                break
+            }
+            if cur.kind == ui.engine.EV_RESIZE {
+                let rw = cur.a.to_f32() / 16.0
+                let rh = cur.b.to_f32() / 16.0
+                if rw > 0.0 && rh > 0.0 && (rw != vw_pt || rh != vh_pt) {
+                    vw_pt = rw
+                    vh_pt = rh
+                    resize_pending = true
+                }
+            }
+            let alive = sh.route_event_with(cur, mut w, mut app, draw, on)
+            if !alive || app.quit_requested {
+                close_reason = "quit"
+                running = false
+                break
+            }
+        }
+        if !running { break }
+
+        if app.first_char_pending {
+            app.first_char_pending = false
+            output_ok = output_ok && emit_line("{\"event\":\"first_char\",\"t_ms\":${elapsed_ms(app.first_char_ns, start_ns)},\"len\":${app.first_char_len}}")
+        }
+
+        if opened && resize_pending {
+            let (_, _, s2) = effective_display_scale(sh)
+            scale = s2
+            output_ok = output_ok && emit_line("{\"event\":\"resize\",\"t_ms\":${elapsed_ms(std.perf.now_ns(), start_ns)},\"w\":${vw_pt.to_i64()},\"h\":${vh_pt.to_i64()},\"scale_milli\":${to_milli(scale)}}")
+        }
+
+        let kind = w.step_with(app, mut sh, text_sys, draw)
+        if !(kind is ui.engine.FrameKind.Idle) {
+            let _ = sh.present(mut w, kind, w.wants_frame())
+        }
+    }
+
+    sh.close()
+    output_ok = output_ok && emit_line("{\"event\":\"close\",\"t_ms\":${elapsed_ms(std.perf.now_ns(), start_ns)},\"reason\":\"$close_reason\"}")
+    if display_lost {
+        std.sys.Stdio.eprintln("desktop: display_lost")
+        return 1u8
+    }
+    if output_ok { 0u8 } else { 1u8 }
+}
