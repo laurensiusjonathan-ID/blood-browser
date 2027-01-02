@@ -15,5 +15,7 @@ test "the macOS profile denies exactly the listed syscalls, with and without a g
     let plain = mac_profile(false)
     let granted = mac_profile(true)
     assert std.text.trim(plain) == std.text.trim(expected)
-    assert std.text.trim(granted) == "${std.text.trim(expected)}\n${std.text.trim(PROFILE_GRANT)}"
+    // Written out, not taken from PROFILE_GRANT, so an added rule is caught there too.
+    let grant = "(allow file-read* (subpath (param \"GRANT\")))\n(allow file-read-metadata (literal \"/\"))"
+    assert std.text.trim(granted) == "${std.text.trim(expected)}\n$grant"
 }
