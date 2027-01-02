@@ -25,6 +25,8 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tools"))
@@ -409,6 +411,115 @@ class ValidationNegativeTests(unittest.TestCase):
         bad_line = json.dumps({"event": "first_char", "t_ms": 10, "t_us": 10500, "input_us": 10000, "len": 1, "text": "a"})
         self.assertIsNone(bs.parse_desktop_event(bad_line))
         self.assertTrue(bs.desktop_log_leaks([bad_line], [], "a"))
+
+
+class StartupTimingOrderTest(unittest.TestCase):
+    """The typed key must be the next thing after ready: our own external
+    renderer check and pattern computation may not delay startup_to_input_ms."""
+
+    def _run_startup_once_recording(self):
+        events = []
+        ready = {
+            "event": "ready", "t_ms": 1, "ready_us": 1000, "sandbox_us": 10, "window_us": 900,
+            "render_us": 40, "present_us": 45, "w": 480, "h": 360, "width": W, "height": H,
+            "rect": [16, 60, 448, 284], "field_pt": [16, 16, 448, 32], "scale_milli": 1000,
+            "titlebar_milli": 0, "focused": True, "frame_sha": EXPECTED_SHA,
+            "sandbox": "verified", "sandbox_os": 1, "sandbox_layers": 31, "sandbox_abi": 4,
+            "renderer_pid": 4321,
+        }
+        first_char = {"event": "first_char", "t_ms": 2, "t_us": 2000, "input_us": 100, "len": 1}
+
+        class FakeApp:
+            def __init__(self, argv, env):
+                self.proc = SimpleNamespace(pid=999_999)
+                self.mark = "fake_mark"
+                self.lines = []
+                self.err_lines = []
+
+            def next_event(self, name, timeout=15.0, predicate=None):
+                events.append(f"wait:{name}")
+                if name == "ready":
+                    return dict(ready)
+                if name == "first_char":
+                    return dict(first_char)
+                return None
+
+            def finish(self, timeout=10.0, typed=""):
+                events.append("finish")
+                return 0, True, True
+
+            def kill(self):
+                events.append("kill")
+
+        fake_x11 = SimpleNamespace(
+            wait_for_window=lambda pid, timeout=10.0: events.append("find_window") or 77,
+            type_key=lambda ch: events.append("type_key"),
+            screen_size=lambda: (1280, 800),
+            grab_rgb=lambda *a: b"\x00" * (W * H * 3),
+        )
+
+        class FakeConn:
+            def move_window(self, wid, x, y):
+                events.append("move_window")
+
+            def focus_window(self, wid):
+                events.append("focus_window")
+
+            def send_wm_delete(self, wid):
+                events.append("wm_delete")
+
+        def fake_grab(*_a, **_k):
+            events.append("grab_compare")
+            return True, 0, True, "none"
+
+        with mock.patch.object(br, "BaselineApp", FakeApp), \
+                mock.patch.dict(sys.modules, {"x11": fake_x11}), \
+                mock.patch.object(br, "_grab_and_compare_desktop", fake_grab), \
+                mock.patch.object(
+                    fc, "expected_pattern_bytes",
+                    side_effect=lambda w, h: (events.append("pattern"), EXPECTED_BYTES)[1],
+                ), \
+                mock.patch.object(
+                    bsys, "verify_desktop_renderer_external",
+                    side_effect=lambda *a, **k: (
+                        events.append("external_check"),
+                        {"verified": True, "child_of_desktop": True, "reasons": []},
+                    )[1],
+                ), \
+                mock.patch.object(bsys, "discover_run_pids", return_value=([], set())):
+            sample = br.run_desktop_startup_once(
+                0,
+                {
+                    "desktop": ROOT / "out" / "bin" / "baseline-desktop",
+                    "renderer": ROOT / "out" / "bin" / "baseline-renderer",
+                },
+                "linux",
+                FakeConn(),
+                ROOT / "out",
+                {},
+                {"size": None, "scale_milli": 1000, "titlebar_milli": 0},
+            )
+        return sample, events
+
+    def test_external_check_and_pattern_run_after_first_char(self):
+        sample, events = self._run_startup_once_recording()
+        idx = events.index
+        self.assertTrue(sample["first_char_accepted"])
+        self.assertTrue(sample["external_sandbox"]["verified"])
+        # Between ready and first_char: only finding, moving, focusing and typing.
+        self.assertLess(idx("wait:ready"), idx("find_window"))
+        self.assertLess(idx("find_window"), idx("move_window"))
+        self.assertLess(idx("move_window"), idx("focus_window"))
+        self.assertLess(idx("focus_window"), idx("type_key"))
+        self.assertLess(idx("type_key"), idx("wait:first_char"))
+        # Our own work happens after the first_char wait and while the window
+        # (and with it the renderer) is still open.
+        self.assertGreater(idx("pattern"), idx("wait:first_char"))
+        self.assertGreater(idx("external_check"), idx("wait:first_char"))
+        self.assertLess(idx("pattern"), idx("wm_delete"))
+        self.assertLess(idx("external_check"), idx("wm_delete"))
+        self.assertIsInstance(sample["startup_to_input_ms"], float)
+        self.assertIsInstance(sample["harness_ready_ms"], float)
 
 
 class RealHarnessUnconfinedRendererTest(unittest.TestCase):

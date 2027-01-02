@@ -247,10 +247,6 @@ def run_desktop_startup_once(attempt, bins, os_key, conn, screens_dir, save_stat
             frame_state["size"] = (w, h)
             frame_state["scale_milli"] = ready["scale_milli"]
             frame_state["titlebar_milli"] = ready["titlebar_milli"]
-        expected_bytes = fc.expected_pattern_bytes(w, h)
-
-        ext = bsys.verify_desktop_renderer_external(app.proc.pid, ready["renderer_pid"], len(expected_bytes), os_key)
-        sample["external_sandbox"] = ext
 
         t_type_start = time.monotonic_ns()
         wid = None
@@ -275,6 +271,15 @@ def run_desktop_startup_once(attempt, bins, os_key, conn, screens_dir, save_stat
 
         fc_ev = app.next_event("first_char", timeout=5.0, predicate=lambda e: e.get("len") == 1)
         t_first_char = time.monotonic_ns()
+
+        # The /proc-or-ps scan and the pattern computation are harness work, so
+        # they run after t_first_char and must never delay the typed key; the
+        # renderer is still alive here. The check stays required for a valid
+        # run and also happens when first_char never arrives.
+        expected_bytes = fc.expected_pattern_bytes(w, h)
+        ext = bsys.verify_desktop_renderer_external(app.proc.pid, ready["renderer_pid"], len(expected_bytes), os_key)
+        sample["external_sandbox"] = ext
+
         sample["first_char_accepted"] = fc_ev is not None
         sample["harness_ready_ms"] = round((t_ready - t_spawn) / 1e6, 3)
         sample["harness_input_tool_ms"] = round((t_type_done - t_type_start) / 1e6, 3)
