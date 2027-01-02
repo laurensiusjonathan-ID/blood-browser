@@ -5,12 +5,12 @@ no network calls, no subprocesses.
 """
 
 import json
-import math
 import re
 from pathlib import Path
 
 import baseline_stats as bs
 import common
+import report_baseline as rb
 import report_evidence as ev
 
 SCHEMA_VERSION = 1
@@ -324,62 +324,6 @@ def _validate_toolchain_invariants(data):
     return problems
 
 
-def _check_baseline_internal_consistency(data, target_os, expected_revision):
-    """Extra provenance/group/case consistency checks on top of verify_report_stats."""
-    problems = []
-    prov = data.get("provenance")
-    if not isinstance(prov, dict):
-        problems.append("baseline missing provenance")
-    else:
-        if prov.get("revision") != expected_revision:
-            problems.append(f"provenance.revision {prov.get('revision')!r} != {expected_revision!r}")
-        if prov.get("os") != target_os:
-            problems.append(f"provenance.os {prov.get('os')!r} != {target_os!r}")
-
-    groups = data.get("groups")
-    if isinstance(groups, dict):
-        for gname, group in groups.items():
-            if not isinstance(group, dict):
-                problems.append(f"groups.{gname}: not an object")
-                continue
-            cfg = group.get("config") or {}
-            if cfg.get("revision") != expected_revision:
-                problems.append(f"groups.{gname}.config.revision mismatch")
-            if cfg.get("os") != target_os:
-                problems.append(f"groups.{gname}.config.os {cfg.get('os')!r} != {target_os!r}")
-
-    # Verify case-level observed stats match the verified group statistics.
-    cases_by_id = {
-        c.get("id"): c
-        for c in (data.get("cases") or [])
-        if isinstance(c, dict) and isinstance(c.get("id"), str)
-    }
-    if isinstance(groups, dict):
-        desk = (groups.get(f"{target_os}_desktop") or {}).get("statistics") or {}
-        png = (groups.get(f"{target_os}_png") or {}).get("statistics") or {}
-        pairs = (
-            ("desktop-startup", desk.get("startup")),
-            ("desktop-memory", desk.get("memory")),
-            ("png-duration", png.get("duration")),
-            ("png-memory", png.get("memory")),
-        )
-        for cid, gstat in pairs:
-            case = cases_by_id.get(cid)
-            if not case or not isinstance(case.get("observed"), dict) or not isinstance(gstat, dict):
-                continue
-            obs = case["observed"]
-            for key, want in gstat.items():
-                if key not in obs:
-                    continue
-                got = obs[key]
-                if isinstance(want, float) and isinstance(got, (int, float)):
-                    if not (math.isfinite(got) and math.isclose(got, want, rel_tol=0.0, abs_tol=1e-6)):
-                        problems.append(f"cases.{cid}.observed.{key}: {got!r} != group stat {want!r}")
-                elif got != want:
-                    problems.append(f"cases.{cid}.observed.{key}: {got!r} != group stat {want!r}")
-    return problems
-
-
 def validate_check(check_name, path, target_os, expected_revision, *, expected_table=None):
     """Validate one mandatory check report. Returns (entry_dict, valid_report_or_None)."""
     try:
@@ -667,7 +611,7 @@ def _validate_check_inner(check_name, path, target_os, expected_revision, *, exp
             return entry, None
 
     if check_name == "baseline":
-        struct_probs = ev.validate_baseline_structure(data, target_os)
+        struct_probs = rb.validate_baseline_structure(data, target_os)
         if struct_probs:
             entry["stats_verified"] = False
             entry["stats_problems"] = struct_probs
@@ -680,11 +624,11 @@ def _validate_check_inner(check_name, path, target_os, expected_revision, *, exp
             })
             return entry, None
 
-        stat_probs = bs.verify_report_stats(data) + _check_baseline_internal_consistency(
+        stat_probs = bs.verify_report_stats(data) + rb.check_baseline_internal_consistency(
             data, target_os, expected_revision
         )
         if entry["outcome"] == "passed" or data.get("baseline_status") == "complete":
-            stat_probs += ev.check_baseline_groups_complete(data, target_os, require_full=True)
+            stat_probs += rb.check_baseline_groups_complete(data, target_os, require_full=True)
         stat_probs = list(dict.fromkeys(stat_probs))
         entry["stats_verified"] = not stat_probs
         if stat_probs:
@@ -709,7 +653,7 @@ def _validate_check_inner(check_name, path, target_os, expected_revision, *, exp
 
         req = data.get("requested") or {}
         untested_ids = [c["id"] for c in entry["untested_cases"]]
-        smoke_group_probs = ev.check_baseline_groups_complete(data, target_os, require_full=False)
+        smoke_group_probs = rb.check_baseline_groups_complete(data, target_os, require_full=False)
         is_clean_smoke = (
             entry["outcome"] == "untested"
             and req.get("smoke_mode") is True
