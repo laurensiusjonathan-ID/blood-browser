@@ -68,3 +68,11 @@ class SandboxChecks(unittest.TestCase):
         self.assertNotEqual(grade(control_stage="fork")["outcome"], "passed")
         self.assertNotEqual(grade(code=255)["outcome"], "passed")
         self.assertEqual(grade(stage="attach")["outcome"], "failed")
+
+    def test_renderer_trace_proves_zero_grants_and_order(self):
+        valid = ["landlock_restrict_self(...) = 0", "seccomp(...) = 0", "read(0, ...) = 1"]
+        self.assertTrue(probe.startup(valid, True))
+        self.assertFalse(probe.startup(valid[1:], True))
+        self.assertFalse(probe.startup(["landlock_add_rule(...) = 0"] + valid, True))
+        self.assertFalse(probe.startup(["read(0, ...) = -1"] + valid, True))
+        self.assertFalse(probe.startup(["landlock_restrict_self(...) = -1"] + valid[1:], True))

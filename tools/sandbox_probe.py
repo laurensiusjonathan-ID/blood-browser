@@ -16,6 +16,7 @@ import sandbox_fixture
 
 PROGRAMS = {
     "controller": "browser.controller.probe.main",
+    "renderer": "browser.renderer.main",
     "sandbox": "testchild.sandbox.main",
     "unconfined": "testchild.unconfined.main",
 }
@@ -161,7 +162,7 @@ def occurrence(lines, prefix):
     return None
 
 
-def trace(bins, root, command, injection=None):
+def trace(bins, root, command, target, injection=None):
     # -D keeps the tracee a direct child of Channel.open. No product hooks.
     path = root / "trace"
     path.unlink(missing_ok=True)
@@ -169,9 +170,9 @@ def trace(bins, root, command, injection=None):
     argv = [command, "-D", "-s", "512", "-o", path]
     if injection:
         argv.extend(["-e", "inject=" + injection])
-    wrapper.write_text('#!/bin/sh\nexec ' + shlex.join(list(map(str, argv + [bins["sandbox"]]))) + ' "$@"\n')
+    wrapper.write_text('#!/bin/sh\nexec ' + shlex.join(list(map(str, argv + [bins[target]]))) + ' "$@"\n')
     wrapper.chmod(0o700)
-    (row,), result = controller(bins, wrapper, root, "inject")
+    (row,), result = controller(bins, wrapper, root, target)
     lines = path.read_text(errors="replace").splitlines() if path.exists() else []
     return row, result.stderr, lines
 
@@ -180,31 +181,61 @@ def stdin_reads(lines):
     return sum(bool(re.match(r"(?:read|readv|pread64|preadv|preadv2)\(0,", line)) for line in lines)
 
 
+def startup(lines, renderer):
+    """Trace the actual startup order. Require successful installation before any input."""
+    def succeeded(name):
+        return next((i for i, line in enumerate(lines)
+                     if line.startswith(name + "(") and re.search(r"= 0$", line)), None)
+
+    restrict = succeeded("landlock_restrict_self")
+    filter_at = succeeded("seccomp")
+    rules = sum(line.startswith("landlock_add_rule(") for line in lines)
+    return (restrict is not None and filter_at is not None and restrict < filter_at
+            and rules == (0 if renderer else 1) and not stdin_reads(lines[:filter_at])
+            and stdin_reads(lines[filter_at + 1:]) > 0)
+
+
+def trace_cases(bins, root, target):
+    command = shutil.which("strace")
+    renderer = target == "renderer"
+    baseline = []
+    if command:
+        row, _, baseline = trace(bins, root, command, target)
+        ok = (startup(baseline, renderer) and claim_ok(row, True) and row["gone"]
+              and row["exit"] == "code 0" and row["dispatched"] == 1
+              and row["reply"] == ("2a" if renderer else "0100"))
+        yield case(target + "_startup", "confined before input", "confined before input" if ok else "invalid startup",
+                   "strace", requirement=20, launch=row,
+                   rules=sum(line.startswith("landlock_add_rule(") for line in baseline),
+                   restricted=any(line.startswith("landlock_restrict_self(") for line in baseline))
+    for layer, prefix in INJECT.items():
+        if renderer and layer in ("landlock_grant", "landlock_rule"):
+            continue
+        name = target + "_inject_" + layer
+        injection = occurrence(baseline, prefix.replace("{grant}", str(root / "current")))
+        if not injection:
+            yield case(name, "refused", "no matching baseline trace", "strace",
+                       requirement=20, outcome="untested")
+            continue
+        row, err, lines = trace(bins, root, command, target, injection)
+        reads = stdin_reads(lines)
+        writes = sum(bool(re.match(r"writev?\(1,", line)) for line in lines)
+        match = re.search(rb"confine_failed:([a-z_]+)", err)
+        actual = match[1].decode() if match else None
+        injected = any("EPERM" in line and "(INJECTED)" in line for line in lines)
+        ok = (refused(row) and actual == layer and injected and reads == writes == 0 and row["exit"] == "code 3"
+              and not row["layers"] and "+++ exited with 3 +++" in lines)
+        yield case(name, "refused", "refused" if ok else "unexpected startup",
+                   "strace", errno.EPERM if injected else None, 20, layer=actual,
+                   stdin_reads=reads, stdout_writes=writes, launch=row)
+
+
 def injections(bins, root, linux):
     if not linux:
         yield case("injection", "Linux", "Linux strace only", "strace", requirement=20, outcome="not_applicable")
         return
-    command = shutil.which("strace")
-    baseline = []
-    if command:
-        row, _, baseline = trace(bins, root, command)
-        if not (claim_ok(row, True) and row["reply"] == "0100" and stdin_reads(baseline)):
-            baseline = []
-    for layer, prefix in INJECT.items():
-        injection = occurrence(baseline, prefix.replace("{grant}", str(root / "current")))
-        if not injection:
-            yield case("inject_" + layer, "refused", "no matching baseline trace", "strace",
-                       requirement=20, outcome="untested")
-            continue
-        row, err, lines = trace(bins, root, command, injection)
-        reads = stdin_reads(lines)
-        match = re.search(rb"confine_failed:([a-z_]+)", err)
-        actual = match[1].decode() if match else None
-        injected = any("EPERM" in line and "(INJECTED)" in line for line in lines)
-        ok = (refused(row) and actual == layer and injected and reads == 0 and row["exit"] == "code 3"
-              and not row["layers"] and "+++ exited with 3 +++" in lines)
-        yield case("inject_" + layer, "refused", "refused" if ok else "unexpected startup",
-                   "strace", errno.EPERM if injected else None, 20, layer=actual, stdin_reads=reads, launch=row)
+    for target in ("renderer", "sandbox"):
+        yield from trace_cases(bins, root, target)
 
 
 def build():

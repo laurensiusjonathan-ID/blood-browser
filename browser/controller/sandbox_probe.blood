@@ -22,7 +22,7 @@ priv fn observe(program: str, arg: str, mode: str, origin: u64)
 {
     let launch = browser.controller.Launch.new()
     let policy = browser.controller.Policy { origin, grants: Vec.new(), lifetime_ns: LIFE_NS }
-    let args: Vec<str> = [arg.clone()]
+    let args: Vec<str> = if mode == "renderer" { [] } else { [arg.clone()] }
     let opened: std.Result<browser.controller.Channel, browser.controller.Fault> = try browser.controller.Channel.open(
         program, args.view_of(), [], move policy, Vec.new(), OK_NS, mut launch,
     )
@@ -35,7 +35,7 @@ priv fn observe(program: str, arg: str, mode: str, origin: u64)
         .Err(f) => out.fault = f.reason().clone(),
         .Ok(channel) => {
             out.pid = channel.pid()
-            let result: std.Result<Vec<u8>, browser.controller.Fault> = try channel.call(browser.ipc.OP_PING, [], OK_NS)
+            let result: std.Result<Vec<u8>, browser.controller.Fault> = try channel.call(browser.ipc.OP_PING, [42], OK_NS)
             if result is .Ok(bytes) { out.reply = std.enc.hex_str(bytes.view_of()) }
             if mode == "crash" {
                 let second: std.Result<Vec<u8>, browser.controller.Fault> = try channel.call(browser.ipc.OP_PING, [1], OK_NS)
