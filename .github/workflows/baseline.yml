@@ -1,0 +1,54 @@
+name: baseline
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - 'e00-s8-*'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: baseline-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  baseline:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: linux
+            runner: ubuntu-24.04
+          - os: macos
+            runner: macos-15
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+      - name: Install pinned Blood toolchain
+        run: python3 tools/toolchain.py install
+      - name: Install Linux UI and baseline dependencies (E00-S8)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang-19 lld-19 libwayland-dev libxcb1-dev libxcb-randr0-dev libxkbcommon-dev libfreetype-dev libharfbuzz-dev libfontconfig-dev mesa-vulkan-drivers xvfb xdotool ffmpeg x11-utils x11-xserver-utils strace time
+      - name: Install wgpu-native (E00-S3)
+        if: runner.os == 'Linux'
+        run: python3 tools/wgpu.py install
+      - name: Run full isolated baseline (30 runs, 30s settle)
+        run: python3 tools/baseline.py --runs 30 --settle 30 --out out/${{ matrix.os }}
+      - name: Upload baseline report and raw samples
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: baseline-${{ matrix.os }}
+          path: |
+            out/${{ matrix.os }}/baseline.json
+            out/${{ matrix.os }}/baseline_raw.json
+            out/${{ matrix.os }}/screens/baseline_*.png
