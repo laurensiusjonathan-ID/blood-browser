@@ -137,6 +137,40 @@ class WindowLookupRetryTests(unittest.TestCase):
         self.assertEqual(run.call_count, 1)
         self.assertEqual(err, "")
 
+    def test_other_error_class_with_matching_text_is_not_retried(self):
+        error = macwin.MacWinError("window_bounds_failed", "Can\u2019t get window 1 of application process 1")
+        with mock.patch.object(macwin, "_run", side_effect=error) as run, \
+                contextlib.redirect_stderr(io.StringIO()) as err, \
+                self.assertRaises(macwin.MacWinError) as caught:
+            macwin.window_bounds(4242)
+        self.assertIs(caught.exception, error)
+        self.assertEqual(run.call_count, 1)
+        self.assertNotIn("macwin:", err.getvalue())
+
+    def test_retry_stops_by_elapsed_time_not_by_call_count(self):
+        clock = FakeClock()
+
+        def slow_fail(*args, **kwargs):
+            clock.sleep(0.7)
+            return fail(MISSING_WINDOW)
+
+        run = mock.Mock(side_effect=slow_fail)
+        _, error, err = self.window_bounds(run, clock)
+        self.assertEqual(error.errclass, "window_bounds")
+        self.assertEqual(run.call_count, 3)
+        self.assertGreaterEqual(clock.now, macwin.WINDOW_LOOKUP_TIMEOUT_S)
+        self.assertIn("macwin: window lookup retried 2 times (window_bounds)", err)
+
+    def test_focus_app_is_not_retried(self):
+        error = macwin.MacWinError("focus_app", "Can\u2019t get window 1 of application process 1")
+        with mock.patch.object(macwin, "_run", side_effect=error) as run, \
+                contextlib.redirect_stderr(io.StringIO()) as err, \
+                self.assertRaises(macwin.MacWinError) as caught:
+            macwin.focus_app(4242)
+        self.assertIs(caught.exception, error)
+        self.assertEqual(run.call_count, 1)
+        self.assertNotIn("macwin:", err.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()
