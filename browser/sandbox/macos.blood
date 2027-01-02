@@ -15,7 +15,9 @@ const ERROR_MAX: u64 = 512
 /// WebProcess profile. XNU bsd/kern/syscalls.master numbers in order:
 /// socket, socketpair, socket_delegate, ptrace, setpgid, setsid,
 /// fork, vfork, execve, posix_spawn, connect, bind, listen, sendto,
-/// sendmsg, sendmsg_nocancel, connect_nocancel, sendto_nocancel, connectx, sendmsg_x.
+/// sendmsg, sendmsg_nocancel, connect_nocancel, sendto_nocancel, connectx, sendmsg_x,
+/// accept, accept_nocancel, sendfile, __mac_execve, necp_open, necp_client_action,
+/// __nexus_open, __channel_open, necp_session_open, necp_session_action.
 const PROFILE_BASE: str = """
 (version 1)
 (deny default)
@@ -24,7 +26,9 @@ const PROFILE_BASE: str = """
 (deny syscall-unix (with no-report)
     (syscall-number 97 135 450 26 82 147
                     2 66 59 244 98 104 106 133
-                    28 402 409 413 447 481))
+                    28 402 409 413 447 481
+                    30 404 337 380 501 502
+                    503 510 522 523))
 """
 const PROFILE_GRANT: str = "(allow file-read* (subpath (param \"GRANT\")))\n(allow file-read-metadata (literal \"/\"))\n"
 

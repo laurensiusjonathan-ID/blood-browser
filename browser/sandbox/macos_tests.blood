@@ -1,0 +1,19 @@
+/// The profile text is checked on every OS; the probe checks its effect on macOS.
+namespace browser.sandbox
+
+test "the macOS profile denies exactly the listed syscalls, with and without a grant" {
+    let rule = """
+(disable-syscall-inference)
+(deny syscall-unix (with no-report)
+    (syscall-number 97 135 450 26 82 147
+                    2 66 59 244 98 104 106 133
+                    28 402 409 413 447 481
+                    30 404 337 380 501 502
+                    503 510 522 523))
+"""
+    let expected = "\n(version 1)\n(deny default)\n(allow signal (target self))\n$rule"
+    let plain = mac_profile(false)
+    let granted = mac_profile(true)
+    assert std.text.trim(plain) == std.text.trim(expected)
+    assert std.text.trim(granted) == "${std.text.trim(expected)}\n${std.text.trim(PROFILE_GRANT)}"
+}

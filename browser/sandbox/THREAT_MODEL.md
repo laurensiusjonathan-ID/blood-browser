@@ -41,8 +41,10 @@ blocked connect, fork, exec, signals to others and outside file access, but
 permitted IPv4, IPv6 and Unix socket creation, PT_TRACE_ME, setpgid and setsid.
 The profile therefore also denies these syscalls by number, along with process
 creation, exec and socket operations including bind, listen and UDP send. In CI
-run 53240311445 each of them failed with EPERM, except listen, whose fixture
-did not work on macOS and was fixed afterwards.
+run 53240642826 each operation the probe tries, listen included, failed with
+EPERM. The list also names calls the probe does not try, such as accept,
+sendfile, connectx, `__mac_execve` and the necp, nexus and channel calls. A unit
+test pins the list; that macOS refuses those calls is not measured.
 
 In both runs the confined helper attempt stopped at fork. The control forked
 but macOS refused the helper's attach with EPERM. The probe requires an
