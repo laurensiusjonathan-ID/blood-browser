@@ -48,7 +48,8 @@ class PlatformReportTests(unittest.TestCase):
 
         # Evidence sections E00-REQ-30..34
         px = linux_rep["evidence"]["pixel_comparisons"]
-        self.assertEqual(px["native_window"]["total_compared_pixels"], 244616)
+        self.assertEqual(px["native_window"]["compared_case_count"], 28)
+        self.assertEqual(px["native_window"]["total_compared_pixels"], 270616)
         self.assertEqual(px["native_window"]["total_mismatched_pixels"], 0)
         self.assertTrue(px["native_window"]["all_pixel_cases_matched"])
         self.assertTrue(px["png"]["available"])
@@ -281,6 +282,48 @@ class PlatformReportTests(unittest.TestCase):
         write_report_dir(self.tmp / "ev_png_bad", r_png_bad)
         out_png_bad = pr.build_platform_report("linux", REV_A, self.tmp / "ev_png_bad")
         self.assertEqual(out_png_bad["checks"]["png"]["outcome"], "failed")
+
+    def test_sandbox_ipc_equality_and_frame_required_pixel_cases(self):
+        # 1. Sandbox passed case with non-allowed/denied mismatch fails
+        r_sb_m = make_all_reports("linux", REV_A)
+        r_sb_m["sandbox"]["cases"][0]["expected"] = "refused"
+        r_sb_m["sandbox"]["cases"][0]["observed"] = "unexpected startup"
+        write_report_dir(self.tmp / "sb_m", r_sb_m)
+        self.assertEqual(pr.build_platform_report("linux", REV_A, self.tmp / "sb_m")["checks"]["sandbox"]["outcome"], "failed")
+
+        # 2. IPC passed case with non-allowed/denied mismatch fails
+        r_ipc_m = make_all_reports("linux", REV_A)
+        r_ipc_m["ipc"]["cases"][0]["expected"] = "exit 0"
+        r_ipc_m["ipc"]["cases"][0]["observed"] = "WRONG"
+        write_report_dir(self.tmp / "ipc_m", r_ipc_m)
+        self.assertEqual(pr.build_platform_report("linux", REV_A, self.tmp / "ipc_m")["checks"]["ipc"]["outcome"], "failed")
+
+        # 3. Sandbox and IPC passed cases missing expected or observed fail
+        for chk in ("sandbox", "ipc"):
+            r_miss = make_all_reports("linux", REV_A)
+            del r_miss[chk]["cases"][0]["expected"]
+            del r_miss[chk]["cases"][0]["observed"]
+            write_report_dir(self.tmp / f"{chk}_miss", r_miss)
+            out = pr.build_platform_report("linux", REV_A, self.tmp / f"{chk}_miss")
+            self.assertEqual(out["checks"][chk]["outcome"], "failed")
+            self.assertIn("missing expected/observed", out["checks"][chk]["reason"])
+
+        # 4. Frame loses pixel data on one of the 28 required cases -> fails on both OSes
+        for os_name in ("linux", "macos"):
+            r_drop = make_all_reports(os_name, REV_A)
+            r_drop["frame"]["cases"][5]["observed"] = "ok"
+            write_report_dir(self.tmp / f"fr_drop_{os_name}", r_drop)
+            out = pr.build_platform_report(os_name, REV_A, self.tmp / f"fr_drop_{os_name}")
+            self.assertEqual(out["checks"]["frame"]["outcome"], "failed")
+            self.assertIn("frame pixel data missing or invalid", out["checks"]["frame"]["reason"])
+
+        # 5. Frame required pixel case with compared_pixels == 0 fails
+        r_zero = make_all_reports("linux", REV_A)
+        r_zero["frame"]["cases"][0]["observed"]["compared_pixels"] = 0
+        write_report_dir(self.tmp / "fr_zero", r_zero)
+        out_z = pr.build_platform_report("linux", REV_A, self.tmp / "fr_zero")
+        self.assertEqual(out_z["checks"]["frame"]["outcome"], "failed")
+        self.assertIn("frame pixel data missing or invalid", out_z["checks"]["frame"]["reason"])
 
     def test_failing_sandbox_marks_platform_failed_and_keeps_decisions(self):
         reports = make_all_reports("linux", REV_A)

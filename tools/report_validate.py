@@ -100,7 +100,21 @@ def load_expected_cases(path=None):
                 raise ExpectedCasesError(
                     f"expected_cases {os_name}/{chk} not_applicable_allowed must be unique strings within ids"
                 )
-            table[os_name][chk] = {"ids": list(ids), "not_applicable_allowed": list(na_allowed)}
+            entry_spec = {"ids": list(ids), "not_applicable_allowed": list(na_allowed)}
+            if chk == "frame":
+                pdr = spec.get("pixel_data_required")
+                if (
+                    not isinstance(pdr, list)
+                    or not pdr
+                    or any(not isinstance(i, str) or not i.strip() for i in pdr)
+                    or len(set(pdr)) != len(pdr)
+                    or not set(pdr).issubset(ids)
+                ):
+                    raise ExpectedCasesError(
+                        f"expected_cases {os_name}/frame pixel_data_required must be a non-empty list of unique strings within ids"
+                    )
+                entry_spec["pixel_data_required"] = list(pdr)
+            table[os_name][chk] = entry_spec
     return table
 
 
@@ -573,8 +587,14 @@ def _validate_check_inner(check_name, path, target_os, expected_revision, *, exp
         for case in cases:
             if case.get("outcome") != "passed":
                 continue
-            exp_val, obs_val = case.get("expected"), case.get("observed")
-            if (exp_val in ("allowed", "denied") or obs_val in ("allowed", "denied")) and exp_val != obs_val:
+            if "expected" not in case or "observed" not in case or case["expected"] is None or case["observed"] is None:
+                msg = f"missing expected/observed in passed case {case['id']}"
+                entry["outcome"] = "failed"
+                entry["reason"] = msg
+                entry["failed_cases"].append({"id": f"{check_name}-evidence-contradiction", "requirement": case.get("requirement"), "reason": msg})
+                return entry, None
+            exp_val, obs_val = case["expected"], case["observed"]
+            if exp_val != obs_val:
                 msg = f"contradictory access decision in {case['id']}: expected {exp_val!r}, observed {obs_val!r}"
                 entry["outcome"] = "failed"
                 entry["reason"] = msg
@@ -582,6 +602,28 @@ def _validate_check_inner(check_name, path, target_os, expected_revision, *, exp
                 return entry, None
 
     if check_name == "frame" and entry["outcome"] == "passed":
+        table = expected_table if expected_table is not None else load_expected_cases()
+        required_pixel_ids = table[target_os]["frame"]["pixel_data_required"]
+        cases_by_id = {c["id"]: c for c in cases}
+        bad_pixel_cases = []
+        for cid in required_pixel_ids:
+            case = cases_by_id.get(cid)
+            obs = case.get("observed") if isinstance(case, dict) else None
+            if (
+                not isinstance(obs, dict)
+                or type(obs.get("compared_pixels")) is not int
+                or obs["compared_pixels"] <= 0
+                or type(obs.get("mismatched_pixels")) is not int
+                or obs["mismatched_pixels"] != 0
+                or obs.get("sha_matches") is not True
+            ):
+                bad_pixel_cases.append(cid)
+        if bad_pixel_cases:
+            msg = "frame pixel data missing or invalid: " + ", ".join(bad_pixel_cases[:5])
+            entry["outcome"] = "failed"
+            entry["reason"] = msg
+            entry["failed_cases"].append({"id": "frame-evidence-contradiction", "requirement": "E00-REQ-30", "reason": msg})
+            return entry, None
         frame_ev = ev.extract_frame_evidence(data)
         if frame_ev["compared_case_count"] == 0:
             msg = "frame report has no pixel comparison data"

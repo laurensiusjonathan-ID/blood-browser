@@ -250,7 +250,7 @@ def extract_frame_evidence(report):
             if not _is_nonneg_int(tol):
                 raise TypeError("tolerance must be a non-negative integer")
             tolerances.add(tol)
-        case_ok = c.get("outcome") == "passed" and bad == 0 and obs.get("sha_matches") is True
+        case_ok = c.get("outcome") == "passed" and px > 0 and bad == 0 and obs.get("sha_matches") is True
         if not case_ok:
             all_matched = False
         cid = c.get("id", "")

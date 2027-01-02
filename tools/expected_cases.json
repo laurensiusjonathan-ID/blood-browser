@@ -284,7 +284,37 @@
         "frame_scale2_resize_no_command",
         "frame_scale2_resize_storm"
       ],
-      "not_applicable_allowed": []
+      "not_applicable_allowed": [],
+      "pixel_data_required": [
+        "frame_scale1_alpha_black",
+        "frame_scale1_alpha_white",
+        "frame_scale1_held_buffer",
+        "frame_scale1_held_replay",
+        "frame_scale1_open_pattern",
+        "frame_scale1_pixel_followup",
+        "frame_scale1_pixel_pattern",
+        "frame_scale1_rejected_resize",
+        "frame_scale1_released_reuse",
+        "frame_scale1_resize_1",
+        "frame_scale1_resize_2",
+        "frame_scale1_resize_3",
+        "frame_scale1_resize_no_command",
+        "frame_scale1_resize_storm",
+        "frame_scale2_alpha_black",
+        "frame_scale2_alpha_white",
+        "frame_scale2_held_buffer",
+        "frame_scale2_held_replay",
+        "frame_scale2_open_pattern",
+        "frame_scale2_pixel_followup",
+        "frame_scale2_pixel_pattern",
+        "frame_scale2_rejected_resize",
+        "frame_scale2_released_reuse",
+        "frame_scale2_resize_1",
+        "frame_scale2_resize_2",
+        "frame_scale2_resize_3",
+        "frame_scale2_resize_no_command",
+        "frame_scale2_resize_storm"
+      ]
     },
     "baseline": {
       "ids": [
@@ -558,7 +588,37 @@
         "frame_ui_scale_resize_no_command",
         "frame_ui_scale_resize_storm"
       ],
-      "not_applicable_allowed": []
+      "not_applicable_allowed": [],
+      "pixel_data_required": [
+        "frame_display_alpha_black",
+        "frame_display_alpha_white",
+        "frame_display_held_buffer",
+        "frame_display_held_replay",
+        "frame_display_open_pattern",
+        "frame_display_pixel_followup",
+        "frame_display_pixel_pattern",
+        "frame_display_rejected_resize",
+        "frame_display_released_reuse",
+        "frame_display_resize_1",
+        "frame_display_resize_2",
+        "frame_display_resize_3",
+        "frame_display_resize_no_command",
+        "frame_display_resize_storm",
+        "frame_ui_scale_alpha_black",
+        "frame_ui_scale_alpha_white",
+        "frame_ui_scale_held_buffer",
+        "frame_ui_scale_held_replay",
+        "frame_ui_scale_open_pattern",
+        "frame_ui_scale_pixel_followup",
+        "frame_ui_scale_pixel_pattern",
+        "frame_ui_scale_rejected_resize",
+        "frame_ui_scale_released_reuse",
+        "frame_ui_scale_resize_1",
+        "frame_ui_scale_resize_2",
+        "frame_ui_scale_resize_3",
+        "frame_ui_scale_resize_no_command",
+        "frame_ui_scale_resize_storm"
+      ]
     },
     "baseline": {
       "ids": [

@@ -365,46 +365,69 @@ def make_all_reports(os_name="linux", revision=REV_A, *, smoke_baseline=False, m
         "cases": window_cases,
     }
     frame_prefix = "frame_scale1" if os_name == "linux" else "frame_display"
+    frame_table = pr.load_expected_cases()[os_name]["frame"]
+    frame_cases = [
+        {
+            "id": f"{frame_prefix}_open_pattern",
+            "requirement": "E00-REQ-07, E00-REQ-09",
+            "expected": "matches S2",
+            "observed": {
+                "expected_rect": [16, 64, 448, 284],
+                "compared_pixels": 127232,
+                "mismatched_pixels": 0,
+                "max_diff": 0,
+                "tolerance": 0 if os_name == "linux" else 2,
+                "sha_matches": True,
+                "profile": "none" if os_name == "linux" else "display",
+                "screen": f"out/screens/{frame_prefix}_open_pattern.png",
+            },
+            "outcome": "passed",
+        },
+        {
+            "id": f"{frame_prefix}_alpha_black",
+            "requirement": "E00-REQ-09",
+            "expected": "matches composite.json",
+            "observed": {
+                "expected_rect": [16, 64, 448, 284],
+                "compared_pixels": 117384,
+                "mismatched_pixels": 0,
+                "max_diff": 0,
+                "tolerance": 0 if os_name == "linux" else 2,
+                "sha_matches": True,
+                "profile": "none" if os_name == "linux" else "display",
+                "screen": f"out/screens/{frame_prefix}_alpha_black.png",
+            },
+            "outcome": "passed",
+        },
+    ]
+    seen_frame = {c["id"] for c in frame_cases}
+    for cid in frame_table["pixel_data_required"]:
+        if cid in seen_frame:
+            continue
+        seen_frame.add(cid)
+        frame_cases.append({
+            "id": cid,
+            "requirement": "E00-REQ-07",
+            "expected": "matches reference",
+            "observed": {
+                "expected_rect": [16, 64, 40, 25],
+                "compared_pixels": 1000,
+                "mismatched_pixels": 0,
+                "max_diff": 0,
+                "tolerance": 0 if os_name == "linux" else 2,
+                "sha_matches": True,
+                "profile": "none" if os_name == "linux" else "display",
+                "screen": f"out/screens/{cid}.png",
+            },
+            "outcome": "passed",
+        })
     frame = {
         "schema": 1,
         "check": "frame",
         "outcome": "passed",
         "revision": revision,
         "platform": plat,
-        "cases": [
-            {
-                "id": f"{frame_prefix}_open_pattern",
-                "requirement": "E00-REQ-07, E00-REQ-09",
-                "expected": "matches S2",
-                "observed": {
-                    "expected_rect": [16, 64, 448, 284],
-                    "compared_pixels": 127232,
-                    "mismatched_pixels": 0,
-                    "max_diff": 0,
-                    "tolerance": 0 if os_name == "linux" else 2,
-                    "sha_matches": True,
-                    "profile": "none" if os_name == "linux" else "display",
-                    "screen": f"out/screens/{frame_prefix}_open_pattern.png",
-                },
-                "outcome": "passed",
-            },
-            {
-                "id": f"{frame_prefix}_alpha_black",
-                "requirement": "E00-REQ-09",
-                "expected": "matches composite.json",
-                "observed": {
-                    "expected_rect": [16, 64, 448, 284],
-                    "compared_pixels": 117384,
-                    "mismatched_pixels": 0,
-                    "max_diff": 0,
-                    "tolerance": 0 if os_name == "linux" else 2,
-                    "sha_matches": True,
-                    "profile": "none" if os_name == "linux" else "display",
-                    "screen": f"out/screens/{frame_prefix}_alpha_black.png",
-                },
-                "outcome": "passed",
-            },
-        ],
+        "cases": frame_cases,
     }
     fill_expected_cases(frame["cases"], os_name, "frame")
     verify_rep = {
