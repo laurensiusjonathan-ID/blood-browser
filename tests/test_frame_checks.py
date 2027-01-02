@@ -165,29 +165,32 @@ class P3ConversionTestCase(unittest.TestCase):
 
 
 class PngProfileTestCase(unittest.TestCase):
-    def test_plain_png_has_no_p3_profile(self):
+    def test_plain_png_has_no_profile(self):
         path = Path(__file__).parent / "out_test_frame.png"
         write_png(path, 2, 1, bytes(6))
-        self.assertFalse(fc.has_p3_profile(path.read_bytes()))
+        self.assertEqual(fc.png_profile_name(path.read_bytes()), "none")
         path.unlink()
 
-    def test_iccp_chunk_with_p3_name_is_detected(self):
+    def test_iccp_profile_names_are_detected(self):
         import struct
         import zlib
 
         def chunk(tag, data):
             return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
-        iccp = b"DisplayP3\x00\x00" + zlib.compress(b"x" * 32)
-        png = (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0))
-               + chunk(b"iCCP", iccp) + chunk(b"IEND", b""))
-        self.assertTrue(fc.has_p3_profile(png))
+        ihdr = chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0))
+        iccp = chunk(b"iCCP", b"Display P3\x00\x00" + zlib.compress(b"x" * 32))
+        png = b"\x89PNG\r\n\x1a\n" + ihdr + iccp + chunk(b"IEND", b"")
+        self.assertEqual(fc.png_profile_name(png), "display p3")
+        srgb = b"\x89PNG\r\n\x1a\n" + ihdr + chunk(b"iCCP", b"sRGB IEC61966-2.1\x00\x00" + zlib.compress(b"x" * 32)) + chunk(b"IEND", b"")
+        self.assertEqual(fc.png_profile_name(srgb), "srgb iec61966-2.1")
 
 
 class FrameEventTestCase(unittest.TestCase):
     def event_line(self, **over):
         ev = {
             "event": "present", "action": "pixel", "reason": "", "t_ms": 12,
-            "rect": [16, 60, 448, 284], "scale_milli": 1000, "frame_id": 3,
+            "rect": [16, 60, 448, 284], "scale_milli": 1000, "titlebar_milli": 0,
+            "frame_id": 3,
             "frame_sha": 5789306780637011796, "upload_us": 900, "resize_us": 2904,
             "counters": {"copies": 1, "live_bytes": 508928, "peak_bytes": 508928,
                          "allocations": 2, "reuses": 1, "buffers": 2},
