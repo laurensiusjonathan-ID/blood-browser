@@ -411,6 +411,91 @@ class PartialSamplesAndTccTests(unittest.TestCase):
             self.assertEqual(bs.verify_report_stats(rep), [])
 
 
+class PngAuditAvailabilityTests(unittest.TestCase):
+    @staticmethod
+    def _fake_host():
+        return PartialSamplesAndTccTests._fake_host("linux")
+
+    def test_missing_strace_skips_png_series_and_exits_3_with_nothing_failed(self):
+        fake_bins = {"renderer": Path("/tmp/r"), "altered": Path("/tmp/a"),
+                     "desktop": Path("/tmp/d"), "headless": Path("/tmp/h")}
+        fake_d_origin = {"id": "frame-origin-desktop", "requirement": "E00-REQ-22", "expected": "ok", "observed": {}, "outcome": "passed"}
+        fake_p_origin = {"id": "frame-origin-png", "requirement": "E00-REQ-22", "expected": "ok", "observed": {}, "outcome": "passed"}
+        fake_x11 = SimpleNamespace(X11=lambda: SimpleNamespace(close=lambda: None))
+        png_called = []
+
+        with tempfile.TemporaryDirectory(prefix="baseline-nostrace-") as tmp:
+            with mock.patch.object(common, "os_key", return_value="linux"), \
+                    mock.patch.object(common, "platform_info", return_value={"os": "linux", "arch": "x86_64", "os_version": "6.8"}), \
+                    mock.patch.dict(os.environ, {baseline.XVFB_GUARD: "1"}), \
+                    mock.patch.dict(sys.modules, {"x11": fake_x11}), \
+                    mock.patch.object(baseline.fp, "set_linux_scale"), \
+                    mock.patch.object(bsys, "collect_host_info", return_value=self._fake_host()), \
+                    mock.patch.object(baseline, "build_binaries", return_value=fake_bins), \
+                    mock.patch.object(br, "run_frame_origin_desktop", return_value=fake_d_origin), \
+                    mock.patch.object(br, "run_frame_origin_png", return_value=fake_p_origin), \
+                    mock.patch.object(br, "run_desktop_startup_once",
+                                      side_effect=lambda i, *a, **k: tb._valid_sample("desktop_startup", attempt=i)), \
+                    mock.patch.object(br, "run_desktop_memory_once",
+                                      side_effect=lambda i, *a, **k: tb._valid_sample("desktop_memory", attempt=i)), \
+                    mock.patch.object(bsys, "audit_png_linux",
+                                      return_value={"available": False, "verified": None, "reasons": ["strace_missing"]}), \
+                    mock.patch.object(br, "run_png_once", side_effect=lambda *a, **k: png_called.append(1)), \
+                    mock.patch("builtins.print"):
+                code = baseline.run_baseline(SimpleNamespace(
+                    modes="desktop,png", runs=3, settle=2, out=tmp,
+                    renderer=None, desktop_bin=None, headless_bin=None,
+                ))
+            self.assertEqual(code, 3)
+            self.assertEqual(png_called, [], "PNG series must not run when strace is missing")
+            rep = json.loads((Path(tmp) / "baseline.json").read_text())
+            self.assertEqual(rep["replacements"]["used"], 0)
+            self.assertEqual(rep["outcome"], "untested")
+            self.assertEqual(rep["baseline_status"], "incomplete")
+            self.assertEqual(rep["groups"]["linux_png"]["status"], "incomplete")
+            self.assertEqual(rep["groups"]["linux_png"]["raw_samples"], {"duration": [], "memory": []})
+            by_id = {c["id"]: c for c in rep["cases"]}
+            self.assertEqual(by_id["png-duration"]["outcome"], "untested")
+            self.assertEqual(by_id["png-memory"]["outcome"], "untested")
+            self.assertEqual(by_id["frame-hash-match"]["outcome"], "untested")
+            self.assertEqual(by_id["stats-integrity"]["outcome"], "passed")
+            self.assertFalse(any(c["outcome"] == "failed" for c in rep["cases"]), rep["cases"])
+            self.assertEqual(bs.verify_report_stats(rep), [])
+
+    def test_real_png_audit_failure_still_fails_with_exit_1(self):
+        fake_bins = {"renderer": Path("/tmp/r"), "altered": Path("/tmp/a"), "headless": Path("/tmp/h")}
+        fake_p_origin = {"id": "frame-origin-png", "requirement": "E00-REQ-22", "expected": "ok", "observed": {}, "outcome": "passed"}
+        bad_audit = {"available": True, "verified": False, "reasons": ["external_seccomp_missing"]}
+
+        def fake_png(i, *a, memory=False, **k):
+            kind = "png_memory" if memory else "png_duration"
+            return tb._valid_sample(kind, attempt=i, external_sandbox=dict(bad_audit))
+
+        with tempfile.TemporaryDirectory(prefix="baseline-badaudit-") as tmp:
+            with mock.patch.object(common, "os_key", return_value="linux"), \
+                    mock.patch.object(common, "platform_info", return_value={"os": "linux", "arch": "x86_64", "os_version": "6.8"}), \
+                    mock.patch.object(bsys, "collect_host_info", return_value=self._fake_host()), \
+                    mock.patch.object(baseline, "build_binaries", return_value=fake_bins), \
+                    mock.patch.object(br, "run_frame_origin_png", return_value=fake_p_origin), \
+                    mock.patch.object(bsys, "audit_png_linux", return_value=bad_audit), \
+                    mock.patch.object(br, "run_png_once", side_effect=fake_png), \
+                    mock.patch.object(baseline.png_probe, "memory_method_name", return_value="gnu_time_%M"), \
+                    mock.patch.object(baseline.png_probe, "measure_floor", return_value=1024), \
+                    mock.patch("builtins.print"):
+                code = baseline.run_baseline(SimpleNamespace(
+                    modes="png", runs=3, settle=2, out=tmp,
+                    renderer=None, desktop_bin=None, headless_bin=None,
+                ))
+            self.assertEqual(code, 1)
+            rep = json.loads((Path(tmp) / "baseline.json").read_text())
+            self.assertEqual(rep["outcome"], "failed")
+            self.assertEqual(rep["baseline_status"], "failed")
+            by_id = {c["id"]: c for c in rep["cases"]}
+            self.assertEqual(by_id["png-duration"]["outcome"], "failed")
+            self.assertEqual(by_id["png-memory"]["outcome"], "failed")
+            self.assertEqual(by_id["frame-hash-match"]["outcome"], "failed")
+
+
 class RealCliAndRendererDeathTests(unittest.TestCase):
     def setUp(self):
         compiler = common.TOOLCHAIN_DIR / common.load_pin()["version"] / "blood"

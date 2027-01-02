@@ -242,32 +242,48 @@ def _append_cases(cases, groups, modes, os_key, args, is_smoke, host, expected_s
                 "expected": f"{need} valid runs at {args.settle}s settle", "observed": me,
                 "outcome": "passed" if me["valid_runs"] >= need else "failed",
             })
+    png_audit_unavailable = os_key == "linux" and bool(png_audit) and not png_audit.get("available")
     if "png" in modes and f"{os_key}_png" in groups:
         du = groups[f"{os_key}_png"]["statistics"]["duration"]
         pm = groups[f"{os_key}_png"]["statistics"]["memory"]
         sandbox_evidence = "external_strace_audit" if os_key == "linux" else "controller_only"
-        if os_key == "linux" and png_audit and not png_audit.get("available"):
+        du_obs = dict(du)
+        pm_obs = {**pm, "memory_method": png_mem_method, "floor_peak_rss_bytes": png_floor}
+        if png_audit_unavailable:
+            reason = ",".join(png_audit.get("reasons") or ["audit_unavailable"])
+            du_obs["untested_reason"] = reason
+            pm_obs["untested_reason"] = reason
             du_out = pm_out = "untested"
         else:
             du_out = "passed" if du["valid_runs"] >= need else "failed"
             pm_out = "untested" if png_mem_method is None else ("passed" if pm["valid_runs"] >= need else "failed")
         cases.append({
             "id": "png-duration", "requirement": "E00-REQ-26",
-            "expected": f"{need} valid runs with p95 elapsed time", "observed": du, "outcome": du_out,
+            "expected": f"{need} valid runs with p95 elapsed time", "observed": du_obs, "outcome": du_out,
             "sandbox_evidence": sandbox_evidence,
         })
         cases.append({
             "id": "png-memory", "requirement": "E00-REQ-26",
             "expected": f"{need} valid runs with peak process memory",
-            "observed": {**pm, "memory_method": png_mem_method, "floor_peak_rss_bytes": png_floor},
+            "observed": pm_obs,
             "outcome": pm_out,
             "sandbox_evidence": sandbox_evidence,
         })
     if groups:
         hash_ok, by_mode, hash_problems = bs.check_cross_mode_hashes(groups, expected_sha)
-        hash_out = "passed" if hash_ok else "failed"
-        if not hash_ok and tcc_untested_reason and hash_problems == ["desktop: no valid runs with frame_sha"]:
+        untested_modes = set()
+        if tcc_untested_reason:
+            untested_modes.add("desktop")
+        if png_audit_unavailable:
+            untested_modes.add("png")
+        if hash_ok:
+            hash_out = "passed"
+        elif untested_modes and all(
+            by_mode.get(m) == [expected_sha] for m in by_mode if m not in untested_modes
+        ):
             hash_out = "untested"
+        else:
+            hash_out = "failed"
         cases.append({
             "id": "frame-hash-match", "requirement": "E00-REQ-22, E00-REQ-23",
             "expected": f"identical FNV-1a frame hash {expected_sha} across modes matching reference.json",
@@ -425,27 +441,37 @@ def run_baseline(args):
                             "floor_peak_rss_bytes": png_floor,
                         }
 
-                _run_into(
-                    "png_duration", args.runs,
-                    lambda i: br.run_png_once(i, bins, w, h, expected_bytes, png_env, png_audit, memory=False),
-                    dur_raw, register_png,
-                )
-                png_mem_method = png_probe.memory_method_name()
-                if png_mem_method is None:
-                    tool_untested = True
+                if os_key == "linux" and not png_audit.get("available"):
+                    groups[png_key] = {
+                        "config": _make_config(host, "png", (w, h), frame_state["scale_milli"]),
+                        "raw_samples": {"duration": dur_raw, "memory": mem_raw},
+                        "statistics": {},
+                        "external_audit": png_audit,
+                        "memory_method": None,
+                        "floor_peak_rss_bytes": None,
+                    }
                 else:
-                    png_floor = png_probe.measure_floor(png_env)
+                    _run_into(
+                        "png_duration", args.runs,
+                        lambda i: br.run_png_once(i, bins, w, h, expected_bytes, png_env, png_audit, memory=False),
+                        dur_raw, register_png,
+                    )
+                    png_mem_method = png_probe.memory_method_name()
+                    if png_mem_method is None:
+                        tool_untested = True
+                    else:
+                        png_floor = png_probe.measure_floor(png_env)
+                        if png_key in groups:
+                            groups[png_key]["memory_method"] = png_mem_method
+                            groups[png_key]["floor_peak_rss_bytes"] = png_floor
+                        _run_into(
+                            "png_memory", args.runs,
+                            lambda i: br.run_png_once(i, bins, w, h, expected_bytes, png_env, png_audit, memory=True),
+                            mem_raw, register_png,
+                        )
                     if png_key in groups:
                         groups[png_key]["memory_method"] = png_mem_method
                         groups[png_key]["floor_peak_rss_bytes"] = png_floor
-                    _run_into(
-                        "png_memory", args.runs,
-                        lambda i: br.run_png_once(i, bins, w, h, expected_bytes, png_env, png_audit, memory=True),
-                        mem_raw, register_png,
-                    )
-                if png_key in groups:
-                    groups[png_key]["memory_method"] = png_mem_method
-                    groups[png_key]["floor_peak_rss_bytes"] = png_floor
     except Exception as exc:  # noqa: BLE001
         unexpected_error = f"{type(exc).__name__}: {exc}"
         cases.append({
