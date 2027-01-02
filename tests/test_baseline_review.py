@@ -22,6 +22,7 @@ import baseline  # noqa: E402
 import baseline_runs as br  # noqa: E402
 import baseline_stats as bs  # noqa: E402
 import baseline_sys as bsys  # noqa: E402
+import baseline_test_bins as bbins  # noqa: E402
 import common  # noqa: E402
 import frame_checks as fc  # noqa: E402
 import test_baseline as tb  # noqa: E402
@@ -648,12 +649,31 @@ class RealCliAndRendererDeathTests(unittest.TestCase):
         self.compiler = compiler
 
     def _ensure_bin(self, entry, path):
-        if path.is_file() and os.access(path, os.X_OK):
-            return path
-        path.parent.mkdir(parents=True, exist_ok=True)
-        res = common.run_child([self.compiler, "build", "--release", entry, "-o", str(path)], cwd=ROOT)
-        self.assertEqual(res.returncode, 0, res.stderr.decode("utf-8", "replace"))
-        return path
+        return bbins.ensure_session_bin(self.compiler, entry, path)
+
+    def test_ensure_session_bin_rebuilds_stale_file_once_per_process(self):
+        with tempfile.TemporaryDirectory(prefix="baseline-bin-fresh-") as tmp:
+            stale = Path(tmp) / "stale-bin"
+            stale.write_bytes(b"STALE")
+            stale.chmod(0o755)
+            calls = []
+
+            def fake_build(argv, cwd=None, extra_env=None):
+                calls.append(argv)
+                out = Path(argv[argv.index("-o") + 1])
+                out.write_bytes(b"FRESH")
+                out.chmod(0o755)
+                return subprocess.CompletedProcess(argv, 0, b"", b"")
+
+            other = tb.RealHarnessUnconfinedRendererTest("test_substituted_unconfined_renderer_yields_zero_valid_runs")
+            other.compiler = self.compiler
+            with mock.patch.object(common, "run_child", side_effect=fake_build):
+                p1 = self._ensure_bin("fake.entry.main", stale)
+                p2 = other._ensure_bin("fake.entry.main", stale)
+            self.assertEqual(p1, stale.resolve())
+            self.assertEqual(p2, stale.resolve())
+            self.assertEqual(len(calls), 1, "must rebuild pre-existing stale file once, then share within process")
+            self.assertEqual(stale.read_bytes(), b"FRESH")
 
     def test_spawn_failure_vs_sandbox_refusal_on_built_cli(self):
         headless = self._ensure_bin("browser.headless.main", ROOT / "out" / "bin" / "baseline-headless")

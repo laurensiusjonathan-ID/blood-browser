@@ -30,11 +30,13 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tools"))
+sys.path.insert(0, str(ROOT / "tests"))
 
 import baseline  # noqa: E402
 import baseline_runs as br  # noqa: E402
 import baseline_stats as bs  # noqa: E402
 import baseline_sys as bsys  # noqa: E402
+import baseline_test_bins as bbins  # noqa: E402
 import common  # noqa: E402
 import frame_checks as fc  # noqa: E402
 import pngread  # noqa: E402
@@ -701,12 +703,7 @@ class RealHarnessUnconfinedRendererTest(unittest.TestCase):
         self.compiler = compiler
 
     def _ensure_bin(self, entry, path):
-        if path.is_file() and os.access(path, os.X_OK):
-            return path
-        path.parent.mkdir(parents=True, exist_ok=True)
-        res = common.run_child([self.compiler, "build", "--release", entry, "-o", str(path)], cwd=ROOT)
-        self.assertEqual(res.returncode, 0, res.stderr.decode("utf-8", "replace"))
-        return path
+        return bbins.ensure_session_bin(self.compiler, entry, path)
 
     def test_substituted_unconfined_renderer_yields_zero_valid_runs(self):
         unconfined = self._ensure_bin("testchild.unconfined.main", ROOT / "out" / "bin" / "test-unconfined-neg")
