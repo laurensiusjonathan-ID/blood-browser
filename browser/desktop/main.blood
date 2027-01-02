@@ -32,7 +32,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError
     } else if !a.is_empty() && a[0] == "--frame-probe" && frame_options_valid(a) {
         mode = "frame"
     } else {
-        std.sys.Stdio.eprintln("usage: browser.desktop [--dump-pattern | --window-probe [--] | --frame-probe [--width N] [--height N] [--ui-scale N]]")
+        std.sys.Stdio.eprintln("usage: browser.desktop [--dump-pattern | --window-probe | --frame-probe [--width N] [--height N] [--ui-scale N]]")
         return 2
     }
     provide {

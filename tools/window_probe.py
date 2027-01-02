@@ -101,11 +101,11 @@ def processes_with_mark(mark, proc=Path("/proc")):
 class App:
     """The browser.desktop probe process with line-buffered capture."""
 
-    def __init__(self, argv, env, stdout=subprocess.PIPE):
+    def __init__(self, argv, env, stdout=subprocess.PIPE, stdin=None):
         # Inherited by every child, also by one that leaves the group and closes its output.
         self.mark = f"{RUN_MARK}={uuid.uuid4().hex}"
         self.proc = subprocess.Popen(
-            argv, stdout=stdout, stderr=subprocess.PIPE, text=True, bufsize=1,
+            argv, stdin=stdin, stdout=stdout, stderr=subprocess.PIPE, text=True, bufsize=1,
             env={**env, RUN_MARK: self.mark.split("=")[1]}, start_new_session=True,
         )
         self.lines = []

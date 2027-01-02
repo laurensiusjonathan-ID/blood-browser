@@ -70,9 +70,11 @@ jobs:
           path: out/${{ matrix.os }}/screens/
       - name: Probe the presented frames (E00-S4)
         run: python3 tools/frame_probe.py --out out/${{ matrix.os }}
-      - name: Upload frame probe screens (E00-S4)
+      - name: Upload frame probe report and screens (E00-S4)
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: foundation-${{ matrix.os }}-frame
-          path: out/${{ matrix.os }}/screens/
+          path: |
+            out/${{ matrix.os }}/frame.json
+            out/${{ matrix.os }}/screens/frame_*.png

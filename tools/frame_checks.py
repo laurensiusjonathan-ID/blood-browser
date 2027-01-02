@@ -11,6 +11,8 @@ composite.json for the alpha composition over black and white.
 """
 
 import json
+import zlib
+from functools import lru_cache
 from pathlib import Path
 
 import window_checks
@@ -87,19 +89,12 @@ def scale_rows(rows, w, h):
 
     Each output pixel takes the source pixel under its centre, so source x is
     (2x + 1) / width — the rule the engine documents for pattern_scaled. On
-    even sizes it is equivalent to floor(2x / width); the probe's rectangles
-    are whole device pixels, so the probe never compares the odd case.
+    even sizes it is equivalent to floor(2x / width).
     """
     sh, sw = len(rows), len(rows[0])
-    out = bytearray(w * h * 4)
-    for y in range(h):
-        sy = min((2 * y + 1) // h, sh - 1)
-        for x in range(w):
-            sx = min((2 * x + 1) // w, sw - 1)
-            r, g, b, a = rows[sy][sx]
-            o = (y * w + x) * 4
-            out[o], out[o + 1], out[o + 2], out[o + 3] = r, g, b, a
-    return bytes(out)
+    scaled = [b"".join(bytes(row[min((2 * x + 1) // w, sw - 1)]) for x in range(w))
+              for row in rows]
+    return b"".join(scaled[min((2 * y + 1) // h, sh - 1)] for y in range(h))
 
 
 def expected_pattern_bytes(w, h, overrides=(), reference=None):
@@ -174,6 +169,7 @@ _XYZ_TO_SRGB = (
 )
 
 
+@lru_cache(maxsize=256)
 def p3_to_srgb(r, g, b):
     """Display P3 8-bit colors converted to sRGB through linear light."""
     lin = [srgb_to_lin(c) for c in (r, g, b)]
@@ -189,37 +185,80 @@ def p3_to_srgb(r, g, b):
     return tuple(out)
 
 
+def icc_description(icc):
+    """Read the profileDescriptionTag (ICC v2 ASCII or v4 localized Unicode)."""
+    def number(data, offset):
+        return int.from_bytes(data[offset:offset + 4], "big")
+
+    for offset in range(132, min(len(icc), 132 + 12 * number(icc, 128)), 12):
+        if icc[offset:offset + 4] != b"desc":
+            continue
+        start = number(icc, offset + 4)
+        tag = icc[start:start + number(icc, offset + 8)]
+        if tag[:4] == b"desc":
+            return tag[12:12 + number(tag, 8)].rstrip(b"\0").decode("ascii", "replace")
+        if tag[:4] == b"mluc":
+            for i in range(16, min(len(tag), 16 + 12 * number(tag, 8)), 12):
+                if tag[i:i + 2] == b"en" or number(tag, 8) == 1:
+                    pos = number(tag, i + 8)
+                    return tag[pos:pos + number(tag, i + 4)].decode("utf-16-be", "replace")
+    return ""
+
+
 def png_profile_name(png_bytes):
-    """The embedded ICC profile name of a PNG, lowercased; "none" without one."""
+    """Prefer the ICC description over a generic iCCP chunk keyword."""
     if png_bytes[:8] != b"\x89PNG\r\n\x1a\n":
         return "none"
     pos = 8
-    while pos + 8 <= len(png_bytes):
+    while pos + 12 <= len(png_bytes):
         length = int.from_bytes(png_bytes[pos:pos + 4], "big")
         tag = png_bytes[pos + 4:pos + 8]
-        body = png_bytes[pos + 8:pos + 8 + length]
-        pos += 12 + length
+        if pos + 12 + length > len(png_bytes):
+            break
         if tag == b"iCCP":
-            return body.split(b"\x00", 1)[0].decode("latin1").strip().lower()
+            name, _, payload = png_bytes[pos + 8:pos + 8 + length].partition(b"\0")
+            if not payload.startswith(b"\0"):
+                return "none"
+            icc = zlib.decompress(payload[1:])
+            return (icc_description(icc) or name.decode("latin1")).strip().lower()
+        if tag == b"sRGB":
+            return "srgb"
         if tag == b"IEND":
             break
+        pos += 12 + length
     return "none"
+
+
+def profile_converter(name):
+    normalized = " ".join(name.lower().replace("-", " ").split())
+    return p3_to_srgb if normalized in ("display p3", "display p3.icc") else None
 
 
 def compare_rect(grab, stride_px, rect, expected_rgba, tol=0, convert=None):
     """Compare every pixel of `rect` against the expected RGBA bytes.
 
     `convert` maps a grabbed (r, g, b) triple to sRGB (macOS captures may be
-    color managed). Returns total pixels, mismatches (capped), the maximum
+    color managed). Returns total pixels, mismatch count and up to ten samples, the maximum
     channel difference found, and the four corner colors as grabbed.
     """
     x0, y0, x1, y1 = rect
     w = x1 - x0
     total = w * (y1 - y0)
+    if (not (0 <= x0 < x1 <= stride_px and 0 <= y0 < y1)
+            or y1 * stride_px * 3 > len(grab) or len(expected_rgba) != total * 4):
+        raise ValueError("invalid comparison bounds")
     bad_count = 0
     bad = []
     max_diff = 0
     for y in range(y0, y1):
+        if convert is None:
+            # Exact rows dominate on X11. Compare all channels in bulk.
+            start = (y * stride_px + x0) * 3
+            row = grab[start:start + w * 3]
+            offset = (y - y0) * w * 4
+            ref = expected_rgba[offset:offset + w * 4]
+            if all(row[c::3] == ref[c::4] for c in range(3)) and ref[3::4] == b"\xff" * w:
+                continue
         for x in range(x0, x1):
             r, g, b = pixel_at(grab, stride_px, x, y)
             if convert is not None:
@@ -244,11 +283,15 @@ def compare_rect(grab, stride_px, rect, expected_rgba, tol=0, convert=None):
 def expected_page_rect(w_pt, h_pt, scale_milli, titlebar_milli=0):
     """The image area's device rectangle the probe computes itself: pad 16 pt,
     field 32 pt and gap 12 pt above it, plus the title bar inset in points."""
-    scale = scale_milli / 1000.0
-    top_pt = 16 + 32 + 12 + titlebar_milli / 1000.0
-    reserved_pt = 76 + titlebar_milli / 1000.0
-    return [round(16 * scale), round(top_pt * scale),
-            round(w_pt * scale - 32 * scale), round(h_pt * scale - reserved_pt * scale)]
+    # The layout floors the available size in logical points, then rounds
+    # each device coordinate half up. The inset is already in logical points.
+    def device(milli):
+        return (milli * scale_milli + 500000) // 1000000
+
+    width = max(1, w_pt - 32)
+    height = max(1, (h_pt * 1000 - 76000 - titlebar_milli) // 1000)
+    return [device(16000), device(60000 + titlebar_milli),
+            device(width * 1000), device(height * 1000)]
 
 
 def corner_case(expected_rgba, w):
@@ -289,8 +332,10 @@ def _held(value):
 
 FRAME_EVENT_KEYS = {
     "event": lambda v: v in ("open", "present", "rejected", "held", "released", "close"),
-    "action": lambda v: isinstance(v, str),
-    "reason": lambda v: isinstance(v, str),
+    "action": lambda v: v in ("open", "pixel", "sample", "resize", "bad", "hold",
+                              "replay", "release", "quit"),
+    "reason": lambda v: v in ("", "none", "empty", "too_large", "bad_stride", "short_buffer",
+                              "not_opaque", "upload_failed", "closed", "display_lost"),
     "t_ms": _count,
     "rect": _rect,
     "scale_milli": _count,

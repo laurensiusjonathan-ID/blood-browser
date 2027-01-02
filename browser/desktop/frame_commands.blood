@@ -2,8 +2,6 @@
 /// (E00-S4). Split from the run loop in frame_probe.blood.
 namespace browser.desktop
 
-
-
 /// Frames the probe deliberately presents broken, to be rejected before any
 /// upload (E00-REQ-08). Built as raw literals, bypassing Frame.new on purpose.
 priv fn bad_frame(kind: BadKind) -> engine.Frame fails { engine.FrameError } {
@@ -155,6 +153,7 @@ priv fn put_pixel(mut f: engine.Frame, x: u32, y: u32, color: u32) {
     BadNotOpaque
     BadCommand
     Hold
+    Replay
     Release
     Quit
     Ignore
@@ -194,6 +193,7 @@ priv fn parse_command(line: str) -> Command {
         if toks[1] == "notopaque" { return .BadNotOpaque }
         return .BadCommand
     }
+    if toks.len() == 1u64 && head == "replay" { return .Replay }
     if head == "hold" { return .Hold }
     if head == "release" { return .Release }
     if head == "quit" { return .Quit }
@@ -264,6 +264,10 @@ pub fn frame_options_valid(a: [str]) -> bool {
         if opt != "--width" && opt != "--height" && opt != "--ui-scale" { return false }
         if i + 1u64 >= a.len() { return false }
         if !u64_arg(a[i + 1u64]) { return false }
+        let n = parse_u64_arg(a[i + 1u64])
+        if n == 0u64 || n > engine.MAX_SIDE.to_u64() { return false }
+        // Standard windows clamp UI scale outside this range.
+        if opt == "--ui-scale" && (n < 750u64 || n > 2000u64) { return false }
         i += 2u64
     }
     return true

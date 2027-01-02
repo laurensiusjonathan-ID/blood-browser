@@ -253,3 +253,25 @@ test "fnv1a64 matches the published vectors" {
     three.push(3u8)
     assert fnv1a64(three.view_of()) == 15035938162879559083u64
 }
+
+test "alpha scaling refuses empty or oversized output before allocation" {
+    let src = engine.pattern()?
+    assert (try scale_frame(src, 0, 2)) is .Err(.Empty)
+    assert (try scale_frame(src, 2, 0)) is .Err(.Empty)
+    assert (try scale_frame(src, std.u64.MAX, 2)) is .Err(.TooLarge)
+}
+
+test "releasing after multiple uploads leaves just one spare buffer" {
+    let p = Presenter.new()
+    for i in 0..3u64 {
+        let idx = Presenter.acquire(mut p, 16u64)
+        Presenter.commit_uploaded(mut p, idx)
+        if i == 0 { Presenter.hold(mut p) }
+    }
+    assert p.pool.len() == 3u64
+    assert Presenter.release_held(mut p)
+    assert p.pool.len() == 2u64
+    assert p.live_bytes == 16u64
+    assert p.pool_bytes == 32u64
+    assert p.pool[p.current_idx].frame_id == 3u64
+}

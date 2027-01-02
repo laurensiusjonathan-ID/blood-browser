@@ -1,244 +1,293 @@
-"""Per-OS grabbers and drivers for the frame probe (E00-S4).
-
-Linux grabs with ffmpeg x11grab under its own Xvfb, drives scale 1 and 2
-through Xft.dpi, and compares exactly. macOS grabs with screencapture,
-compares only what the screen can show: the capture's pixels per point
-must equal the app's device scale, Window.set_ui_scale backs the drawable
-at display x ui scale while the window keeps its point size (pkg/ui
-mac/shell_mac.m sync_metal_scale), so a ui_scale run on a smaller display
-is recorded untested with that reason, never passed. The capture's
-embedded ICC profile decides the conversion: only a Display P3 profile is
-converted to sRGB, any other profile is compared directly with the
-tolerance and its name goes into the report.
-"""
+"""Native process, display configuration and screen capture for E00-S4."""
 
 import os
 import subprocess
 import sys
-import time
-from pathlib import Path
+from contextlib import contextmanager
+from dataclasses import dataclass
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+import common
+import frame_checks as fc
+import window_probe
+import x11
+from window_checks import read_png
 
-import common  # noqa: E402
-import frame_checks as fc  # noqa: E402
-import frame_probe as fp  # noqa: E402
-import window_probe  # noqa: E402
-import x11  # noqa: E402
-from window_checks import read_png, write_png  # noqa: E402
+OPEN = (480, 360)
 
-# ---------------------------------------------------------------------------
-# Grabbers per OS
+
+@dataclass
+class Capture:
+    width: int
+    height: int
+    rgb: bytes
+    profile: str = "none"
+
+
+class FrameApp(window_probe.App):
+    def __init__(self, args, env):
+        super().__init__([str(window_probe.BIN_PATH), *args], env, stdin=subprocess.PIPE)
+        self.cursor = 0
+
+    def send(self, line):
+        self.proc.stdin.write(line + "\n")
+        self.proc.stdin.flush()
+
+    def event(self, name, action=None, timeout=5):
+        i, ev = self.wait_event(name, timeout=timeout, after=self.cursor,
+                                predicate=lambda e: action is None or e.get("action") == action)
+        self.cursor = i + 1
+        if fc.parse_frame_event(self.lines[i]) is None:
+            raise ValueError("invalid frame event")
+        return ev
+
+    def wait_exit(self, timeout=10):
+        rc = self.proc.wait(timeout=timeout)
+        for thread in (self._t_out, self._t_err):
+            thread.join(timeout=2)
+            if thread.is_alive():
+                raise RuntimeError("output pipe still open")
+        if window_probe.processes_with_mark(self.mark):
+            raise RuntimeError("app left a running process")
+        if fc.event_leaks(self.lines):
+            raise RuntimeError("invalid stdout")
+        return rc
+
+
+@contextmanager
+def application(args, env):
+    app = FrameApp(args, env)
+    try:
+        yield app
+    finally:
+        app.kill()
+        for pipe in (app.proc.stdin, app.proc.stdout, app.proc.stderr):
+            pipe.close()
 
 
 class LinuxGrabber:
-    def __init__(self, conn, display):
+    tolerance = 0
+    ui_scale = 1
+
+    def __init__(self, conn, pid, scale):
         self.conn = conn
-        self.display = display
+        self.scale = scale
+        self.wid = x11.wait_for_window(pid)
+        conn.move_window(self.wid, 0, 0)
         self.width, self.height = x11.screen_size()
 
-    def size(self):
-        return self.width, self.height
-
-    def grab(self, width, height):
-        return x11.grab_rgb(self.display, width, height)
+    def grab(self):
+        rgb = x11.grab_rgb(os.environ["DISPLAY"], self.width, self.height)
+        return Capture(self.width, self.height, rgb)
 
     def resize(self, w, h):
         self.conn.resize_window(self.wid, w, h)
 
 
 class MacGrabber:
-    def __init__(self, macwin, pid, screens_dir, tag):
+    """System Events and -R use screen points. PNG dimensions give actual pixels.
+
+    Blood c28f090, mac/shell_mac.m setFrameSize: divides bounds by ui_scale
+    for document windows. sync_metal_scale multiplies that logical size by
+    display_scale * ui_scale. A 2x zoom on 1x thus has half as many logical
+    points and the same physical pixel count. Never resample the capture.
+    """
+    tolerance = 2
+
+    def __init__(self, macwin, pid, screens_dir, tag, ui_scale=1):
         self.m = macwin
         self.pid = pid
-        self.screens_dir = screens_dir
-        self.tag = tag
-        self.bounds = macwin.window_bounds(pid)
+        self.path = screens_dir / f"{tag}_grab.png"
+        self.ui_scale = ui_scale
+        _, _, w, h = macwin.window_bounds(pid)
+        # FullSizeContentView normally covers the whole frame. Any outer
+        # decoration is separate from the inset *inside* the content view.
+        self.extra = h - OPEN[1]
+        if w != OPEN[0] or self.extra < 0:
+            raise ValueError("unexpected window bounds")
+        self.display_scale = None
+        self.grab()
+        self.scale = self.display_scale * ui_scale
 
-    def size(self):
+    def grab(self):
         x, y, w, h = self.m.window_bounds(self.pid)
-        self.bounds = (x, y, w, h)
-        return w, h
-
-    def grab(self, width, height):
-        x, y, w, h = self.bounds
-        path = self.screens_dir / f"{self.tag}_grab.png"
-        self.m.capture_region(x, y, w, h, path)
-        gw, gh, data = read_png(path)
-        if (gw, gh) != (width, height):
-            raise RuntimeError(f"capture {gw}x{gh} != window {width}x{height}")
-        return data
+        h -= self.extra
+        self.path.unlink(missing_ok=True)
+        self.m.capture_region(x, y + self.extra, w, h, self.path)
+        gw, gh, rgb = read_png(self.path)
+        ratio = gw // w
+        if (ratio not in (1, 2) or (gw, gh) != (w * ratio, h * ratio)
+                or self.display_scale not in (None, ratio)):
+            raise CaptureScaleError()
+        self.display_scale = ratio
+        return Capture(gw, gh, rgb, fc.png_profile_name(self.path.read_bytes()))
 
     def resize(self, w, h):
-        self.m.resize_window(self.pid, w, h)
-        time.sleep(0.2)
+        if w % self.display_scale or h % self.display_scale:
+            raise ValueError("fractional screen point")
+        self.m.resize_window(self.pid, w // self.display_scale, h // self.display_scale + self.extra)
 
 
-# ---------------------------------------------------------------------------
-# Drivers
+class CaptureScaleError(Exception):
+    """The capture cannot be compared at one pixel per backing texel."""
+
+
+def linux_env():
+    return common.child_env({k: os.environ[k] for k in ("DISPLAY", "XAUTHORITY") if k in os.environ})
 
 
 def set_linux_scale(scale):
-    subprocess.run(["xrdb", "-remove" if scale == 1 else "-load"],
-                   input="Xft.dpi: 192\n" if scale == 2 else None,
-                   text=True, check=True, capture_output=True)
+    subprocess.run(["xrdb", "-load"], input=f"Xft.dpi: {96 * scale}\n",
+                   text=True, check=True, capture_output=True, timeout=5)
 
 
-def linux_run(out_dir, screens_dir):
-    if not shutil.which("xvfb-run"):
-        common.die(2, "xvfb_missing: xvfb-run is required for the Linux frame probe")
-    conn = x11.X11()
+def failed_case(tag, error):
+    # Never echo process output, commands or arbitrary exception text.
+    return {"id": tag, "requirement": "E00-REQ-07", "expected": "probe completes",
+            "observed": {"error": type(error).__name__}, "outcome": "failed"}
+
+
+def run_plan(cases, events, tag, plan):
+    """One failed plan must not erase earlier evidence or prevent later plans."""
+    try:
+        plan_cases, plan_events = plan()
+        cases.extend(plan_cases)
+        events.extend({"run": tag, **event} for event in plan_events)
+    except Exception as error:
+        cases.append(failed_case(tag, error))
+
+
+def linux_run(screens_dir, scenario):
     cases, events = [], []
+
+    def run(scale, tag):
+        set_linux_scale(scale)
+        with application(["--frame-probe"], linux_env()) as app:
+            opened = app.event("open")
+            grabber = LinuxGrabber(conn, app.proc.pid, scale)
+            return scenario(app, grabber, opened, tag, screens_dir)
+
+    conn = x11.X11()
     try:
         for scale in (1, 2):
             tag = f"frame_scale{scale}"
-            set_linux_scale(scale)
-            env = {**common.child_env(), "DISPLAY": os.environ["DISPLAY"]}
-            if os.environ.get("XAUTHORITY"):
-                env["XAUTHORITY"] = os.environ["XAUTHORITY"]
-            env.pop("GDK_SCALE", None)
-            app = FrameApp([str(BIN_PATH), "--frame-probe"], env)
-            try:
-                _, open_ev = app.wait_event("open")
-                app_wid = x11.wait_for_window(app.proc.pid)
-                conn.move_window(app_wid, 0, 0)
-                time.sleep(0.25)
-                grabber = LinuxGrabber(conn, os.environ["DISPLAY"])
-                grabber.wid = app_wid
-                run_cases, run_events = run_scenario(
-                    app, grabber, tag, screens_dir, scale * 1000, tol=0, convert=None)
-                cases.extend(run_cases)
-                events.extend({"scale": scale, **e} for e in run_events)
-            finally:
-                app.kill()
-    finally:
+            run_plan(cases, events, tag, lambda: run(scale, tag))
         set_linux_scale(1)
+        run_plan(cases, events, "frame_cli", lambda: (linux_cli_cases(conn), []))
+    finally:
         if not isinstance(sys.exc_info()[1], (SystemExit, KeyboardInterrupt)):
             conn.close()
     return cases, events
 
 
-def macos_run(out_dir, screens_dir):
+def macos_run(screens_dir, scenario):
     import macwin
 
     cases, events = [], []
-    display_scale = macwin.display_scale() if hasattr(macwin, "display_scale") else 1
-    plans = [("display", display_scale, []),
-             ("ui_scale", 2, ["--ui-scale", "2000"])]
-    for tag_scale, scale, extra_args in plans:
-        tag = f"frame_{tag_scale}"
-        app = FrameApp([str(BIN_PATH), "--frame-probe", *extra_args], common.child_env())
-        try:
-            _, open_ev = app.wait_event("open")
+    native = None
+
+    def run(tag, zoom):
+        nonlocal native
+        args = ["--frame-probe"] + (["--ui-scale", "2000"] if zoom else [])
+        with application(args, common.child_env()) as app:
+            opened = app.event("open")
             macwin.focus_app(app.proc.pid)
-            real_scale = open_ev["scale_milli"] / 1000
-            if tag_scale == "ui_scale" and real_scale != 2:
-                cases.append({
-                    "id": f"{tag}_scale", "requirement": "E00-REQ-07",
-                    "expected": "Window.set_ui_scale presents at 2x",
-                    "observed": {"scale_milli": open_ev["scale_milli"],
-                                 "untested_reason": "the runner display could not be driven to 2x"},
-                    "outcome": "untested",
-                })
+            try:
+                grabber = MacGrabber(macwin, app.proc.pid, screens_dir, tag, 2 if zoom else 1)
+                if not zoom:
+                    native = grabber.display_scale
+                elif grabber.scale != 2 or opened["scale_milli"] != 2000:
+                    raise CaptureScaleError()
+                return scenario(app, grabber, opened, tag, screens_dir)
+            except CaptureScaleError:
+                if not zoom:
+                    raise
                 app.send("quit")
-                continue
-            grabber = MacGrabber(macwin, app.proc.pid, screens_dir, tag)
-            run_cases, run_events = run_scenario(
-                app, grabber, tag, screens_dir, int(round(real_scale * 1000)),
-                tol=2, convert=fc.p3_to_srgb)
-            if tag_scale == "display" and display_scale != 2:
-                run_cases.append({
-                    "id": "frame_scale2", "requirement": "E00-REQ-07",
-                    "expected": "the pattern updates at 2x scale",
-                    "observed": {"untested_reason": f"the runner display presents at "
-                                                    f"{display_scale}x; only Window.set_ui_scale could give 2x"},
-                    "outcome": "untested",
-                })
-            cases.extend(run_cases)
-            events.extend({"scale": tag_scale, **e} for e in run_events)
-        finally:
-            app.kill()
+                rc = app.wait_exit()
+                return [{"id": tag, "requirement": "E00-REQ-07",
+                         "expected": "2x UI scale with one captured pixel per backing texel",
+                         "observed": {"exit_rc": rc, "scale_milli": opened["scale_milli"],
+                                      "untested_reason": "capture and 2x backing pixels cannot be matched 1:1"},
+                         "outcome": "untested" if rc == 0 else "failed"}], [opened]
+
+    run_plan(cases, events, "frame_display", lambda: run("frame_display", False))
+    if native == 2:
+        cases.append({"id": "frame_scale1", "requirement": "E00-REQ-07",
+                      "expected": "1x screen comparison", "outcome": "untested",
+                      "observed": {"untested_reason": "2x display, minimum UI scale is 0.75x"}})
+    else:
+        run_plan(cases, events, "frame_ui_scale", lambda: run("frame_ui_scale", True))
     return cases, events
 
 
-def linux_cli_cases(screens_dir):
-    """The command line: --frame-probe takes known options with valid numbers;
-    everything else is refused with usage and exit 2 (also on Linux)."""
+def linux_cli_cases(conn):
     cases = []
+    env = linux_env()
 
-    def run(args, label):
-        env = {**common.child_env(), "DISPLAY": os.environ["DISPLAY"]}
-        if os.environ.get("XAUTHORITY"):
-            env["XAUTHORITY"] = os.environ["XAUTHORITY"]
-        app = FrameApp([str(BIN_PATH), *args], env)
-        try:
-            rc = app.proc.wait(timeout=20)
-            return rc, list(app.lines), list(app.err_lines)
-        finally:
-            app.kill()
+    def record(name, expected, ok, **observed):
+        cases.append({"id": name, "requirement": "E00-REQ-07", "expected": expected,
+                      "observed": observed, "outcome": "passed" if ok else "failed"})
 
-    for args, want_rc, label in (
-        (["--frame-probe", "--ui-scale"], 2, "missing value"),
-        (["--frame-probe", "--ui-scale", "abc"], 2, "non-numeric value"),
-        (["--frame-probe", "--ui-scale", "1e3"], 2, "non-integer value"),
-        (["--frame-probe", "--width"], 2, "missing width"),
-        (["--frame-probe", "--bogus", "1"], 2, "unknown option"),
-        (["--frame-probe", "--width", "640", "--width"], 2, "dangling option"),
-        (["--window-probe", "--ui-scale", "2000"], 2, "options after --window-probe"),
+    for args, label in (
+        (["--frame-probe", "--ui-scale"], "missing_value"),
+        (["--frame-probe", "--ui-scale", "abc"], "non_numeric_value"),
+        (["--frame-probe", "--ui-scale", "1e3"], "non_integer_value"),
+        (["--frame-probe", "--width"], "missing_width"),
+        (["--frame-probe", "--height", "0"], "zero_height"),
+        (["--frame-probe", "--width", "18446744073709551616"], "overflow"),
+        (["--frame-probe", "--bogus", "1"], "unknown_option"),
+        (["--frame-probe", "--width", "640", "--width"], "dangling_option"),
+        (["--window-probe", "--ui-scale", "2000"], "options_after_window_probe"),
     ):
-        rc, lines, err = run(args, label)
-        usage = any(l.startswith("usage: browser.desktop") for l in err)
-        cases.append({
-            "id": f"cli_refused_{label.replace(' ', '_')}", "requirement": "E00-REQ-07",
-            "expected": f"{' '.join(args)} is refused with usage on stderr and exit 2",
-            "observed": {"exit_rc": rc, "usage_on_stderr": usage, "stderr_tail": err[-2:]},
-            "outcome": "passed" if rc == 2 and usage else "failed",
-        })
+        with application(args, env) as app:
+            rc = app.wait_exit()
+            usage = len(app.err_lines) == 1 and app.err_lines[0].startswith("usage: browser.desktop")
+            record(f"cli_refused_{label}", "usage on stderr and exit 2",
+                   rc == 2 and usage and not app.lines, exit_rc=rc, usage_on_stderr=usage)
 
-    # A valid option list starts the probe; --ui-scale 2000 really applies here
-    # on Linux (Xvfb reports CAP_UI_SCALE).
-    env = {**common.child_env(), "DISPLAY": os.environ["DISPLAY"]}
-    if os.environ.get("XAUTHORITY"):
-        env["XAUTHORITY"] = os.environ["XAUTHORITY"]
-    app = FrameApp([str(BIN_PATH), "--frame-probe", "--ui-scale", "2000"], env)
-    try:
-        try:
-            _, open_ev = app.wait_event("open", timeout=15)
+    for label, args, scale, size in (
+        ("ui_scale_2000", ["--ui-scale", "2000"], 2000, OPEN),
+        ("width_height", ["--width", "500", "--height", "400"], 1000, (500, 400)),
+    ):
+        with application(["--frame-probe", *args], env) as app:
+            ev = app.event("open")
             app.send("quit")
-            rc = app.proc.wait(timeout=10)
-            cases.append({
-                "id": "cli_ui_scale_2000", "requirement": "E00-REQ-07",
-                "expected": "--frame-probe --ui-scale 2000 starts and reports scale_milli 2000",
-                "observed": {"scale_milli": open_ev.get("scale_milli"),
-                             "rect": open_ev.get("rect"), "exit_rc": rc},
-                "outcome": "passed" if open_ev.get("scale_milli") == 2000 and rc == 0 else "failed",
-            })
-        except Exception as e:  # noqa: BLE001
-            cases.append({"id": "cli_ui_scale_2000", "requirement": "E00-REQ-07",
-                          "expected": "--frame-probe --ui-scale 2000 starts at 2x",
-                          "observed": {"error": str(e), "stderr_tail": app.err_lines[-3:]},
-                          "outcome": "failed"})
-    finally:
-        app.kill()
+            rc = app.wait_exit()
+            record(f"cli_{label}", "requested geometry and clean exit",
+                   rc == 0 and ev["scale_milli"] == scale and ev["rect"] == fc.expected_page_rect(*size, scale),
+                   exit_rc=rc, scale_milli=ev["scale_milli"], rect=ev["rect"])
 
-    app = FrameApp([str(BIN_PATH), "--frame-probe", "--width", "500", "--height", "400"], env)
-    try:
-        try:
-            _, open_ev = app.wait_event("open", timeout=15)
-            cases.append({
-                "id": "cli_width_height", "requirement": "E00-REQ-07",
-                "expected": "--width 500 --height 400 opens a 500x400 pt window",
-                "observed": {"w": open_ev.get("rect"), "scale_milli": open_ev.get("scale_milli")},
-                "outcome": "passed" if open_ev.get("rect") == [16, 60, 468, 324] else "failed",
-            })
-        except Exception as e:  # noqa: BLE001
-            cases.append({"id": "cli_width_height", "requirement": "E00-REQ-07",
-                          "expected": "--width 500 --height 400 opens",
-                          "observed": {"error": str(e)}, "outcome": "failed"})
-        finally:
-            app.send("quit")
-    finally:
-        app.kill()
+    for label, data, want, diagnostic in (
+        ("read_ahead", b"hold\nrelease\n", 0, None),
+        ("oversized", b"x" * 4097 + b"\n", 1, "stdin_line_too_long"),
+        ("not_utf8", b"\xff\n", 1, "stdin_not_utf8"),
+        ("invalid_at_eof", b"\xff", 1, "stdin_not_utf8"),
+        ("native_close", None, 0, None),
+    ):
+        with application(["--frame-probe"], env) as app:
+            app.event("open")
+            if data is None:
+                conn.send_wm_delete(x11.wait_for_window(app.proc.pid))
+            else:
+                app.proc.stdin.buffer.write(data)
+                app.proc.stdin.buffer.flush()
+                if label == "read_ahead":
+                    app.event("held")
+                    app.event("released")
+                app.proc.stdin.close()
+            rc = app.wait_exit()
+            close = fc.parse_frame_event(app.lines[-1])
+            ok = close["event"] == "close" and close["reason"] == "closed"
+            record(f"frame_{label}", f"close event and exit {want}",
+                   ok and rc == want and (not diagnostic or f"desktop: {diagnostic}" in app.err_lines),
+                   exit_rc=rc, close_event=ok)
+    with x11.temporary_display() as (server, display):
+        with application(["--frame-probe"], common.child_env(display)) as app:
+            app.event("open")
+            server.terminate()
+            server.wait(timeout=5)
+            rc = app.wait_exit(timeout=30)
+            close = fc.parse_frame_event(app.lines[-1])
+            record("frame_display_lost", "display loss closes with a diagnostic and exit 1",
+                   rc == 1 and close["event"] == "close" and close["reason"] == "display_lost"
+                   and "desktop: display_lost" in app.err_lines, exit_rc=rc, reason=close["reason"])
     return cases
-
-

@@ -113,7 +113,7 @@ pub fn Presenter.hold(mut p: Presenter) -> u64 {
         p.pool[p.held_idx].state = .Free
     }
     p.held_idx = p.current_idx
-    Presenter.account(mut p)
+    Presenter.after_release(mut p)
     return p.pool[p.held_idx].frame_id
 }
 
@@ -126,8 +126,18 @@ pub fn Presenter.release_held(mut p: Presenter) -> bool {
         p.pool[p.held_idx].state = .Free
     }
     p.held_idx = POOL_NONE
-    Presenter.account(mut p)
+    Presenter.after_release(mut p)
     return true
+}
+
+/// Another upload while pinned can leave two spare buffers on release.
+priv fn Presenter.after_release(mut p: Presenter) {
+    if p.pool.len() > 2u64 {
+        let size = p.pool[p.current_idx].bytes.len()
+        Presenter.trim(mut p, size)
+    } else {
+        Presenter.account(mut p)
+    }
 }
 
 /// Validates and uploads one frame. The last good frame stays on screen when
@@ -170,6 +180,9 @@ pub fn Presenter.present(mut p: Presenter, mut sh: ui.Window, frame: engine.Fram
     let id = sh.replace_image(p.img, p.pool[idx].bytes.view_of(), frame.width.to_u64(), frame.height.to_u64())
     if id.is_none() {
         p.pool[idx].state = .Free
+        Presenter.account(mut p)
+        let size = if p.current_idx == POOL_NONE { 0u64 } else { p.pool[p.current_idx].bytes.len() }
+        Presenter.trim(mut p, size)
         p.reason = .UploadFailed
         return .Rejected
     }
