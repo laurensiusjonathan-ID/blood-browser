@@ -1,0 +1,256 @@
+/// The desktop presenter: validates frames and uploads them to the window
+/// (E00-S4, E00-REQ-07/08).
+///
+/// `present` validates BEFORE any upload: `engine.Frame.check` on the declared
+/// dimensions, stride and the real buffer length, then an opaqueness scan,
+/// because the GPU blends in linear space, so alpha must already be resolved
+/// by the engine. A rejected frame never reaches the GPU and the last good
+/// frame stays on screen; the caller reports `desktop: frame_rejected:<reason>`
+/// on stderr.
+///
+/// Upload buffers come from a pool with states Free, Filling and
+/// InUse(frame id). A buffer returns to Free only after the consumer releases
+/// it: `Window.replace_image` is synchronous on both targets, so the previous
+/// frame's buffer is released once the new upload returned, while a buffer the
+/// consumer holds stays InUse until `release_held`.
+namespace browser.desktop
+
+@derive(Copy, Eq) pub enum PresentResult { Shown, Rejected }
+
+/// Why the last present was rejected. `.None` when the last frame was shown.
+@derive(Eq, Show, Copy) pub enum RejectReason { None, Empty, TooLarge, BadStride, ShortBuffer, NotOpaque, UploadFailed }
+
+@derive(Eq, Show, Copy) pub enum PoolState { Free, Filling, InUse }
+
+pub struct PoolBuf {
+    pub state: PoolState
+    pub frame_id: u64
+    pub bytes: Vec<u8>
+}
+
+pub struct Presenter {
+    pub pool: Vec<PoolBuf>
+    pub img: ui.ImageId
+    pub current_idx: u64
+    pub held_idx: u64
+    pub next_frame_id: u64
+    pub copies: u64
+    pub live_bytes: u64
+    pub peak_bytes: u64
+    pub pool_bytes: u64
+    pub peak_pool_bytes: u64
+    pub allocations: u64
+    pub reuses: u64
+    pub reason: RejectReason
+}
+
+/// Sentinel pool index for "no buffer" (nothing uploaded, nothing held).
+pub const POOL_NONE: u64 = std.u64.MAX
+
+/// Marker frame id for the one free buffer trim keeps.
+priv const POOL_KEEP_MARK: u64 = std.u64.MAX
+
+pub fn Presenter.new() -> Presenter {
+    Presenter {
+        pool: Vec.new()
+        img: ui.ImageId.none()
+        current_idx: POOL_NONE
+        held_idx: POOL_NONE
+        next_frame_id: 1u64
+        copies: 0u64
+        live_bytes: 0u64
+        peak_bytes: 0u64
+        pool_bytes: 0u64
+        peak_pool_bytes: 0u64
+        allocations: 0u64
+        reuses: 0u64
+        reason: .None
+    }
+}
+
+/// The frame gate (E00-REQ-08): `engine.Frame.check` on the declared fields against
+/// the real buffer length, then the opaqueness scan. No upload happens on
+/// failure.
+pub fn validate_frame(f: engine.Frame) fails { RejectReason } {
+    engine.Frame.check(f.width, f.height, f.stride, f.pixels.len()) catch {
+        engine.FrameError.Empty { .. } => fail .Empty
+        engine.FrameError.TooLarge { .. } => fail .TooLarge
+        engine.FrameError.BadStride { .. } => fail .BadStride
+        engine.FrameError.ShortBuffer { .. } => fail .ShortBuffer
+    }
+    for y in 0..f.height.to_u64() {
+        let row = y * f.stride
+        for x in 0..f.width.to_u64() {
+            if f.pixels[row + x * 4 + 3] != 255 { fail .NotOpaque }
+        }
+    }
+}
+
+/// A tightly packed pool buffer of exactly `len` bytes: reused from the Free
+/// list when one of the exact size exists (a reuse event), otherwise freshly
+/// allocated (an allocation). Returns the pool index of the Filling buffer.
+pub fn Presenter.acquire(mut p: Presenter, len: u64) -> u64 {
+    for i in 0..p.pool.len() {
+        if (p.pool[i].state is PoolState.Free) && p.pool[i].bytes.len() == len {
+            p.pool[i].state = .Filling
+            p.reuses += 1u64
+            return i
+        }
+    }
+    let buf = PoolBuf { state: .Filling, frame_id: 0u64, bytes: Vec.zeroed_u8(len) }
+    p.pool.push(move buf)
+    p.allocations += 1u64
+    return p.pool.len() - 1u64
+}
+
+/// The consumer keeps the current buffer: the next frame must use another one.
+/// Holding while holding releases the earlier buffer first, so only one
+/// buffer is ever pinned. Returns the held frame id, or 0 when nothing was
+/// uploaded yet.
+pub fn Presenter.hold(mut p: Presenter) -> u64 {
+    if p.current_idx == POOL_NONE { return 0u64 }
+    if p.held_idx != POOL_NONE && p.held_idx != p.current_idx {
+        p.pool[p.held_idx].state = .Free
+    }
+    p.held_idx = p.current_idx
+    Presenter.after_release(mut p)
+    return p.pool[p.held_idx].frame_id
+}
+
+/// The consumer lets go of the buffer it held. A buffer that is still the
+/// displayed frame stays InUse; only one the display already left becomes
+/// reusable now. Returns false when nothing was held.
+pub fn Presenter.release_held(mut p: Presenter) -> bool {
+    if p.held_idx == POOL_NONE { return false }
+    if p.held_idx != p.current_idx {
+        p.pool[p.held_idx].state = .Free
+    }
+    p.held_idx = POOL_NONE
+    Presenter.after_release(mut p)
+    return true
+}
+
+/// Another upload while pinned can leave two spare buffers on release.
+priv fn Presenter.after_release(mut p: Presenter) {
+    if p.pool.len() > 2u64 {
+        let size = p.pool[p.current_idx].bytes.len()
+        Presenter.trim(mut p, size)
+    } else {
+        Presenter.account(mut p)
+    }
+}
+
+/// Validates and uploads one frame. The last good frame stays on screen when
+/// the frame is rejected; `p.reason` says why. Tightly packed rows are handed
+/// to `Window.replace_image` as 1 texel = 1 device pixel.
+pub fn Presenter.present(mut p: Presenter, mut sh: ui.Window, frame: engine.Frame) -> PresentResult needs { ui.WindowHost } {
+    p.reason = .None
+    p.copies = 0u64
+    let checked = try validate_frame(frame)
+    if checked is .Err(.Empty) {
+        p.reason = .Empty
+        return .Rejected
+    }
+    if checked is .Err(.TooLarge) {
+        p.reason = .TooLarge
+        return .Rejected
+    }
+    if checked is .Err(.BadStride) {
+        p.reason = .BadStride
+        return .Rejected
+    }
+    if checked is .Err(.ShortBuffer) {
+        p.reason = .ShortBuffer
+        return .Rejected
+    }
+    if checked is .Err(.NotOpaque) {
+        p.reason = .NotOpaque
+        return .Rejected
+    }
+
+    let packed = frame.width.to_u64() * 4
+    let needed = packed * frame.height.to_u64()
+    let idx = Presenter.acquire(mut p, needed)
+    let src = frame.pixels.view_of()
+    for y in 0..frame.height.to_u64() {
+        p.pool[idx].bytes.copy_from_slice(y * packed, src, y * frame.stride, packed)
+    }
+    p.copies = 1u64
+
+    let id = sh.replace_image(p.img, p.pool[idx].bytes.view_of(), frame.width.to_u64(), frame.height.to_u64())
+    if id.is_none() {
+        p.pool[idx].state = .Free
+        Presenter.account(mut p)
+        let size = if p.current_idx == POOL_NONE { 0u64 } else { p.pool[p.current_idx].bytes.len() }
+        Presenter.trim(mut p, size)
+        p.reason = .UploadFailed
+        return .Rejected
+    }
+    p.img = id
+    Presenter.commit_uploaded(mut p, idx)
+    return .Shown
+}
+
+/// Pool bookkeeping after a successful upload: the buffer becomes
+/// InUse(frame id) and the previous frame's buffer is released, because the
+/// synchronous upload returned; one the consumer holds stays InUse.
+pub fn Presenter.commit_uploaded(mut p: Presenter, idx: u64) {
+    p.pool[idx].frame_id = p.next_frame_id
+    p.next_frame_id += 1u64
+    p.pool[idx].state = .InUse
+    if p.current_idx != POOL_NONE && p.current_idx != idx && p.current_idx != p.held_idx {
+        p.pool[p.current_idx].state = .Free
+    }
+    p.current_idx = idx
+    Presenter.account(mut p)
+    let needed = p.pool[idx].bytes.len()
+    Presenter.trim(mut p, needed)
+}
+
+/// After an upload, keep at most one Free buffer, of the current size, and
+/// drop all others: a run of resizes must not keep one full frame per size
+/// forever. Non-free buffers (the displayed one and a held one) always stay;
+/// current_idx and held_idx are remapped by frame id afterwards.
+priv fn Presenter.trim(mut p: Presenter, needed: u64) {
+    let current_id = p.next_frame_id - 1u64
+    let held_id = if p.held_idx == POOL_NONE { 0u64 } else { p.pool[p.held_idx].frame_id }
+    let marked = false
+    for i in 0..p.pool.len() {
+        if !marked && (p.pool[i].state is PoolState.Free) && p.pool[i].bytes.len() == needed {
+            p.pool[i].frame_id = POOL_KEEP_MARK
+            marked = true
+        }
+    }
+    p.pool.retain { buf => !(buf.state is PoolState.Free) || buf.frame_id == POOL_KEEP_MARK }
+    p.current_idx = POOL_NONE
+    p.held_idx = POOL_NONE
+    for i in 0..p.pool.len() {
+        if p.pool[i].frame_id == POOL_KEEP_MARK { p.pool[i].frame_id = 0u64 }
+        if p.pool[i].frame_id == current_id { p.current_idx = i }
+        if held_id != 0u64 && p.pool[i].frame_id == held_id { p.held_idx = i }
+    }
+    Presenter.account(mut p)
+}
+
+/// FNV-1a 64 of the bytes, so the probe can match a pool buffer's contents
+/// against its own expected bytes without reading the buffer itself.
+pub fn fnv1a64(bytes: [u8]) -> u64 {
+    let hash = 0xcbf29ce484222325u64
+    for i in 0..bytes.len() {
+        hash = std.u64.wrapping_mul(hash ^ bytes[i].to_u64(), 0x100000001b3u64)
+    }
+    return hash
+}
+
+pub fn Presenter.account(mut p: Presenter) {
+    let live = 0u64
+    let total = 0u64
+    for i in 0..p.pool.len() {
+        total += p.pool[i].bytes.len()
+        if !(p.pool[i].state is PoolState.Free) { live += p.pool[i].bytes.len() }
+    }
+    p.live_bytes = live
+    p.pool_bytes = total
+    if live > p.peak_bytes { p.peak_bytes = live }
+    if total > p.peak_pool_bytes { p.peak_pool_bytes = total }
+}

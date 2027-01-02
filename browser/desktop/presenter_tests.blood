@@ -1,0 +1,277 @@
+/// Tests for the presenter state machine (E00-S4). present() itself needs a
+/// window host, so the pool bookkeeping it calls is exercised directly; the
+/// full upload path is proven by tools/frame_probe.py on screen.
+namespace browser.desktop
+
+priv fn opaque_bytes(w: u64, h: u64) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity<u8>(w * h * 4)
+    for _ in 0..(w * h) {
+        v.push(200u8)
+        v.push(10u8)
+        v.push(30u8)
+        v.push(255u8)
+    }
+    return v
+}
+
+test "validate accepts an opaque frame and a padded stride" {
+    validate_frame(engine.Frame.new(2, 2, 8, opaque_bytes(2, 2))?)?
+    // Four padding bytes per row; only the declared region must be opaque.
+    let v: Vec<u8> = Vec.with_capacity<u8>(24)
+    for _ in 0..2 {
+        v.push(1u8)
+        v.push(2u8)
+        v.push(3u8)
+        v.push(255u8)
+        v.push(1u8)
+        v.push(2u8)
+        v.push(3u8)
+        v.push(255u8)
+        v.push(9u8)
+        v.push(9u8)
+        v.push(9u8)
+        v.push(0u8)
+    }
+    validate_frame(engine.Frame.new(2, 2, 12, move v)?)?
+}
+
+test "validate rejects short, mis-strided, huge, empty and translucent frames" {
+    // Declares 16 rows but carries only one.
+    let short = engine.Frame { width: 16u32, height: 16u32, stride: 64u64, pixels: opaque_bytes(16, 1) }
+    assert (try validate_frame(short)) is .Err(.ShortBuffer)
+    let strided = engine.Frame { width: 16u32, height: 2u32, stride: 60u64, pixels: opaque_bytes(16, 2) }
+    assert (try validate_frame(strided)) is .Err(.BadStride)
+    let huge = engine.Frame { width: engine.MAX_SIDE + 1u32, height: 2u32, stride: 80000u64, pixels: opaque_bytes(16, 2) }
+    assert (try validate_frame(huge)) is .Err(.TooLarge)
+    let empty = engine.Frame { width: 0u32, height: 2u32, stride: 8u64, pixels: opaque_bytes(2, 2) }
+    assert (try validate_frame(empty)) is .Err(.Empty)
+    let v = opaque_bytes(2, 2)
+    v.set(3u64, 254u8)?
+    let translucent = engine.Frame { width: 2u32, height: 2u32, stride: 8u64, pixels: v }
+    assert (try validate_frame(translucent)) is .Err(.NotOpaque)
+    assert (try validate_frame(engine.Frame.new(2, 2, 8, opaque_bytes(2, 2))?)) is .Ok
+}
+
+test "the pool allocates once and reuses the released buffer" {
+    let p = Presenter.new()
+    let a = Presenter.acquire(mut p, 16u64)
+    assert a == 0u64
+    assert p.allocations == 1u64
+    assert p.reuses == 0u64
+    Presenter.commit_uploaded(mut p, a)
+    assert p.pool[0u64].state is PoolState.InUse
+    assert p.pool[0u64].frame_id == 1u64
+    assert p.live_bytes == 16u64
+    // The displayed buffer is not free, so the next frame allocates another.
+    let b = Presenter.acquire(mut p, 16u64)
+    assert b == 1u64
+    assert p.allocations == 2u64
+    Presenter.commit_uploaded(mut p, b)
+    // The synchronous upload returned, so frame 1's buffer was released.
+    assert p.pool[0u64].state is PoolState.Free
+    assert p.current_idx == 1u64
+    assert p.live_bytes == 16u64
+    let c = Presenter.acquire(mut p, 16u64)
+    assert c == 0u64
+    assert p.reuses == 1u64
+    assert p.allocations == 2u64
+}
+
+test "a held buffer keeps its bytes until release, then is reused" {
+    let p = Presenter.new()
+    let a = Presenter.acquire(mut p, 8u64)
+    p.pool[a].bytes.set(0u64, 7u8)?
+    Presenter.commit_uploaded(mut p, a)
+    let held_id = Presenter.hold(mut p)
+    assert held_id == 1u64
+    let hash_held = fnv1a64(p.pool[a].bytes.view_of())
+    // The next frame must go to another buffer, leaving the held bytes alone.
+    let b = Presenter.acquire(mut p, 8u64)
+    assert b == 1u64
+    assert p.allocations == 2u64
+    p.pool[b].bytes.set(0u64, 9u8)?
+    Presenter.commit_uploaded(mut p, b)
+    assert p.pool[a].state is PoolState.InUse
+    assert fnv1a64(p.pool[a].bytes.view_of()) == hash_held
+    assert p.live_bytes == 16u64
+    assert p.peak_bytes == 16u64
+    // Release makes the buffer reusable; the next frame of the same size
+    // takes it back.
+    assert Presenter.release_held(mut p)
+    assert p.pool[a].state is PoolState.Free
+    assert p.live_bytes == 8u64
+    let c = Presenter.acquire(mut p, 8u64)
+    assert c == a
+    assert p.reuses == 1u64
+    assert p.allocations == 2u64
+}
+
+test "holding while holding releases the earlier buffer" {
+    let p = Presenter.new()
+    let a = Presenter.acquire(mut p, 8u64)
+    Presenter.commit_uploaded(mut p, a)
+    Presenter.hold(mut p)
+    let b = Presenter.acquire(mut p, 8u64)
+    Presenter.commit_uploaded(mut p, b)
+    assert p.pool[0u64].state is PoolState.InUse
+    // The second hold pins the new current buffer and releases the first.
+    Presenter.hold(mut p)
+    assert p.pool[0u64].state is PoolState.Free
+    assert p.held_idx == p.current_idx
+    assert p.live_bytes == 8u64
+    assert Presenter.release_held(mut p)
+    // b is the displayed frame: releasing it must not make it reusable.
+    assert p.pool[1u64].state is PoolState.InUse
+    assert p.live_bytes == 8u64
+    assert p.held_idx == POOL_NONE
+}
+
+test "releasing the displayed buffer keeps it in use" {
+    let p = Presenter.new()
+    let a = Presenter.acquire(mut p, 8u64)
+    Presenter.commit_uploaded(mut p, a)
+    Presenter.hold(mut p)
+    assert Presenter.release_held(mut p)
+    assert p.pool[0u64].state is PoolState.InUse
+    assert p.live_bytes == 8u64
+    assert p.held_idx == POOL_NONE
+    // It cannot be handed out while it is still displayed.
+    let b = Presenter.acquire(mut p, 8u64)
+    assert b == 1u64
+    assert p.allocations == 2u64
+}
+
+test "release with nothing held reports false" {
+    let p = Presenter.new()
+    assert !(Presenter.release_held(mut p))
+    let a = Presenter.acquire(mut p, 8u64)
+    Presenter.commit_uploaded(mut p, a)
+    assert !(Presenter.release_held(mut p))
+}
+
+test "live bytes follow the pool and peak bytes stay" {
+    let p = Presenter.new()
+    let a = Presenter.acquire(mut p, 800u64)
+    Presenter.commit_uploaded(mut p, a)
+    assert p.live_bytes == 800u64
+    assert p.peak_bytes == 800u64
+    Presenter.hold(mut p)
+    let b = Presenter.acquire(mut p, 1600u64)
+    Presenter.commit_uploaded(mut p, b)
+    assert p.live_bytes == 2400u64
+    assert p.peak_bytes == 2400u64
+    Presenter.release_held(mut p)
+    assert p.live_bytes == 1600u64
+    assert p.peak_bytes == 2400u64
+}
+
+test "a different size never reuses a wrong-sized buffer" {
+    let p = Presenter.new()
+    let a = Presenter.acquire(mut p, 16u64)
+    Presenter.commit_uploaded(mut p, a)
+    let b = Presenter.acquire(mut p, 32u64)
+    assert b == 1u64
+    assert p.allocations == 2u64
+    Presenter.commit_uploaded(mut p, b)
+    // Trim dropped the 16-byte free buffer, so a 24-byte frame cannot reuse
+    // anything and must allocate.
+    let d = Presenter.acquire(mut p, 24u64)
+    assert d == 1u64
+    assert p.allocations == 3u64
+    Presenter.commit_uploaded(mut p, d)
+    // And a 16-byte frame after a 24-byte frame allocates again rather than
+    // reusing the wrong size.
+    let e = Presenter.acquire(mut p, 16u64)
+    assert e == 1u64
+    assert p.allocations == 4u64
+    Presenter.commit_uploaded(mut p, e)
+    assert p.pool.len() == 1u64
+}
+
+test "trim keeps one free buffer of the current size and drops the rest" {
+    let p = Presenter.new()
+    let a = Presenter.acquire(mut p, 16u64)
+    Presenter.commit_uploaded(mut p, a)
+    let b = Presenter.acquire(mut p, 32u64)
+    Presenter.commit_uploaded(mut p, b)
+    // The 16-byte free buffer is dropped; the current frame's buffer stays
+    // reachable and pool_bytes counts only what remains.
+    assert p.pool.len() == 1u64
+    assert p.current_idx == 0u64
+    assert p.pool_bytes == 32u64
+    assert p.peak_pool_bytes == 48u64
+    // Repeated same-size frames keep exactly one free buffer and reuse it.
+    let c = Presenter.acquire(mut p, 32u64)
+    Presenter.commit_uploaded(mut p, c)
+    let d = Presenter.acquire(mut p, 32u64)
+    Presenter.commit_uploaded(mut p, d)
+    assert p.pool.len() == 2u64
+    assert p.reuses == 1u64
+    assert p.allocations == 3u64
+    assert p.pool_bytes == 64u64
+    assert p.peak_pool_bytes == 64u64
+    assert p.live_bytes == 32u64
+}
+
+test "trim never drops the displayed or a held buffer" {
+    let p = Presenter.new()
+    let a = Presenter.acquire(mut p, 800u64)
+    Presenter.commit_uploaded(mut p, a)
+    Presenter.hold(mut p)
+    let b = Presenter.acquire(mut p, 1600u64)
+    Presenter.commit_uploaded(mut p, b)
+    // Both buffers are in use, so nothing may be dropped even though the
+    // held one is of another size.
+    assert p.pool.len() == 2u64
+    assert p.held_idx == 0u64
+    assert p.current_idx == 1u64
+    assert p.live_bytes == 2400u64
+    assert p.pool_bytes == 2400u64
+    let hash = fnv1a64(p.pool[0u64].bytes.view_of())
+    Presenter.release_held(mut p)
+    // The released buffer still holds exactly the bytes it displayed.
+    assert fnv1a64(p.pool[0u64].bytes.view_of()) == hash
+    let c = Presenter.acquire(mut p, 2400u64)
+    Presenter.commit_uploaded(mut p, c)
+    // The 800- and 1600-byte buffers are trimmed away: only the current
+    // frame remains.
+    assert p.pool.len() == 1u64
+    assert p.current_idx == 0u64
+    assert p.live_bytes == 2400u64
+    assert p.pool_bytes == 2400u64
+}
+
+test "fnv1a64 matches the published vectors" {
+    let empty: Vec<u8> = Vec.new()
+    assert fnv1a64(empty.view_of()) == 14695981039346656037u64
+    let a: Vec<u8> = Vec.new()
+    a.push(97u8)
+    assert fnv1a64(a.view_of()) == 12638187200555641996u64
+    let three: Vec<u8> = Vec.new()
+    three.push(1u8)
+    three.push(2u8)
+    three.push(3u8)
+    assert fnv1a64(three.view_of()) == 15035938162879559083u64
+}
+
+test "alpha scaling refuses empty or oversized output before allocation" {
+    let src = engine.pattern()?
+    assert (try scale_frame(src, 0, 2)) is .Err(.Empty)
+    assert (try scale_frame(src, 2, 0)) is .Err(.Empty)
+    assert (try scale_frame(src, std.u64.MAX, 2)) is .Err(.TooLarge)
+}
+
+test "releasing after multiple uploads leaves just one spare buffer" {
+    let p = Presenter.new()
+    for i in 0..3u64 {
+        let idx = Presenter.acquire(mut p, 16u64)
+        Presenter.commit_uploaded(mut p, idx)
+        if i == 0 { Presenter.hold(mut p) }
+    }
+    assert p.pool.len() == 3u64
+    assert Presenter.release_held(mut p)
+    assert p.pool.len() == 2u64
+    assert p.live_bytes == 16u64
+    assert p.pool_bytes == 32u64
+    assert p.pool[p.current_idx].frame_id == 3u64
+}

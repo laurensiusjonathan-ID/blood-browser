@@ -1,4 +1,5 @@
-/// Desktop client: dumps the engine pattern as text or opens the probe window (E00-S3).
+/// Desktop client: dumps the engine pattern as text or opens a probe window
+/// (E00-S3, E00-S4).
 namespace browser.desktop
 
 /// Renders a frame as "WxH\nr0c0 r0c1\nr1c0 r1c1\n" from Frame.pixel alone.
@@ -22,8 +23,16 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError
         std.sys.Stdio.write_out(dump(f).view_of())?
         return 0
     }
-    if !a.is_empty() && !(a.len() == 1 && a[0] == "--window-probe") {
-        std.sys.Stdio.eprintln("usage: browser.desktop [--dump-pattern | --window-probe]")
+    // No arguments means the window probe, as on origin/main. --window-probe
+    // takes no options; --frame-probe takes only known options with valid
+    // numbers. Anything else is refused with usage.
+    let mode = ""
+    if a.is_empty() || (a.len() == 1 && a[0] == "--window-probe") {
+        mode = "window"
+    } else if !a.is_empty() && a[0] == "--frame-probe" && frame_options_valid(a) {
+        mode = "frame"
+    } else {
+        std.sys.Stdio.eprintln("usage: browser.desktop [--dump-pattern | --window-probe | --frame-probe [--width N] [--height N] [--ui-scale N]]")
         return 2
     }
     provide {
@@ -31,7 +40,12 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError
         std.sys.SystemEnv
         std.sys.SystemStdio
         std.sys.SystemProcess
+        std.os.Libc
     } {
-        run_window_probe()
+        if mode == "frame" {
+            run_frame_probe()
+        } else {
+            run_window_probe()
+        }
     }
 }

@@ -1,0 +1,560 @@
+/// The --frame-probe desktop mode: the S3 window plus the engine image area
+/// (E00-S4, E00-REQ-07/08/09).
+///
+/// The window shows the empty Address field and one image area filled by the
+/// presenter with the shared CPU frame. Stdin lines drive it, and only in
+/// this mode: `pixel x y rrggbbaa`, `sample alpha black|white`,
+/// `bad short|stride|huge`, `hold`, `replay`, `release`, `quit`. Each action prints one
+/// JSON event line on stdout with the frame id, the image area's device
+/// rectangle, the scale, upload and resize times and the pool counters.
+/// Nothing about pages or typed content is ever printed.
+namespace browser.desktop
+
+priv const PROBE_W_PT: f32 = 480.0
+priv const PROBE_H_PT: f32 = 360.0
+priv const GAP_PT: f32 = 12.0
+
+/// What the image area holds. The pattern is the scaled reference with the
+/// probe's pixel overrides; the alpha samples are the composited alpha frame.
+@derive(Eq, Copy) priv enum Content { Pattern, AlphaBlack, AlphaWhite }
+
+/// Nearest-neighbour upscale of an opaque frame: each output pixel takes the
+/// source pixel under its centre, so source x is `(2x + 1) / width`.
+priv fn scale_frame(src: engine.Frame, w: u64, h: u64) -> engine.Frame fails { engine.FrameError } {
+    if w == 0u64 || h == 0u64 { fail .Empty }
+    if w > engine.MAX_SIDE.to_u64() || h > engine.MAX_SIDE.to_u64() { fail .TooLarge }
+    let pixels: Vec<u8> = Vec.with_capacity<u8>(w * h * 4)
+    for y in 0..h {
+        let sy = (2u64 * y + 1u64) / h
+        for x in 0..w {
+            let sx = (2u64 * x + 1u64) / w
+            let at = sy * src.stride + sx * 4
+            pixels.push(src.pixels[at])
+            pixels.push(src.pixels[at + 1u64])
+            pixels.push(src.pixels[at + 2u64])
+            pixels.push(src.pixels[at + 3u64])
+        }
+    }
+    return engine.Frame.new(w.to_u32(), h.to_u32(), w * 4, move pixels)?
+}
+
+// ---------------------------------------------------------------------------
+// Events
+
+
+priv fn dev(v: f32, scale: f32) -> i64 {
+    (v * scale + 0.5).to_i64()
+}
+
+
+/// The image area's device rectangle as reported in every event.
+priv fn rect_json(s: ProbeState, w: ui.Scene<FpMsg>, page_id: ui.Id) -> str {
+    let r = w.rect_of(page_id) ?? ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+    return "[${dev(r.x, s.scale)},${dev(r.y, s.scale)},${dev(r.w, s.scale)},${dev(r.h, s.scale)}]"
+}
+
+priv fn counters_json(p: Presenter) -> str {
+    return "{\"copies\":${p.copies},\"live_bytes\":${p.live_bytes},\"peak_bytes\":${p.peak_bytes},\"pool_bytes\":${p.pool_bytes},\"peak_pool_bytes\":${p.peak_pool_bytes},\"allocations\":${p.allocations},\"reuses\":${p.reuses},\"buffers\":${p.pool.len()}}"
+}
+
+/// [frame_id, fnv1a64] of every buffer the consumer still holds.
+priv fn held_json(p: Presenter) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("[")
+    let first = true
+    for i in 0..p.pool.len() {
+        if p.pool[i].state is PoolState.InUse {
+            if !first { out.push_str(",") }
+            first = false
+            out.push_str("[${p.pool[i].frame_id},${fnv1a64(p.pool[i].bytes.view_of())}]")
+        }
+    }
+    out.push_str("]")
+    return out.into_str_lossy()
+}
+
+priv fn current_frame_json(p: Presenter) -> str {
+    if p.current_idx == POOL_NONE { return "\"frame_id\":0,\"frame_sha\":0" }
+    let id = p.pool[p.current_idx].frame_id
+    let sha = fnv1a64(p.pool[p.current_idx].bytes.view_of())
+    return "\"frame_id\":$id,\"frame_sha\":$sha"
+}
+
+priv struct FpEvent {
+    pub event: str
+    pub action: str
+    pub reason: str
+    pub rect: str
+    pub frame: str
+    pub counters: str
+    pub held: str
+    pub scale_milli: u64
+    pub titlebar_milli: u64
+    pub upload_us: u64
+    pub resize_us: u64
+    pub t_ms: u64
+}
+
+/// False when stdout did not take the event line; the caller then fails.
+priv fn emit_event(e: FpEvent) -> bool needs { std.sys.Stdio } {
+    return emit_line("{\"event\":\"${e.event}\",\"action\":\"${e.action}\",\"reason\":\"${e.reason}\",\"t_ms\":${e.t_ms},\"rect\":${e.rect},\"scale_milli\":${e.scale_milli},\"titlebar_milli\":${e.titlebar_milli},${e.frame},\"upload_us\":${e.upload_us},\"resize_us\":${e.resize_us},\"counters\":${e.counters},\"held\":${e.held}}")
+}
+
+// ---------------------------------------------------------------------------
+// Run loop
+
+priv const MAX_LINE_BYTES: u64 = 4096u64
+
+/// Whether descriptor 0 has input ready right now (libc poll, EINTR retried),
+/// the same shape as readable(fd, ms) in the compiler's dev cases.
+priv fn stdin_ready() -> bool needs { std.os.Libc } {
+    loop {
+        let rc: i32 = std.os.term_poll(0i32, std.os.POLLIN, 0i32)
+        if rc >= 0i32 { return rc > 0i32 }
+        if rc != -std.os.EINTR { return false }
+    }
+}
+
+/// First index of `b` in `v`, or std.u64.MAX.
+priv fn index_of_byte(v: Vec<u8>, b: u8) -> u64 {
+    for i in 0..v.len() {
+        if v[i] == b { return i }
+    }
+    return std.u64.MAX
+}
+
+priv fn parse_args() -> (u64, u64, u64) needs { std.sys.Env } {
+    let args = std.os.args()
+    let w: u64 = PROBE_W_PT.to_u64()
+    let h: u64 = PROBE_H_PT.to_u64()
+    let ui_scale_milli: u64 = 0u64
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--width" && i + 1u64 < args.len() {
+            w = std.num.parse_u64(args[i + 1u64]) ?? PROBE_W_PT.to_u64()
+            i += 2u64
+        } else if a == "--height" && i + 1u64 < args.len() {
+            h = std.num.parse_u64(args[i + 1u64]) ?? PROBE_H_PT.to_u64()
+            i += 2u64
+        } else if a == "--ui-scale" && i + 1u64 < args.len() {
+            ui_scale_milli = std.num.parse_u64(args[i + 1u64]) ?? 0u64
+            i += 2u64
+        } else {
+            i += 1u64
+        }
+    }
+    return (w, h, ui_scale_milli)
+}
+
+/// The image area in points, floored so pt * scale stays on whole device
+/// pixels at scale 1 and 2.
+priv fn page_pt(vw_pt: f32, vh_pt: f32, titlebar_pt: f32) -> (f32, f32) {
+    let w_pt = if vw_pt - PAD_PT * 2.0 > 1.0 { (vw_pt - PAD_PT * 2.0).to_u64().to_f32() } else { 1.0 }
+    let reserved = PAD_PT * 2.0 + titlebar_pt + FIELD_H_PT + GAP_PT
+    let h_pt = if vh_pt - reserved > 1.0 { (vh_pt - reserved).to_u64().to_f32() } else { 1.0 }
+    return (w_pt, h_pt)
+}
+
+priv fn page_px(page_w_pt: f32, page_h_pt: f32, scale: f32) -> (u64, u64) {
+    let w = dev(page_w_pt, scale).to_u64()
+    let h = dev(page_h_pt, scale).to_u64()
+    return (w, h)
+}
+
+/// Builds the frame for the current content and hands it to the presenter.
+/// Returns the upload time in microseconds.
+priv fn present_content(mut p: Presenter, mut sh: ui.Window, s: ProbeState, w: u64, h: u64) -> u64 needs { ui.WindowHost, std.sys.Stdio } {
+    let f = make_frame(s, w, h) catch {
+        engine.FrameError.Empty | engine.FrameError.TooLarge
+        | engine.FrameError.BadStride | engine.FrameError.ShortBuffer => {
+            p.reason = .TooLarge
+            std.sys.Stdio.eprintln("desktop: frame_rejected:too_large")
+            return 0u64
+        }
+    }
+    let t0 = std.perf.now_ns()
+    let r = Presenter.present(mut p, mut sh, f)
+    let t1 = std.perf.now_ns()
+    if r is PresentResult.Rejected {
+        std.sys.Stdio.eprintln("desktop: frame_rejected:${reason_str(p.reason)}")
+    }
+    return (t1 - t0) / 1000u64
+}
+
+/// Presents a deliberately broken frame; always reports the rejection.
+priv fn present_bad(mut p: Presenter, mut sh: ui.Window, kind: BadKind) -> u64 needs { ui.WindowHost, std.sys.Stdio } {
+    let f = bad_frame(kind) catch {
+        engine.FrameError.Empty | engine.FrameError.TooLarge
+        | engine.FrameError.BadStride | engine.FrameError.ShortBuffer => {
+            std.sys.Stdio.eprintln("desktop: frame_probe_internal_error")
+            return 0u64
+        }
+    }
+    let t0 = std.perf.now_ns()
+    let r = Presenter.present(mut p, mut sh, f)
+    let t1 = std.perf.now_ns()
+    if r is PresentResult.Rejected {
+        std.sys.Stdio.eprintln("desktop: frame_rejected:${reason_str(p.reason)}")
+    }
+    return (t1 - t0) / 1000u64
+}
+
+pub fn run_frame_probe() -> u8 needs { ui.WindowHost, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc } {
+    let (init_w, init_h, ui_scale_arg) = parse_args()
+    let output_ok = true
+    // A display or reader that goes away during a write must end in an error, not in a silent kill.
+    std.sys.Process.ignore_sigpipe()
+    let start_ns = std.perf.now_ns()
+
+    let sh = ui.Window.open(init_w.to_f32(), init_h.to_f32(), "Blood Browser", .Dark, ui.SurfaceMode.Standard {})
+    if !sh.is_open() {
+        std.sys.Stdio.eprintln("desktop: window_unavailable")
+        return 2u8
+    }
+    if ui_scale_arg > 0u64 {
+        let _ = sh.set_ui_scale(ui_scale_arg)
+    }
+    let (_, _, scale) = effective_display_scale(sh)
+    // On macOS the backing size is available immediately; Linux wgpu windows
+    // report nothing here, so vw_pt/vh_pt come from the native resize events.
+    let px = sh.pixel_size()
+    let vw_pt = if px.w > 0 { px.w.to_f32() / scale } else { init_w.to_f32() }
+    let vh_pt = if px.h > 0 { px.h.to_f32() / scale } else { init_h.to_f32() }
+
+    let titlebar_pt = sh.titlebar_insets().top
+    let (page_w_pt, page_h_pt) = page_pt(vw_pt, vh_pt, titlebar_pt)
+    let s = ProbeState {
+        titlebar_pt: titlebar_pt
+        page_w_pt: page_w_pt
+        page_h_pt: page_h_pt
+        scale: scale
+    }
+    let p = Presenter.new()
+    let w = ui.Scene.open<FpMsg>(64u64, vw_pt, vh_pt)
+    let text_sys = ui.OutlineText { advance: 8.5 }
+    let field_id = ui.key("root").child("url")
+    let page_id = ui.key("root").child("page")
+
+    // The initial content frame goes through the presenter before the first
+    // UI step, so the very first fp_draw already shows it.
+    let (pw, ph) = page_px(s.page_w_pt, s.page_h_pt, s.scale)
+    let first_upload = present_content(mut p, mut sh, s, pw, ph)
+    if !(p.reason is RejectReason.None) {
+        sh.close()
+        return 1u8
+    }
+    s.img = p.img
+    let kind0 = w.step_with(s, mut sh, text_sys, fp_draw)
+    if !(kind0 is ui.engine.FrameKind.Idle) {
+        let _ = sh.present(mut w, kind0, w.wants_frame())
+    }
+    w.input_with(mut s, ui.Input.Focus { id: field_id }, fp_draw, fp_on)
+    let kind1 = w.step_with(s, mut sh, text_sys, fp_draw)
+    if !(kind1 is ui.engine.FrameKind.Idle) {
+        let _ = sh.present(mut w, kind1, w.wants_frame())
+    }
+
+    let cap_ui_scale = if sh.has_cap(ui.CAP_UI_SCALE) { "true" } else { "false" }
+    output_ok = output_ok && emit_event(FpEvent {
+        event: "open"
+        action: "open"
+        reason: ""
+        rect: rect_json(s, w, page_id)
+        frame: current_frame_json(p)
+        counters: counters_json(p)
+        held: held_json(p)
+        scale_milli: to_milli(s.scale)
+        titlebar_milli: to_milli(s.titlebar_pt)
+        upload_us: first_upload
+        resize_us: 0u64
+        t_ms: elapsed_ms(std.perf.now_ns(), start_ns)
+    })
+    std.sys.Stdio.eprintln("desktop: frame_probe_open cap_ui_scale=$cap_ui_scale")
+
+    // Stdin is read only when it is readable right now; between commands the
+    // loop pumps window events, so resizes redraw and a close click lands
+    // without any command (E00-S4 review). Bytes that arrive together are
+    // buffered, so a second line on one read is handled without waiting.
+    let stdin_fd = std.os.from_raw(0i32)
+    let ev: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(
+        16u64,
+        ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 },
+    )
+    let resize_us = 0u64
+    let pending: Vec<u8> = Vec.new()
+    let chunk: buf<u8> = std.buf.filled<u8>(MAX_LINE_BYTES, 0u8)
+    let had_display = sh.window_display().is_some()
+    let close_reason = "closed"
+    let input_ok = true
+    let eof = false
+    let running = true
+    while running && output_ok {
+        // One command per iteration when a line is buffered or stdin is
+        // readable right now; otherwise pump the window for 16 ms.
+        let had_line = index_of_byte(pending, 10u8) != std.u64.MAX
+        if !had_line && !eof && stdin_ready() {
+            let n = 0u64
+            {
+                let dst: [u8] = std.buf.slice_u8_mut(mut chunk, 0u64, MAX_LINE_BYTES)
+                n = std.os.read(stdin_fd, mut dst) catch {
+                    std.os.Errno { .. } => {
+                        std.sys.Stdio.eprintln("desktop: stdin_read_failed")
+                        input_ok = false
+                        running = false
+                        0u64
+                    }
+                }
+                for i in 0..n { pending.push(dst[i]) }
+            }
+            if n == 0u64 && running {
+                eof = true
+                if !pending.is_empty() { pending.push(10u8) }
+            }
+            let newline = index_of_byte(pending, 10u8)
+            if running && pending.len() > MAX_LINE_BYTES && newline > MAX_LINE_BYTES {
+                std.sys.Stdio.eprintln("desktop: stdin_line_too_long")
+                input_ok = false
+                running = false
+            }
+            had_line = index_of_byte(pending, 10u8) != std.u64.MAX
+        }
+
+        let n = {
+            let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev, 0u64, 16u64)
+            sh.poll_window(if had_line { 0u64 } else { 16u64 }, mut into, mut w, text_sys)
+        }
+        let resized = false
+        for i in 0..n {
+            let cur = ev.get(i)
+            if cur.kind == ui.engine.EV_QUIT {
+                running = false
+                break
+            }
+            if cur.kind == ui.engine.EV_RESIZE {
+                let rw = cur.a.to_f32() / 16.0
+                let rh = cur.b.to_f32() / 16.0
+                let (_, _, next_scale) = effective_display_scale(sh)
+                let inset = sh.titlebar_insets().top
+                // Moving between displays can change only the backing scale.
+                if rw > 0.0 && rh > 0.0 && (rw != vw_pt || rh != vh_pt || next_scale != s.scale || inset != s.titlebar_pt) {
+                    vw_pt = rw
+                    vh_pt = rh
+                    s.scale = next_scale
+                    s.titlebar_pt = inset
+                    resized = true
+                }
+            }
+            if !sh.route_event_with(cur, mut w, mut s, fp_draw, fp_on) {
+                running = false
+                break
+            }
+        }
+        if !running { break }
+        let resize_start = std.perf.now_ns()
+        let resize_upload = 0u64
+        if resized {
+            let (w_pt, h_pt) = page_pt(vw_pt, vh_pt, s.titlebar_pt)
+            let (npw, nph) = page_px(w_pt, h_pt, s.scale)
+            resize_upload = present_content(mut p, mut sh, s, npw, nph)
+            if !(p.reason is RejectReason.None) {
+                input_ok = false
+                break
+            }
+            s.page_w_pt = w_pt
+            s.page_h_pt = h_pt
+            s.img = p.img
+            w.invalidate()
+        }
+        let kind = w.step_with(s, mut sh, text_sys, fp_draw)
+        if !(kind is ui.engine.FrameKind.Idle) {
+            let _ = sh.present(mut w, kind, w.wants_frame())
+        }
+        if resized {
+            resize_us = (std.perf.now_ns() - resize_start) / 1000u64
+            output_ok = emit_event(FpEvent {
+                event: "present"
+                action: "resize"
+                reason: ""
+                rect: rect_json(s, w, page_id)
+                frame: current_frame_json(p)
+                counters: counters_json(p)
+                held: held_json(p)
+                scale_milli: to_milli(s.scale)
+                titlebar_milli: to_milli(s.titlebar_pt)
+                upload_us: resize_upload
+                resize_us: resize_us
+                t_ms: elapsed_ms(std.perf.now_ns(), start_ns)
+            })
+            if !output_ok { break }
+        }
+        if !had_line {
+            if eof {
+                break
+            }
+            continue
+        }
+
+        // Extract the first buffered line; later lines stay buffered.
+        let nl = index_of_byte(pending, 10u8)
+        let line_bytes: Vec<u8> = Vec.zeroed_u8(nl)
+        line_bytes.copy_from_slice(0u64, pending.view_of(), 0u64, nl)
+        pending.consume(nl + 1u64)
+        let line = line_bytes.into_str() catch {
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("desktop: stdin_not_utf8")
+                input_ok = false
+                running = false
+                ""
+            }
+        }
+        if !running { break }
+
+        let cmd = parse_command(line)
+        if cmd is Command.Quit {
+            running = false
+        }
+
+        let action = ""
+        let event = ""
+        let reason = ""
+        let upload_us = 0u64
+        if cmd is Command.BadCommand {
+            std.sys.Stdio.eprintln("desktop: bad_command")
+        }
+        let emit = running && !(cmd is Command.Ignore) && !(cmd is Command.BadCommand) && !(cmd is Command.Quit)
+        if emit {
+            match cmd {
+                .Pixel { x: px_x, y: px_y, color: px_color } => {
+                    let (cpw, cph) = page_px(s.page_w_pt, s.page_h_pt, s.scale)
+                    if px_x >= cpw || px_y >= cph {
+                        std.sys.Stdio.eprintln("desktop: bad_command")
+                        continue
+                    }
+                    let prev = s.content
+                    s.content = .Pattern
+                    s.overrides.push(Override { x: px_x.to_u32(), y: px_y.to_u32(), color: px_color })
+                    upload_us = present_content(mut p, mut sh, s, cpw, cph)
+                    action = "pixel"
+                    if !(p.reason is RejectReason.None) {
+                        s.content = prev
+                        let _undone = s.overrides.pop() catch {
+                            std.NotFound { .. } => Override { x: 0u32, y: 0u32, color: 0u32 }
+                        }
+                    }
+                }
+                .SampleBlack | .SampleWhite => {
+                    let prev = s.content
+                    s.content = if cmd is Command.SampleBlack { Content.AlphaBlack } else { Content.AlphaWhite }
+                    let (cpw, cph) = page_px(s.page_w_pt, s.page_h_pt, s.scale)
+                    upload_us = present_content(mut p, mut sh, s, cpw, cph)
+                    action = "sample"
+                    if !(p.reason is RejectReason.None) { s.content = prev }
+                }
+                .Replay => {
+                    // Read the pinned bytes again so the screen can disprove a stale hash.
+                    let (cw, ch) = page_px(s.page_w_pt, s.page_h_pt, s.scale)
+                    if p.held_idx == POOL_NONE || p.pool[p.held_idx].bytes.len() != cw * ch * 4 {
+                        std.sys.Stdio.eprintln("desktop: bad_command")
+                        continue
+                    }
+                    let frame = engine.Frame {
+                        width: cw.to_u32()
+                        height: ch.to_u32()
+                        stride: cw * 4
+                        pixels: p.pool[p.held_idx].bytes.clone()
+                    }
+                    let t0 = std.perf.now_ns()
+                    let _ = Presenter.present(mut p, mut sh, frame)
+                    upload_us = (std.perf.now_ns() - t0) / 1000u64
+                    action = "replay"
+                }
+                .BadShort => {
+                    upload_us = present_bad(mut p, mut sh, .Short)
+                    action = "bad"
+                }
+                .BadStride => {
+                    upload_us = present_bad(mut p, mut sh, .Stride)
+                    action = "bad"
+                }
+                .BadHuge => {
+                    upload_us = present_bad(mut p, mut sh, .Huge)
+                    action = "bad"
+                }
+                .BadNotOpaque => {
+                    upload_us = present_bad(mut p, mut sh, .NotOpaque)
+                    action = "bad"
+                }
+                .Hold => {
+                    let _ = Presenter.hold(mut p)
+                    action = "hold"
+                    event = "held"
+                }
+                .Release => {
+                    let _ = Presenter.release_held(mut p)
+                    action = "release"
+                    event = "released"
+                }
+                .BadCommand => {}
+                .Quit => {}
+                .Ignore => {}
+            }
+            if event == "" {
+                event = if p.reason is RejectReason.None { "present" } else { "rejected" }
+                if event == "rejected" { reason = reason_str(p.reason) }
+            }
+            // replace_image hands back a fresh slot id, so bind it and redraw
+            // before the event reports the frame as shown.
+            if event == "present" {
+                s.img = p.img
+                w.invalidate()
+                let kind = w.step_with(s, mut sh, text_sys, fp_draw)
+                if !(kind is ui.engine.FrameKind.Idle) {
+                    let _ = sh.present(mut w, kind, w.wants_frame())
+                }
+            }
+            output_ok = output_ok && emit_event(FpEvent {
+                event: event
+                action: action
+                reason: reason
+                rect: rect_json(s, w, page_id)
+                frame: current_frame_json(p)
+                counters: counters_json(p)
+                held: held_json(p)
+                scale_milli: to_milli(s.scale)
+                titlebar_milli: to_milli(s.titlebar_pt)
+                upload_us: upload_us
+                resize_us: resize_us
+                t_ms: elapsed_ms(std.perf.now_ns(), start_ns)
+            })
+        }
+    }
+    let _ = std.os.into_raw(stdin_fd)
+    // A dead shell can end the loop through EV_QUIT or through a dead
+    // route; the display state decides, as in window.blood.
+    let lost_display = std.os.linux() && had_display && sh.window_display().is_none()
+    if lost_display {
+        close_reason = "display_lost"
+    }
+    sh.close()
+    output_ok = output_ok && emit_event(FpEvent {
+        event: "close"
+        action: "quit"
+        reason: close_reason.clone()
+        rect: "[0,0,0,0]"
+        frame: current_frame_json(p)
+        counters: counters_json(p)
+        held: held_json(p)
+        scale_milli: to_milli(s.scale)
+        titlebar_milli: to_milli(s.titlebar_pt)
+        upload_us: 0u64
+        resize_us: 0u64
+        t_ms: elapsed_ms(std.perf.now_ns(), start_ns)
+    })
+    if lost_display {
+        std.sys.Stdio.eprintln("desktop: display_lost")
+        return 1u8
+    }
+    if !input_ok { return 1u8 }
+    if output_ok { 0u8 } else { 1u8 }
+}

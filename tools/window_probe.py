@@ -101,11 +101,11 @@ def processes_with_mark(mark, proc=Path("/proc")):
 class App:
     """The browser.desktop probe process with line-buffered capture."""
 
-    def __init__(self, argv, env, stdout=subprocess.PIPE):
+    def __init__(self, argv, env, stdout=subprocess.PIPE, stdin=None):
         # Inherited by every child, also by one that leaves the group and closes its output.
         self.mark = f"{RUN_MARK}={uuid.uuid4().hex}"
         self.proc = subprocess.Popen(
-            argv, stdout=stdout, stderr=subprocess.PIPE, text=True, bufsize=1,
+            argv, stdin=stdin, stdout=stdout, stderr=subprocess.PIPE, text=True, bufsize=1,
             env={**env, RUN_MARK: self.mark.split("=")[1]}, start_new_session=True,
         )
         self.lines = []
@@ -328,6 +328,38 @@ def out_events(lines):
     return evs
 
 
+def linux_no_args_opens(conn):
+    """No arguments must open the window probe, exactly like --window-probe."""
+    import x11
+
+    case = {"id": "no_args_opens", "requirement": "E00-REQ-05",
+            "expected": "browser.desktop with no arguments opens the window, closes "
+                        "on WM_DELETE_WINDOW and exits 0 with no process left",
+            "outcome": "failed"}
+    try:
+        env = {**common.child_env(), "DISPLAY": os.environ["DISPLAY"]}
+        if os.environ.get("XAUTHORITY"):
+            env["XAUTHORITY"] = os.environ["XAUTHORITY"]
+        app = App([str(BIN_PATH)], env)
+        try:
+            app.wait_event("open")
+            wid = x11.wait_for_window(app.proc.pid)
+            conn.move_window(wid, 0, 0)
+            time.sleep(0.2)
+            conn.send_wm_delete(wid)
+            rc = app.wait_exit()
+            closed = [e for e in out_events(app.lines) if e["event"] == "close"]
+            left = processes_in_group(app.proc.pid)
+            case["observed"] = {"exit_rc": rc, "close": closed, "processes_left_in_group": left}
+            if rc == 0 and len(closed) == 1 and closed[0].get("reason") == "closed" and not left:
+                case["outcome"] = "passed"
+        finally:
+            app.kill()
+    except Exception as e:  # noqa: BLE001
+        case["observed"] = {"error": str(e)}
+    return case
+
+
 def linux_no_display(name, env_overrides, display_present):
     """REQ-06: no usable display must exit 2 with the short message, no child."""
     env = {k: v for k, v in common.child_env().items() if k not in ("DISPLAY", "WAYLAND_DISPLAY")}
@@ -454,6 +486,7 @@ def run_linux(out_dir, screens_dir):
             events.extend({"run": tag, **e} for e in evs)
         cases.append(typed_characters_differ(cases, glyphs))
         cases.append(extra_argument())
+        cases.append(linux_no_args_opens(x))
         cases.append(linux_stdout_broken("stdout_full", os.open("/dev/full", os.O_WRONLY)))
         cases.append(linux_stdout_broken("stdout_reader_gone", pipe_without_reader()))
         cases.append(linux_no_display("display_unset", {}, display_present=False))
@@ -673,6 +706,14 @@ def exit_code(cases):
     return 0 if required <= passed else 3
 
 
+def clear_window_screens(screens_dir):
+    """Stale window screenshots go; frame_* ones belong to the frame probe."""
+    for path in screens_dir.glob("*.png"):
+        if path.name.startswith("frame_"):
+            continue
+        path.unlink()
+
+
 def main(argv=None):
     common.exit_on_signals()
     parser = argparse.ArgumentParser(prog="window_probe.py", description=__doc__)
@@ -685,8 +726,7 @@ def main(argv=None):
     screens_dir.mkdir(parents=True, exist_ok=True)
 
     (out_dir / "window.json").unlink(missing_ok=True)
-    for path in screens_dir.glob("*.png"):
-        path.unlink()
+    clear_window_screens(screens_dir)
     # After the cleanup, so that a failing xvfb-run leaves no old evidence.
     if os_key == "linux" and os.environ.get(XVFB_GUARD) != "1":
         return reexec_under_xvfb(argv if argv is not None else sys.argv[1:])
