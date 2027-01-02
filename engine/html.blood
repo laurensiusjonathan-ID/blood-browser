@@ -151,26 +151,23 @@ priv fn attribute_value(s: str, mut i: u64) -> str {
 
 /// Consume the remainder of a tag. Every iteration consumes at least one
 /// byte, even for a stray slash or '='. A slash in an unquoted value is data.
-priv fn tag_tail(s: str, mut i: u64, mut attrs: Map<str, str>) -> bool {
+priv fn tag_tail(s: str, mut i: u64, mut attrs: Map<str, str>) {
     while i < s.len() {
         i = skip_space(s, i)
         if i == s.len() { break }
         let c = s.byte(i)
         i += 1
-        if c == GT { return false }
-        if c == SLASH {
-            if i < s.len() && s.byte(i) == GT {
-                i += 1
-                return true
-            }
-            continue
-        }
+        if c == GT { return }
+        if c == SLASH { continue }
         let start = i - 1
         while i < s.len() && !tag_separator(s.byte(i)) && s.byte(i) != EQUALS { i += 1 }
-        let key = std.text.ascii_lower_str(s[start..i].clone())
+        let end = i
         i = skip_space(s, i)
         let value = attribute_value(s, mut i)
+        // Bound collision chains even for attacker-chosen keys. Consume
+        // the entire value before skipping the attribute, including quotes.
+        if attrs.len() >= 256 { continue }
+        let key = std.text.ascii_lower_str(s[start..end].clone())
         if !attrs.contains(key) { attrs.insert(move key, move value) }
     }
-    false
 }

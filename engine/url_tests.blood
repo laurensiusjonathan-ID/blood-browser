@@ -32,3 +32,10 @@ test "schemes and authorities are data" {
     assert resolve("d/i", "A+1.-:x") == "A+1.-:x"
     assert resolve("d/i", " //host/a ") == "//host/a"
 }
+
+test "local base escapes delimiters exactly once without rewriting references" {
+    assert resolve("q?a#b", "#x") == "q%3Fa%23b#x"
+    assert resolve("a%2F/b?c/d#e", "?new#x") == "a%252F/b%3Fc/d%23e?new#x"
+    assert resolve("é%/#/x", "./a%20b?x#z") == "é%25/%23/a%20b?x#z"
+    assert resolve("a?/b#/x", "../y") == "a%3F/y"
+}

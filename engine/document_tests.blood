@@ -214,9 +214,11 @@ test "one MiB single tag with many distinct and duplicate attributes" {
     while buf.len() + 1 < MAX_DOCUMENT_BYTES { buf.push_byte(32) }
     buf.push_str(">")
     let d = parse_document(buf.view_of())?
-    assert d.nodes[3].attrs.len() == 80001
+    assert d.nodes[3].attrs.len() == 256
     assert d.nodes[3].attrs.get_cloned("a").unwrap_or("") == "first"
-    assert d.nodes[3].attrs.get_cloned("k79999").unwrap_or("") == "v"
+    assert d.nodes[3].attrs.get_cloned("k254").unwrap_or("") == "v"
+    assert !d.nodes[3].attrs.contains("k255")
+    assert !d.nodes[3].attrs.contains("k79999")
 }
 
 test "one MiB with 255 open elements and unmatched end tags" {

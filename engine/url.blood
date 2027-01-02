@@ -27,8 +27,24 @@ priv fn clean_path(path: str) -> str {
     std.text.join(parts, "/")
 }
 
+priv fn escaped_base(name: str) -> str {
+    let out = ""
+    let start = 0u64
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if c != 37 && c != 63 && c != 35 { continue }
+        out.push(name[start..i])
+        out.push(if c == 37 { "%25" } else if c == 63 { "%3F" } else { "%23" })
+        start = i + 1
+    }
+    out.push(name[start..name.len()])
+    out
+}
+
 /// Resolves against /base_name, returning a directory-relative report value.
-/// Schemes and network-path references stay opaque.
+/// Schemes and network-path references stay opaque. A file consumer must
+/// split off query and fragment, percent-decode the path once, then validate
+/// the decoded name against the directory policy before opening it.
 pub fn resolve(base_name: str, reference: str) -> str {
     let start = 0u64
     let end = reference.len()
@@ -38,7 +54,7 @@ pub fn resolve(base_name: str, reference: str) -> str {
     if s.starts_with("//") || has_scheme(s) { return s }
     let cut = 0u64
     while cut < s.len() && s.byte(cut) != 63 && s.byte(cut) != 35 { cut += 1 }
-    if cut == 0 { return "${base_name}${s}" }
+    if cut == 0 { return "${escaped_base(base_name)}${s}" }
 
     let path = ""
     if s.starts_with("/") {
@@ -46,7 +62,7 @@ pub fn resolve(base_name: str, reference: str) -> str {
     } else {
         let dir = base_name.len()
         while dir > 0 && base_name.byte(dir - 1) != 47 { dir -= 1 }
-        path.push(base_name[0..dir])
+        path.push(escaped_base(base_name[0..dir]))
         path.push(s[0..cut])
     }
     let result = clean_path(path)

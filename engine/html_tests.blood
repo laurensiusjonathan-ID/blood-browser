@@ -15,7 +15,7 @@ test "mixed case names, both quotes, empty, duplicate and unquoted attributes" {
     assert d.nodes[3].attrs.get_cloned("x").unwrap_or("") == "a/b"
     assert d.nodes[3].attrs.get_cloned("checked").unwrap_or("missing") == ""
     assert d.nodes[3].attrs.get_cloned("empty").unwrap_or("missing") == ""
-    assert d.nodes[4].parent == d.body
+    assert d.nodes[4].parent == 3
 }
 
 test "void elements do not nest" {
@@ -44,4 +44,24 @@ test "malformed tags and EOF always advance" {
     let d = parse_document(std.bytes.of_str("<a / / = =x z='unterminated"))?
     assert d.nodes[3].name == "a"
     assert d.nodes[3].end == d.nodes.len()
+}
+
+test "attribute budget is per element and excess values still consume quoted delimiters" {
+    let source = "<p"
+    for i in 0..256u64 { source.push(" k$i=v") }
+    source.push(" extra='>hidden' k0=bad>visible</p><i keep>")
+    let d = parse_document(source)?
+    assert d.nodes[3].attrs.len() == 256
+    assert d.nodes[3].attrs.contains("k255")
+    assert !d.nodes[3].attrs.contains("extra")
+    assert d.nodes[4].text == "visible"
+    assert d.nodes[5].attrs.contains("keep")
+}
+
+test "nonvoid slash preserves link children and raw text" {
+    let d = parse_document("<a href=z />lab</a><script />ignored</script><br/>end")?
+    let c = content(d, "source")
+    assert c.items.len() == 2
+    assert c.items[0].kind is .Link && c.items[0].text == "lab"
+    assert c.items[1].text == "end"
 }

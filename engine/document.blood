@@ -125,7 +125,7 @@ priv fn start_element(mut tree: Tree, s: str, mut i: u64, move name: str) fails 
     if name == "html" || (name == "head" && tree.body == 0) || name == "body" {
         if name == "body" { begin_body(mut tree) }
         let at = if name == "html" { 0u64 } else if name == "head" { 1u64 } else { tree.body }
-        let _ = tag_tail(s, mut i, mut tree.nodes[at].attrs)
+        tag_tail(s, mut i, mut tree.nodes[at].attrs)
         return
     }
     if !in_head(name) { begin_body(mut tree) }
@@ -136,7 +136,8 @@ priv fn start_element(mut tree: Tree, s: str, mut i: u64, move name: str) fails 
     let depth = tree.nodes[tree.top].depth + 1
     let at = tree.nodes.len()
     let node = new_node(move name, tree.top, depth, at + 1)
-    let closed = tag_tail(s, mut i, mut node.attrs) || is_void(node.name)
+    tag_tail(s, mut i, mut node.attrs)
+    let closed = is_void(node.name)
     let raw = raw_text(node.name)
     let special = raw || node.name == "title" || node.name == "textarea"
     tree.nodes.push(move node)
@@ -152,7 +153,7 @@ priv fn start_element(mut tree: Tree, s: str, mut i: u64, move name: str) fails 
         if i < s.len() {
             i += 2 + tree.nodes[at].name.len()
             let ignored = Map.new<str, str>()
-            let _ = tag_tail(s, mut i, mut ignored)
+            tag_tail(s, mut i, mut ignored)
         }
     }
 }
@@ -178,7 +179,7 @@ pub fn parse_document(bytes: [u8]) -> Document fails { DocumentError } {
             i = end + 2
             let name = tag_name(s, mut i)
             let ignored = Map.new<str, str>()
-            let _ = tag_tail(s, mut i, mut ignored)
+            tag_tail(s, mut i, mut ignored)
             if name == "head" && tree.body == 0 {
                 begin_body(mut tree)
             } else if tree.body != 0 && (name == "body" || name == "html") {
