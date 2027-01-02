@@ -42,7 +42,7 @@ jobs:
       - name: Install strace and GNU time (Linux)
         if: matrix.os == 'linux'
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends strace time
-      - name: Verify the workspace (check, lint, test, depgraph, pattern, png)
+      - name: Verify the workspace (check, lint, test, depgraph, pattern, png, ipc, sandbox)
         run: python3 tools/verify.py --out out/${{ matrix.os }}
       - name: Run all unit tests
         run: python3 -m unittest discover -s tests -v
