@@ -124,7 +124,8 @@ class PatternTestCase(unittest.TestCase):
             self.assertEqual(status, 1)
             self.assertEqual([line.rsplit(" ", 1)[0] for line in stdout.splitlines()], ["FAIL one", "FAIL two", "ok three"])
             self.assertIn("KeyError", stderr)
-            self.assertEqual(list(Path(d).iterdir()), [])
+            self.assertEqual([p.name for p in Path(d).iterdir()], ["verify.json"])
+            self.assertIn('"outcome": "failed"', (Path(d) / "verify.json").read_text())
 
     def test_empty_output_is_rejected(self):
         problems = pattern.compare("", self.reference)

@@ -177,6 +177,68 @@ class FailureTests(unittest.TestCase):
             self.assertEqual([c["outcome"] for c in report["cases"]], ["failed", "passed"])
 
 
+class MacLikeError(Exception):
+    def __init__(self, errclass, detail):
+        super().__init__(f"{errclass}: {detail}")
+        self.errclass = errclass
+        self.detail = detail
+
+
+class FailedCaseTests(unittest.TestCase):
+    """A failed case names the helper and why it failed, without leaking text."""
+
+    def test_helper_error_names_class_and_detail(self):
+        observed = platforms.failed_case(
+            "t", MacLikeError("capture_failed", "could not create image from rect"))["observed"]
+        self.assertEqual(observed["error"], "MacLikeError")
+        self.assertEqual(observed["error_class"], "capture_failed")
+        self.assertEqual(observed["error_detail"], "could not create image from rect")
+
+    def test_paths_in_the_detail_are_replaced(self):
+        error = MacLikeError("window_bounds", "unparsable output: /Users/agent/private/shot.png")
+        detail = platforms.failed_case("t", error)["observed"]["error_detail"]
+        self.assertIn("<path>", detail)
+        self.assertNotIn("/Users", detail)
+        self.assertNotIn("agent", detail)
+
+    def test_long_or_multiline_detail_is_one_line_of_at_most_120(self):
+        long = platforms.failed_case("t", MacLikeError("capture_failed", "y" * 300))["observed"]["error_detail"]
+        multiline = platforms.failed_case(
+            "t", MacLikeError("capture_failed", "/tmp/one/" + "b" * 200 + "\nsecond line"))["observed"]["error_detail"]
+        self.assertEqual(long, "y" * 120)
+        self.assertEqual(multiline, "<path>")
+        self.assertNotIn("\n", long + multiline)
+
+    def test_empty_detail_leaves_the_key_out(self):
+        observed = platforms.failed_case("t", MacLikeError("capture_failed", "  \n "))["observed"]
+        self.assertEqual(observed, {"error": "MacLikeError", "error_class": "capture_failed"})
+
+    def test_plain_value_error_has_only_error(self):
+        observed = platforms.failed_case("t", ValueError("boom"))["observed"]
+        self.assertEqual(observed, {"error": "ValueError"})
+
+    def test_failure_line_prints_name_and_class_never_the_detail(self):
+        def broken():
+            raise MacLikeError("capture_failed", "could not create image from rect")
+
+        def driver(*args):
+            cases, events = [], []
+            platforms.run_plan(cases, events, "scale1", broken)
+            return cases, events
+
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {probe.XVFB_GUARD: "1"}), \
+                patch.object(probe.common, "os_key", return_value="linux"), \
+                patch.object(probe.common, "exit_on_signals"), patch.object(probe.window_probe, "build_app"), \
+                patch.object(platforms, "linux_run", driver), contextlib.redirect_stderr(io.StringIO()) as err, \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            path = Path(tmp) / "result.json"
+            self.assertEqual(probe.main(["--out", str(path)]), 1)
+            detail_in_report = json.loads(path.read_text())["cases"][0]["observed"]["error_detail"]
+        self.assertIn("FAIL scale1 MacLikeError capture_failed", err.getvalue())
+        self.assertNotIn("could not create image from rect", err.getvalue() + out.getvalue())
+        self.assertEqual(detail_in_report, "could not create image from rect")
+
+
 class FakeWatchConn:
     tolerance = 0
     ui_scale = 1

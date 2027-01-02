@@ -1,10 +1,12 @@
 """Native process, display configuration and screen capture for E00-S4."""
 
 import os
+import re
 import subprocess
 import sys
 import threading
 import time
+import unicodedata
 from contextlib import contextmanager
 from dataclasses import dataclass
 
@@ -320,10 +322,25 @@ def set_linux_scale(scale):
                    text=True, check=True, capture_output=True, timeout=5)
 
 
+def _safe_detail(detail):
+    """First non-blank line, control characters gone, absolute paths blanked."""
+    line = next((line for line in str(detail).splitlines() if line.strip()), "")
+    clean = "".join(ch for ch in line if unicodedata.category(ch) != "Cc")
+    return re.sub(r"/\S+", "<path>", clean)[:120]
+
+
 def failed_case(tag, error):
-    # Never echo process output, commands or arbitrary exception text.
+    # The report holds the helper's first output line, cut and with absolute
+    # paths removed; the probe's own log line holds only names.
+    observed = {"error": type(error).__name__}
+    errclass = getattr(error, "errclass", None)
+    if isinstance(errclass, str):
+        observed["error_class"] = errclass
+        detail = _safe_detail(getattr(error, "detail", ""))
+        if detail:
+            observed["error_detail"] = detail
     return {"id": tag, "requirement": "E00-REQ-07", "expected": "probe completes",
-            "observed": {"error": type(error).__name__}, "outcome": "failed"}
+            "observed": observed, "outcome": "failed"}
 
 
 def run_plan(cases, events, tag, plan):

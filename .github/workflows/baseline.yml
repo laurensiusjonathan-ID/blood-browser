@@ -43,8 +43,15 @@ jobs:
         run: python3 tools/wgpu.py install
       - name: Run full isolated baseline (30 runs, 30s settle)
         run: python3 tools/baseline.py --runs 30 --settle 30 --out out/${{ matrix.os }}
+      - name: Scan baseline artifacts for secrets and paths
+        id: scan
+        if: ${{ !cancelled() }}
+        run: |
+          if [ -d "out/${{ matrix.os }}" ] && [ -n "$(find "out/${{ matrix.os }}" -mindepth 1 -print -quit)" ]; then
+            python3 tools/artifact_scan.py --path "out/${{ matrix.os }}"
+          fi
       - name: Upload baseline report and raw samples
-        if: always()
+        if: ${{ !cancelled() && steps.scan.outcome == 'success' }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: baseline-${{ matrix.os }}
@@ -52,3 +59,4 @@ jobs:
             out/${{ matrix.os }}/baseline.json
             out/${{ matrix.os }}/baseline_raw.json
             out/${{ matrix.os }}/screens/baseline_*.png
+          if-no-files-found: ignore

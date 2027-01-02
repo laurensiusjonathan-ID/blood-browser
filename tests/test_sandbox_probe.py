@@ -1,9 +1,18 @@
 """Independent checks of the S7 grader. No OS or compiler dependencies."""
 
 import errno
+import os
+import shlex
+import shutil
+import signal
+import subprocess
 import sys
+import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 
@@ -81,3 +90,98 @@ class SandboxChecks(unittest.TestCase):
         for op in ("fork", "clone", "helper_attach"):
             result = probe.operation(op, record(errno.EPERM, stage="wait"), record(), op != "helper_attach")
             self.assertEqual(result["outcome"], "failed")
+
+
+class FinishedTraceTests(unittest.TestCase):
+    """strace -D writes detached, so a log without its exit line is no evidence."""
+
+    def test_trace_complete_requires_the_final_strace_line(self):
+        self.assertTrue(probe.trace_complete(["seccomp(...) = 0", "+++ exited with 3 +++"]))
+        self.assertTrue(probe.trace_complete(["+++ killed by SIGKILL +++"]))
+        self.assertFalse(probe.trace_complete(["seccomp(...) = 0", "read(0, ...) = 5"]))
+        self.assertFalse(probe.trace_complete(["+++ exited with 3 +++", "read(0, ...)"]))
+        self.assertFalse(probe.trace_complete([]))
+
+    def test_finished_trace_waits_for_a_late_last_line(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "trace"
+            path.write_text("seccomp(...) = 0\nread(0, ...) = 1\n")
+
+            def arrive_late():
+                time.sleep(0.05)
+                with path.open("a") as stream:
+                    stream.write("+++ exited with 3 +++\n")
+
+            writer = threading.Thread(target=arrive_late)
+            start = time.monotonic()
+            writer.start()
+            lines = probe.finished_trace(path)
+            writer.join()
+            self.assertGreaterEqual(time.monotonic() - start, 0.05)
+            self.assertEqual(lines[-1], "+++ exited with 3 +++")
+            self.assertTrue(probe.trace_complete(lines))
+
+    def test_finished_trace_times_out_on_an_unfinished_log(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "trace"
+            lines = ["seccomp(...) = 0", "read(0, ...) = 5"]
+            path.write_text("\n".join(lines) + "\n")
+            start = time.monotonic()
+            got = probe.finished_trace(path, timeout=0.1)
+            elapsed = time.monotonic() - start
+        self.assertEqual(got, lines)
+        self.assertFalse(probe.trace_complete(got))
+        self.assertGreaterEqual(elapsed, 0.1)
+        self.assertLess(elapsed, 1.0)
+
+    def test_finished_trace_with_missing_file_returns_empty(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(probe.finished_trace(Path(tmp) / "absent", timeout=0.05), [])
+
+    def test_trace_cases_gate_on_a_complete_log(self):
+        row = dict(fault="unconfined", sent=0, dispatched=0, gone=True, exit="code 3",
+                   layers=0, abi=0, reply="0100")
+        err = b"confine_failed:seccomp"
+        injected = ["seccomp(SECCOMP_SET_MODE_FILTER) = -1 EPERM (INJECTED)"]
+
+        def cases_for(lines):
+            with mock.patch.object(probe.shutil, "which", return_value="strace"), \
+                    mock.patch.object(probe, "trace", return_value=(row, err, lines)):
+                return list(probe.trace_cases(object(), Path("."), "renderer"))
+
+        graded = [c for c in cases_for(list(injected)) if c["id"] == "renderer_inject_seccomp"]
+        self.assertEqual(graded[0]["outcome"], "failed")
+        self.assertEqual(graded[0]["observed"], "unexpected startup")
+        self.assertFalse(graded[0]["trace_complete"])
+        startup_cut = [c for c in cases_for(list(injected)) if c["id"] == "renderer_startup"]
+        self.assertEqual(startup_cut[0]["outcome"], "failed")
+        self.assertFalse(startup_cut[0]["trace_complete"])
+
+        graded = [c for c in cases_for(injected + ["+++ exited with 3 +++"]) if c["id"] == "renderer_inject_seccomp"]
+        self.assertEqual(graded[0]["outcome"], "passed")
+        self.assertEqual(graded[0]["observed"], "refused")
+        self.assertTrue(graded[0]["trace_complete"])
+
+    def test_trace_uses_its_own_process_group_argument(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(probe, "controller", return_value=([{"pid": 4}], mock.Mock(stderr=b""))), \
+                    mock.patch.object(probe, "finished_trace", return_value=[]):
+                probe.trace({"renderer": "/bin/echo"}, Path(tmp), "strace", "renderer")
+            tokens = shlex.split((Path(tmp) / "launch").read_text())
+        self.assertIn("-DD", tokens)
+        self.assertNotIn("-D", tokens)
+
+    @unittest.skipUnless(sys.platform.startswith("linux") and shutil.which("strace"), "needs Linux strace")
+    def test_group_kill_after_the_child_ends_leaves_a_complete_log(self):
+        for _ in range(20):
+            with tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "trace"
+                proc = subprocess.Popen(["strace", "-DD", "-o", str(path), "sh", "-c", "exit 3"],
+                                        start_new_session=True)
+                proc.wait()
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                lines = probe.finished_trace(path)
+                self.assertTrue(probe.trace_complete(lines), lines)

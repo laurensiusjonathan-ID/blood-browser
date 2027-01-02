@@ -5,6 +5,12 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      full_baseline:
+        description: "Run the full S8 baseline (30 runs, 30s settle) instead of smoke"
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: read
@@ -24,68 +30,214 @@ jobs:
           - os: macos
             runner: macos-15
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 20
+    timeout-minutes: 60
+    steps:
+      - name: Check out repository
+        id: checkout
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+          # Test the reviewed commit, so every report names the same checked-out revision.
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: Install pinned Blood toolchain
+        id: install_toolchain
+        run: python3 tools/toolchain.py install
+      - name: Install Linux UI and baseline dependencies
+        id: install_linux_deps
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang-19 lld-19 libwayland-dev libxcb1-dev libxcb-randr0-dev libxkbcommon-dev libfreetype-dev libharfbuzz-dev libfontconfig-dev mesa-vulkan-drivers xvfb xdotool ffmpeg x11-utils x11-xserver-utils strace time
+      - name: Install wgpu-native (E00-S3)
+        id: install_wgpu
+        if: runner.os == 'Linux'
+        run: python3 tools/wgpu.py install
+      - name: Probe the Blood toolchain
+        id: probe_toolchain
+        if: ${{ !cancelled() && steps.install_toolchain.outcome == 'success' && (runner.os != 'Linux' || (steps.install_linux_deps.outcome == 'success' && steps.install_wgpu.outcome == 'success')) }}
+        run: python3 tools/toolchain.py probe --out out/${{ matrix.os }}/toolchain.json
+      - name: Run probe package tests
+        id: probe_tests
+        if: ${{ !cancelled() && steps.install_toolchain.outcome == 'success' && (runner.os != 'Linux' || (steps.install_linux_deps.outcome == 'success' && steps.install_wgpu.outcome == 'success')) }}
+        working-directory: probe
+        run: $(python3 ../tools/toolchain.py path) test
+      - name: Verify the workspace (check, lint, test, depgraph, pattern, png, ipc, sandbox)
+        id: verify
+        if: ${{ !cancelled() && steps.install_toolchain.outcome == 'success' && (runner.os != 'Linux' || (steps.install_linux_deps.outcome == 'success' && steps.install_wgpu.outcome == 'success')) }}
+        run: python3 tools/verify.py --out out/${{ matrix.os }}
+      - name: Run all unit tests
+        id: unit_tests
+        if: ${{ !cancelled() && steps.install_toolchain.outcome == 'success' && (runner.os != 'Linux' || (steps.install_linux_deps.outcome == 'success' && steps.install_wgpu.outcome == 'success')) }}
+        run: python3 -m unittest discover -s tests -v
+      - name: Probe the desktop window (E00-S3)
+        id: window_probe
+        if: ${{ !cancelled() && steps.install_toolchain.outcome == 'success' && (runner.os != 'Linux' || (steps.install_linux_deps.outcome == 'success' && steps.install_wgpu.outcome == 'success')) }}
+        run: python3 tools/window_probe.py --out out/${{ matrix.os }}
+      - name: Probe the presented frames (E00-S4)
+        id: frame_probe
+        if: ${{ !cancelled() && steps.install_toolchain.outcome == 'success' && (runner.os != 'Linux' || (steps.install_linux_deps.outcome == 'success' && steps.install_wgpu.outcome == 'success')) }}
+        run: python3 tools/frame_probe.py --out out/${{ matrix.os }}
+      - name: Run baseline harness (E00-S8)
+        id: baseline
+        if: ${{ !cancelled() && steps.install_toolchain.outcome == 'success' && (runner.os != 'Linux' || (steps.install_linux_deps.outcome == 'success' && steps.install_wgpu.outcome == 'success')) }}
+        env:
+          FULL_BASELINE: ${{ github.event_name == 'workflow_dispatch' && inputs.full_baseline }}
+        run: |
+          if [ "$FULL_BASELINE" = "true" ]; then
+            python3 tools/baseline.py --runs 30 --settle 30 --out "out/${{ matrix.os }}"
+          else
+            python3 tools/baseline.py --runs 3 --settle 2 --out "out/${{ matrix.os }}"
+          fi
+      - name: Record CI step outcomes
+        id: ci_steps
+        if: ${{ !cancelled() }}
+        env:
+          STEPS_JSON: ${{ toJSON(steps) }}
+        run: python3 tools/ci_steps.py --os "${{ matrix.os }}" --out "out/${{ matrix.os }}/ci_steps.json"
+      - name: Scan platform artifacts for secrets and paths
+        id: scan
+        if: ${{ !cancelled() }}
+        run: |
+          if [ -d "out/${{ matrix.os }}" ] && [ -n "$(find "out/${{ matrix.os }}" -mindepth 1 -print -quit)" ]; then
+            python3 tools/artifact_scan.py --path "out/${{ matrix.os }}"
+          fi
+      - name: Upload platform reports and screens
+        id: upload
+        if: ${{ !cancelled() && steps.scan.outcome == 'success' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: foundation-${{ matrix.os }}
+          path: out/${{ matrix.os }}/
+          if-no-files-found: ignore
+
+  report:
+    needs: [toolchain]
+    if: ${{ always() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: read
     steps:
       - name: Check out repository
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           persist-credentials: false
-          # Test the reviewed commit, so reports name a revision that exists on the branch.
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
-      - name: Install pinned Blood toolchain
-        run: python3 tools/toolchain.py install
-      - name: Probe the Blood toolchain
-        run: python3 tools/toolchain.py probe --out out/${{ matrix.os }}/toolchain.json
-      - name: Run probe package tests
-        working-directory: probe
-        run: $(python3 ../tools/toolchain.py path) test
-      - name: Install Linux UI build dependencies (E00-S3)
-        if: runner.os == 'Linux'
+      - name: Download Linux artifacts
+        continue-on-error: true
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: foundation-linux
+          path: ci-in/linux
+      - name: Download macOS artifacts
+        continue-on-error: true
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: foundation-macos
+          path: ci-in/macos
+      - name: Fetch open critical issues
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends clang-19 lld-19 libwayland-dev libxcb1-dev libxcb-randr0-dev libxkbcommon-dev libfreetype-dev libharfbuzz-dev libfontconfig-dev mesa-vulkan-drivers xvfb xdotool ffmpeg x11-utils x11-xserver-utils
-      - name: Install wgpu-native (E00-S3)
-        if: runner.os == 'Linux'
-        run: python3 tools/wgpu.py install
-      - name: Install strace and GNU time (Linux)
-        if: matrix.os == 'linux'
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends strace time
-      - name: Verify the workspace (check, lint, test, depgraph, pattern, png, ipc, sandbox)
-        run: python3 tools/verify.py --out out/${{ matrix.os }}
-      - name: Run all unit tests
-        run: python3 -m unittest discover -s tests -v
-      - name: Probe the desktop window (E00-S3)
-        run: python3 tools/window_probe.py --out out/${{ matrix.os }}
-      - name: Upload probe reports
-        if: always()
+          mkdir -p ci-tmp
+          rm -f ci-tmp/issues.json ci-tmp/issues.tmp.json
+          if gh issue list --repo "${{ github.repository }}" --label critical --state open --json number,labels,state --limit 1000 > ci-tmp/issues.tmp.json; then
+            mv ci-tmp/issues.tmp.json ci-tmp/issues.json
+          else
+            rm -f ci-tmp/issues.tmp.json ci-tmp/issues.json
+            echo "warning: gh issue list failed; release gate will refuse" >&2
+          fi
+      - name: Build platform reports, combine and simulate release gate
+        id: build_report
+        env:
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          EVENT_NAME: ${{ github.event_name }}
+          PLATFORM_JOBS_RESULT: ${{ needs.toolchain.result }}
+        run: |
+          mkdir -p out/report
+          REV=$(python3 -c 'import sys; sys.path.insert(0, "tools"); import common; print(common.git_revision())')
+          echo "revision=${REV}" >> "$GITHUB_OUTPUT"
+
+          COMBINE_ARGS=(
+            --revision "$REV"
+            --platform-jobs-result "$PLATFORM_JOBS_RESULT"
+            --out out/report/combined.json
+            --summary out/report/summary.md
+          )
+          if [ -d ci-in/linux ] && [ -n "$(find ci-in/linux -mindepth 1 -print -quit)" ]; then
+            python3 tools/platform_report.py build --os linux --revision "$REV" --in ci-in/linux --out out/report/linux.json
+            COMBINE_ARGS+=(--linux out/report/linux.json)
+          fi
+          if [ -d ci-in/macos ] && [ -n "$(find ci-in/macos -mindepth 1 -print -quit)" ]; then
+            python3 tools/platform_report.py build --os macos --revision "$REV" --in ci-in/macos --out out/report/macos.json
+            COMBINE_ARGS+=(--macos out/report/macos.json)
+          fi
+          if [ -n "$PR_HEAD_SHA" ]; then
+            COMBINE_ARGS+=(--pr-head-sha "$PR_HEAD_SHA")
+          fi
+          if [ -n "$EVENT_NAME" ]; then
+            COMBINE_ARGS+=(--event "$EVENT_NAME")
+          fi
+
+          python3 tools/platform_report.py combine "${COMBINE_ARGS[@]}"
+
+          set +e
+          python3 tools/release_gate.py simulate \
+            --report out/report/combined.json \
+            --revision "$REV" \
+            --issues ci-tmp/issues.json \
+            --platform-jobs-result "$PLATFORM_JOBS_RESULT" \
+            --json-out out/report/release_simulation.json \
+            > out/report/release_simulation.txt
+          SIM_RC=$?
+          set -e
+          echo "sim_rc=${SIM_RC}" >> "$GITHUB_OUTPUT"
+      - name: Scan combined report artifacts for secrets and paths
+        id: scan_report
+        if: ${{ !cancelled() && steps.build_report.outcome == 'success' }}
+        run: python3 tools/artifact_scan.py --path out/report
+      - name: Publish job summary
+        id: publish_summary
+        if: ${{ !cancelled() && steps.build_report.outcome == 'success' }}
+        env:
+          SCAN_OUTCOME: ${{ steps.scan_report.outcome }}
+          SIM_RC: ${{ steps.build_report.outputs.sim_rc }}
+        run: |
+          if [ "$SCAN_OUTCOME" = "success" ]; then
+            {
+              cat out/report/summary.md
+              echo ""
+              echo "## Release Simulation (exit ${SIM_RC})"
+              echo '```'
+              cat out/report/release_simulation.txt
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "Report summary withheld because the artifact secret scan failed." >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Upload combined report
+        if: ${{ !cancelled() && steps.scan_report.outcome == 'success' }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: foundation-${{ matrix.os }}
-          path: out/
-      - name: Upload window probe screens (E00-S3)
-        if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: foundation-${{ matrix.os }}-window
-          path: out/${{ matrix.os }}/screens/
-      - name: Probe the presented frames (E00-S4)
-        run: python3 tools/frame_probe.py --out out/${{ matrix.os }}
-      - name: Upload frame probe report and screens (E00-S4)
-        if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: foundation-${{ matrix.os }}-frame
-          path: |
-            out/${{ matrix.os }}/frame.json
-            out/${{ matrix.os }}/screens/frame_*.png
-      - name: Smoke test the baseline harness (E00-S8)
-        run: python3 tools/baseline.py --runs 3 --settle 2 --out out/${{ matrix.os }}
-      - name: Upload baseline smoke report and raw samples (E00-S8)
-        if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: foundation-${{ matrix.os }}-baseline-smoke
-          path: |
-            out/${{ matrix.os }}/baseline.json
-            out/${{ matrix.os }}/baseline_raw.json
-            out/${{ matrix.os }}/screens/baseline_*.png
+          name: foundation-report
+          path: out/report/
+      - name: Enforce CI report verdict
+        if: ${{ !cancelled() && steps.build_report.outcome == 'success' && steps.scan_report.outcome == 'success' }}
+        env:
+          FULL_BASELINE: ${{ github.event_name == 'workflow_dispatch' && inputs.full_baseline }}
+          EVENT_NAME: ${{ github.event_name }}
+          REV: ${{ steps.build_report.outputs.revision }}
+          PLATFORM_JOBS_RESULT: ${{ needs.toolchain.result }}
+        run: |
+          CI_FLAGS=()
+          if [ "$FULL_BASELINE" != "true" ]; then
+            CI_FLAGS+=(--allow-smoke-baseline)
+          fi
+          python3 tools/release_gate.py ci-verdict \
+            --report out/report/combined.json \
+            --revision "$REV" \
+            --issues ci-tmp/issues.json \
+            --platform-jobs-result "$PLATFORM_JOBS_RESULT" \
+            --event "$EVENT_NAME" \
+            "${CI_FLAGS[@]}"

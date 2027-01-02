@@ -77,17 +77,41 @@ def main(argv=None):
     out_dir = Path(args.out) if args.out else common.ROOT / "out" / common.os_key()
 
     # First, so that no step below can leave an old passing report behind.
+    (out_dir / "verify.json").unlink(missing_ok=True)
     for name, _ in STEPS:
         (out_dir / f"{name}.json").unlink(missing_ok=True)
 
     failed = False
-    for name, step in STEPS:
-        start = time.monotonic()
-        ok = run_step(step, out_dir)
-        elapsed_ms = int((time.monotonic() - start) * 1000)
-        label = "UNTESTED" if ok is None else "ok" if ok else "FAIL"
-        print(f"{label} {name} ({elapsed_ms})")
-        failed = failed or not ok
+    cases = []
+    ran = set()
+    try:
+        for name, step in STEPS:
+            start = time.monotonic()
+            ok = run_step(step, out_dir)
+            elapsed_ms = int((time.monotonic() - start) * 1000)
+            label = "UNTESTED" if ok is None else "ok" if ok else "FAIL"
+            outcome = "untested" if ok is None else ("passed" if ok else "failed")
+            cases.append({
+                "id": name,
+                "requirement": "E00-REQ-27",
+                "expected": "passed",
+                "observed": f"{label} ({elapsed_ms} ms)",
+                "outcome": outcome,
+            })
+            ran.add(name)
+            print(f"{label} {name} ({elapsed_ms})")
+            failed = failed or not ok
+    finally:
+        for name, _ in STEPS:
+            if name not in ran:
+                cases.append({
+                    "id": name,
+                    "requirement": "E00-REQ-27",
+                    "expected": "passed",
+                    "observed": "not run",
+                    "outcome": "untested",
+                })
+        common.write_report(out_dir / "verify.json", "verify", common.overall(cases), cases)
     return 1 if failed else 0
 
 
