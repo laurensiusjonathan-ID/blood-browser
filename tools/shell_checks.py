@@ -1,0 +1,227 @@
+"""Pure geometry, pixel and event-schema checks for the desktop shell probe (E01-S4).
+
+Standard library only; exercised directly by tests/test_shell_probe.py without
+a display and reused by tools/shell_probe.py on both Linux and macOS.
+"""
+
+import hashlib
+
+import frame_checks as fc
+import window_checks as wc
+
+MESSAGE_CODES = (
+    "outside_directory",
+    "not_a_file",
+    "too_large",
+    "sandbox",
+    "other",
+    "load_failed",
+)
+LIGHT_SURFACE = (255, 255, 255)
+LIGHT_ACCENT = (172, 33, 65)
+DARK_SURFACE = (25, 25, 28)
+DARK_ACCENT = (255, 131, 153)
+MAGENTA = (255, 0, 255)
+BLUE = (34, 102, 204)
+
+LIBRARY_STDERR_PREFIXES = ("ui ", "libEGL warning: ", "Vulkan ", "vk_")
+
+
+def _count(value):
+    return type(value) is int and value >= 0
+
+
+def _rect4(value):
+    return isinstance(value, list) and len(value) == 4 and all(_count(v) for v in value)
+
+
+SHELL_EVENT_SCHEMAS = {
+    "open": {
+        "w": _count, "h": _count, "scale_milli": _count, "titlebar_milli": _count,
+        "theme": lambda v: v in ("light", "dark"), "generation": _count, "page_rect": _rect4,
+    },
+    "first_frame": {
+        "focused": lambda v: type(v) is bool, "gpu_us": _count,
+        "toolbar_pt": _rect4, "ring_pt": _rect4, "field_pt": _rect4,
+        "divider_pt": _rect4, "page_pt": _rect4, "page_rect": _rect4,
+    },
+    "first_char": {"len": _count},
+    "address_changed": {"len": _count},
+    "resize": {
+        "generation": _count, "w": _count, "h": _count,
+        "scale_milli": _count, "titlebar_milli": _count, "page_rect": _rect4,
+    },
+    "page": {
+        "generation": _count, "shown_generation": _count,
+        "status": lambda v: v in ("shown", "ignored", "rejected"),
+        "w": _count, "h": _count, "frame_sha": _count, "page_rect": _rect4,
+    },
+    "message": {
+        "generation": _count, "shown_generation": _count,
+        "code": lambda v: v in MESSAGE_CODES, "status": lambda v: v in ("shown", "ignored"),
+    },
+    "loading": {
+        "generation": _count, "shown_generation": _count,
+        "status": lambda v: v in ("shown", "ignored"),
+    },
+    "empty": {
+        "generation": _count, "shown_generation": _count,
+        "status": lambda v: v in ("shown", "ignored"),
+    },
+    "close": {"reason": lambda v: v in ("closed", "display_lost")},
+}
+
+
+def parse_shell_event(line):
+    """Parse one stdout line as a strictly typed shell event, or None."""
+    obj = wc.parse_event_line(line)
+    if not obj:
+        return None
+    schema = SHELL_EVENT_SCHEMAS.get(obj["event"])
+    if schema is None or set(obj) != (set(schema) | {"event", "t_ms"}):
+        return None
+    return obj if all(check(obj[k]) for k, check in schema.items()) else None
+
+
+def shell_log_leaks(out_lines, err_lines, typed_tokens=()):
+    """Reject any non-schema stdout line, unexpected stderr line, or leaked text."""
+    leaks = [line for line in out_lines if parse_shell_event(line) is None]
+    for line in err_lines:
+        s = line.strip()
+        if not s or s.startswith(LIBRARY_STDERR_PREFIXES):
+            continue
+        if s == "desktop: bad_command" or s.startswith("desktop: frame_rejected:"):
+            continue
+        leaks.append(line)
+    for tok in typed_tokens:
+        if len(tok) > 1:
+            leaks.extend(line for line in out_lines + err_lines if tok in line)
+    return leaks
+
+
+def expected_shell_page_rect(w_pt, h_pt, scale_milli, titlebar_milli=0):
+    """Independently computed device-pixel page area below titlebar + 48pt toolbar + 1pt divider."""
+    def dev(milli):
+        return (milli * scale_milli + 500000) // 1000000
+
+    y_px = dev(titlebar_milli + 49000)
+    total_w = dev(w_pt * 1000)
+    total_h = dev(h_pt * 1000)
+    return [0, y_px, total_w, max(0, total_h - y_px)]
+
+
+def solid_rgba(w, h, rgb):
+    """Opaque RGBA8 bytes for a solid w x h rectangle."""
+    return bytes((rgb[0], rgb[1], rgb[2], 255)) * (w * h)
+
+
+def crop_rgba(rgba, src_w, crop_w, crop_h):
+    """Top-left crop_w x crop_h RGBA8 crop of a src_w-wide RGBA8 buffer."""
+    row_bytes = src_w * 4
+    out_row = crop_w * 4
+    return b"".join(rgba[y * row_bytes:y * row_bytes + out_row] for y in range(crop_h))
+
+
+def rect_to_box(rect):
+    x, y, w, h = rect
+    return x, y, x + w, y + h
+
+
+def pt_rect_to_px_box(rect_pt, scale):
+    x, y, w, h = rect_pt
+    return (round(x * scale), round(y * scale), round((x + w) * scale), round((y + h) * scale))
+
+
+def _rgb_dist(a, b):
+    return max(abs(a[0] - b[0]), abs(a[1] - b[1]), abs(a[2] - b[2]))
+
+
+def check_toolbar_untouched(before_rgb, after_rgb, stride_px, toolbar_box, field_box, scale,
+                            forbidden_rgb=MAGENTA, tol=0, convert=None):
+    """Verify toolbar + divider pixels did not change outside a possible caret blink inside field_box
+    and contain zero pixels near `forbidden_rgb`."""
+    tx0, ty0, tx1, ty1 = toolbar_box
+    fx0, fy0, fx1, fy1 = field_box
+    changed_outside, changed_inside, forbidden_hits = [], [], []
+    for y in range(ty0, ty1):
+        for x in range(tx0, tx1):
+            p_before = fc.pixel_at(before_rgb, stride_px, x, y)
+            p_after = fc.pixel_at(after_rgb, stride_px, x, y)
+            if convert is not None:
+                p_before, p_after = convert(*p_before), convert(*p_after)
+            if _rgb_dist(p_after, forbidden_rgb) <= max(tol, 10) and len(forbidden_hits) < fc.MAX_REPORTED:
+                forbidden_hits.append([x, y])
+            if _rgb_dist(p_before, p_after) > tol:
+                if fx0 <= x < fx1 and fy0 <= y < fy1:
+                    changed_inside.append((x, y))
+                elif len(changed_outside) < fc.MAX_REPORTED:
+                    changed_outside.append([x, y])
+    band_w = wc.band_width(wc.changed_column_band(changed_inside))
+    limit = wc.caret_limit(scale)
+    return {
+        "ok": (not changed_outside) and (not forbidden_hits) and (band_w <= limit),
+        "changed_outside_field": len(changed_outside),
+        "sample_outside_changes": changed_outside,
+        "changed_inside_field": len(changed_inside),
+        "field_changed_band_px": band_w,
+        "caret_limit_px": limit,
+        "forbidden_color_hits": len(forbidden_hits),
+    }
+
+
+def check_focus_ring_pixels(rgb, stride_px, ring_box, field_box, accent_rgb, surface_rgb,
+                            scale, tol=0, convert=None):
+    """Sample straight top/bottom ring border and 2px offset gap to verify accent + offset."""
+    _, ry0, _, ry1 = ring_box
+    fx0, fy0, fx1, fy1 = field_box
+    mid_x = (fx0 + fx1) // 2
+    border_px = max(1, round(2 * scale))
+    gap_px = max(1, round(2 * scale))
+
+    def sample(x, y):
+        p = fc.pixel_at(rgb, stride_px, x, y)
+        return convert(*p) if convert is not None else p
+
+    top_b = sample(mid_x, ry0 + border_px // 2)
+    bot_b = sample(mid_x, ry1 - 1 - border_px // 2)
+    top_g = sample(mid_x, fy0 - max(1, gap_px // 2))
+    bot_g = sample(mid_x, fy1 + gap_px // 2)
+    ring_ok = _rgb_dist(top_b, accent_rgb) <= tol and _rgb_dist(bot_b, accent_rgb) <= tol
+    gap_ok = _rgb_dist(top_g, surface_rgb) <= tol and _rgb_dist(bot_g, surface_rgb) <= tol
+    return {
+        "ok": ring_ok and gap_ok,
+        "top_border_rgb": list(top_b),
+        "bottom_border_rgb": list(bot_b),
+        "top_gap_rgb": list(top_g),
+        "bottom_gap_rgb": list(bot_g),
+        "expected_accent": list(accent_rgb),
+        "expected_surface": list(surface_rgb),
+    }
+
+
+def analyze_page_ink(rgb, stride_px, rect, bg_rgb, threshold=24, convert=None):
+    """Measure non-background ink pixels inside `rect`, their vertical span, and a stable digest."""
+    x0, y0, w, h = rect
+    x1, y1 = x0 + w, y0 + h
+    count, min_y, max_y, min_x, max_x = 0, y1, -1, x1, -1
+    hasher = hashlib.sha256()
+    for y in range(y0, y1):
+        row_bits = bytearray()
+        for x in range(x0, x1):
+            p = fc.pixel_at(rgb, stride_px, x, y)
+            if convert is not None:
+                p = convert(*p)
+            if _rgb_dist(p, bg_rgb) > threshold:
+                count += 1
+                min_y, max_y = min(min_y, y), max(max_y, y)
+                min_x, max_x = min(min_x, x), max(max_x, x)
+                row_bits.append(1)
+            else:
+                row_bits.append(0)
+        hasher.update(bytes(row_bits))
+    return {
+        "ink_pixels": count,
+        "ink_height_px": (max_y - min_y + 1) if max_y >= min_y else 0,
+        "ink_width_px": (max_x - min_x + 1) if max_x >= min_x else 0,
+        "digest": hasher.hexdigest()[:16],
+    }

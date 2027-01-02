@@ -33,8 +33,10 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Cloc
         mode = "frame"
     } else if !a.is_empty() && a[0] == "--baseline-probe" && baseline_options_valid(a) {
         mode = "baseline"
+    } else if !a.is_empty() && a[0] == "--shell-probe" && shell_options_valid(a) {
+        mode = "shell"
     } else {
-        std.sys.Stdio.eprintln("usage: browser.desktop [--dump-pattern | --window-probe | --frame-probe [--width N] [--height N] [--ui-scale N] | --baseline-probe [--width N] [--height N] [--renderer PATH]]")
+        std.sys.Stdio.eprintln("usage: browser.desktop [--dump-pattern | --window-probe | --frame-probe [--width N] [--height N] [--ui-scale N] | --baseline-probe [--width N] [--height N] [--renderer PATH] | --shell-probe [--width N] [--height N] [--theme light|dark] [--ui-scale N]]")
         return 2
     }
     provide {
@@ -49,6 +51,8 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Cloc
             run_baseline_probe()
         } else if mode == "frame" {
             run_frame_probe()
+        } else if mode == "shell" {
+            run_shell_probe()
         } else {
             run_window_probe()
         }

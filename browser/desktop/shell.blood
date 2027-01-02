@@ -1,0 +1,596 @@
+/// Desktop browser window shell state, theme palette, message mapping,
+/// and UI layout (E01-S4).
+///
+/// State (`Shell`) is kept independent from GPU/window handles so it can be
+/// unit-tested directly. Drawing (`shell_draw`) renders:
+/// - a 48 pt toolbar (below any native macOS title bar inset) holding only the
+///   32 pt address field ("Alamat", radius 9 pt, 14 pt text) with a 2 pt accent
+///   focus ring at a 2 pt offset;
+/// - a 1 pt 10%-ink divider;
+/// - a clipped page area filling the rest for Empty, Loading, Page (pixel-exact
+///   via Presenter with no scaling), or plain wrapped Indonesian Message states.
+namespace browser.desktop
+
+pub const SHELL_DEFAULT_W_PT: f32 = 640.0
+pub const SHELL_DEFAULT_H_PT: f32 = 480.0
+pub const TOOLBAR_H_PT: f32 = 48.0
+pub const ADDRESS_H_PT: f32 = 32.0
+pub const ADDRESS_RADIUS_PT: f32 = 9.0
+pub const ADDRESS_FONT_PT: f32 = 14.0
+pub const FOCUS_RING_W_PT: f32 = 2.0
+pub const FOCUS_RING_OFFSET_PT: f32 = 2.0
+pub const FOCUS_RING_PAD_PT: f32 = 4.0
+pub const FOCUS_RING_RADIUS_PT: f32 = 13.0
+pub const TOOLBAR_PAD_X_PT: f32 = 8.0
+pub const TOOLBAR_PAD_Y_PT: f32 = 4.0
+pub const DIVIDER_H_PT: f32 = 1.0
+pub const MESSAGE_PAD_PT: f32 = 24.0
+pub const MESSAGE_MAX_W_PT: f32 = 560.0
+pub const BODY_FONT_PT: f32 = 14.0
+pub const BODY_LINE_H_PT: f32 = 20.0
+pub const RESIZE_SETTLE_NS: u64 = 60000000u64
+
+pub const ADDRESS_ACCESSIBLE_NAME: str = "Alamat"
+pub const DEFAULT_TITLE: str = "Blood Browser"
+pub const LOAD_FAILED_MESSAGE: str = "Halaman gagal dimuat"
+pub const LOADING_MESSAGE: str = "Memuat..."
+
+/// What the page area currently displays.
+@derive(Copy, Eq, Show)
+pub enum PageView {
+    Empty
+    Loading
+    Page
+    Message
+}
+
+/// Device-pixel rectangle of the page area.
+@derive(Copy, Eq, Show)
+pub struct PixelRect {
+    pub x: u32 = 0u32
+    pub y: u32 = 0u32
+    pub w: u32 = 0u32
+    pub h: u32 = 0u32
+}
+
+/// Fixed refusal codes mapped to short Indonesian reasons.
+@derive(Copy, Eq, Show)
+pub enum RefusalCode {
+    OutsideDirectory
+    NotAFile
+    TooLarge
+    Sandbox
+    Other
+}
+
+pub fn RefusalCode.from_str(code: str) -> Option<RefusalCode> {
+    if code == "outside_directory" { return .Some(.OutsideDirectory) }
+    if code == "not_a_file" { return .Some(.NotAFile) }
+    if code == "too_large" { return .Some(.TooLarge) }
+    if code == "sandbox" { return .Some(.Sandbox) }
+    if code == "other" { return .Some(.Other) }
+    .None
+}
+
+pub fn RefusalCode.reason(c: RefusalCode) -> str {
+    match c {
+        .OutsideDirectory => "di luar direktori yang diizinkan"
+        .NotAFile => "bukan berkas biasa"
+        .TooLarge => "ukuran berkas melebihi batas"
+        .Sandbox => "sandbox tidak tersedia"
+        .Other => "tidak dapat dibuka"
+    }
+}
+
+pub fn RefusalCode.message(c: RefusalCode) -> str {
+    "Dokumen ditolak: ${c.reason()}"
+}
+
+/// Maps any refusal code string to "Dokumen ditolak: <alasan>"; unknown codes
+/// fall back to `RefusalCode.Other`.
+pub fn refusal_message_for(code: str) -> str {
+    let resolved = RefusalCode.from_str(code) ?? RefusalCode.Other
+    resolved.message()
+}
+
+/// Strict code lookup for `--shell-probe` (`outside_directory`, `not_a_file`,
+/// `too_large`, `sandbox`, `other`, and `load_failed`).
+pub fn probe_message_for_code(code: str) -> Option<str> {
+    if code == "load_failed" { return .Some(LOAD_FAILED_MESSAGE) }
+    if RefusalCode.from_str(code).is_none() { return .None }
+    .Some(refusal_message_for(code))
+}
+
+/// Shell colour scheme: Light or Dark roles from DESIGN.md.
+@derive(Copy, Eq, Show)
+pub enum ShellTheme {
+    Light
+    Dark
+}
+
+/// Blood `ui` v0.0.30 does not expose a system appearance query, so default to
+/// light while supporting both light and dark roles.
+pub fn system_theme() -> ShellTheme {
+    ShellTheme.Light
+}
+
+/// Active theme roles matching the desktop visual specification.
+pub struct ShellPalette {
+    pub surface: ui.Color
+    pub field_bg: ui.Color
+    pub text: ui.Color
+    pub muted: ui.Color
+    pub accent: ui.Color
+    pub divider: ui.Color
+}
+
+pub fn ShellPalette.for_theme(theme: ShellTheme) -> ShellPalette {
+    match theme {
+        .Light => {
+            let surface = ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
+            let text = ui.Color.srgb(32u8, 32u8, 34u8, 1.0)
+            ShellPalette {
+                surface
+                field_bg: ui.Color.srgb(241u8, 241u8, 240u8, 1.0)
+                text
+                muted: ui.Color.srgb(98u8, 98u8, 103u8, 1.0)
+                accent: ui.Color.srgb(172u8, 33u8, 65u8, 1.0)
+                divider: ui.Color.over_srgb(surface, text, 0.10)
+            }
+        }
+        .Dark => {
+            let surface = ui.Color.srgb(25u8, 25u8, 28u8, 1.0)
+            let text = ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
+            ShellPalette {
+                surface
+                field_bg: ui.Color.srgb(38u8, 38u8, 43u8, 1.0)
+                text
+                muted: ui.Color.srgb(179u8, 179u8, 189u8, 1.0)
+                accent: ui.Color.srgb(255u8, 131u8, 153u8, 1.0)
+                divider: ui.Color.over_srgb(surface, text, 0.10)
+            }
+        }
+    }
+}
+
+/// Computes the page area rectangle in device pixels below any title bar inset,
+/// the 48 pt toolbar and the 1 pt divider.
+pub fn compute_page_rect(vw_pt: f32, vh_pt: f32, scale: f32, titlebar_pt: f32) -> PixelRect {
+    let safe_scale = if scale > 0.0 { scale } else { 1.0 }
+    let safe_tb = if titlebar_pt > 0.0 { titlebar_pt } else { 0.0 }
+    let page_y_pt = safe_tb + TOOLBAR_H_PT + DIVIDER_H_PT
+    let total_w_px = if vw_pt > 0.0 { (vw_pt * safe_scale + 0.5).to_u64() } else { 0u64 }
+    let total_h_px = if vh_pt > 0.0 { (vh_pt * safe_scale + 0.5).to_u64() } else { 0u64 }
+    let y_px = (page_y_pt * safe_scale + 0.5).to_u64()
+    let h_px = if total_h_px > y_px { total_h_px - y_px } else { 0u64 }
+    PixelRect {
+        x: 0u32
+        y: y_px.to_u32()
+        w: total_w_px.to_u32()
+        h: h_px.to_u32()
+    }
+}
+
+/// Pure desktop window shell state, separate from GPU/window handles.
+pub struct Shell {
+    pub address: str = ""
+    pub committed_address: str = ""
+    pub title: str = "Blood Browser"
+    pub view: PageView = .Empty
+    pub message: str = ""
+    pub generation: u64 = 0u64
+    pub shown_generation: u64 = 0u64
+    pub page_rect: PixelRect = PixelRect {}
+    pub viewport_w_pt: f32 = 0.0
+    pub viewport_h_pt: f32 = 0.0
+    pub scale: f32 = 1.0
+    pub titlebar_pt: f32 = 0.0
+    pub theme: ShellTheme = .Light
+    pub address_focused: bool = false
+    pub img: ui.ImageId = ui.ImageId.none()
+    pub presented_w_px: u32 = 0u32
+    pub presented_h_px: u32 = 0u32
+    pub page_frame: Option<engine.Frame> = .None
+    pub page_frame_dirty: bool = false
+    pub resize_pending: bool = false
+    pub resize_at_ns: u64 = 0u64
+    pub settle_ns: u64 = RESIZE_SETTLE_NS
+    pub request_pending: bool = false
+    pub first_char_seen: bool = false
+    pub first_char_pending: bool = false
+    pub first_char_len: u64 = 0u64
+    pub first_char_ns: u64 = 0u64
+    pub address_changed_pending: bool = false
+    pub address_changed_len: u64 = 0u64
+    pub address_changed_ns: u64 = 0u64
+}
+
+pub fn Shell.new(vw_pt: f32, vh_pt: f32, scale: f32, titlebar_pt: f32, theme: ShellTheme) -> Shell {
+    let safe_scale = if scale > 0.0 { scale } else { 1.0 }
+    let safe_tb = if titlebar_pt > 0.0 { titlebar_pt } else { 0.0 }
+    let rect = compute_page_rect(vw_pt, vh_pt, safe_scale, safe_tb)
+    let has_area = rect.w > 0u32 && rect.h > 0u32
+    Shell {
+        title: DEFAULT_TITLE
+        view: .Empty
+        generation: if has_area { 1u64 } else { 0u64 }
+        page_rect: rect
+        viewport_w_pt: if vw_pt > 0.0 { vw_pt } else { 0.0 }
+        viewport_h_pt: if vh_pt > 0.0 { vh_pt } else { 0.0 }
+        scale: safe_scale
+        titlebar_pt: safe_tb
+        theme
+        request_pending: has_area
+    }
+}
+
+/// Whether `generation` is at least the latest request and not older than the
+/// currently shown generation.
+pub fn Shell.accepts_generation(s: Shell, generation: u64) -> bool {
+    generation > 0u64 && generation >= s.generation && generation >= s.shown_generation
+}
+
+/// Accepts a validated page frame when `generation` is not older than the
+/// latest request; older or invalid frames are ignored and never replace a
+/// newer frame.
+pub fn Shell.set_page(mut s: Shell, generation: u64, move frame: engine.Frame) -> bool {
+    if !s.accepts_generation(generation) { return false }
+    if (try validate_frame(frame)) is .Err(_) { return false }
+    s.view = .Page
+    s.message = ""
+    s.shown_generation = generation
+    if generation > s.generation { s.generation = generation }
+    s.presented_w_px = frame.width
+    s.presented_h_px = frame.height
+    s.page_frame = .Some(move frame)
+    s.page_frame_dirty = true
+    true
+}
+
+/// Shows a plain failure or refusal message when `generation` is not older
+/// than the latest request.
+pub fn Shell.set_message(mut s: Shell, generation: u64, text: str) -> bool {
+    if !s.accepts_generation(generation) { return false }
+    s.view = .Message
+    s.message = text.clone()
+    s.shown_generation = generation
+    if generation > s.generation { s.generation = generation }
+    s.page_frame = .None
+    s.page_frame_dirty = false
+    true
+}
+
+/// Switches the page area to the static loading state when `generation` is
+/// current.
+pub fn Shell.set_loading(mut s: Shell, generation: u64) -> bool {
+    if !s.accepts_generation(generation) { return false }
+    s.view = .Loading
+    s.message = ""
+    s.shown_generation = generation
+    if generation > s.generation { s.generation = generation }
+    s.page_frame = .None
+    s.page_frame_dirty = false
+    true
+}
+
+/// Clears the page area back to the empty state when `generation` is current.
+pub fn Shell.set_empty(mut s: Shell, generation: u64) -> bool {
+    if !s.accepts_generation(generation) { return false }
+    s.view = .Empty
+    s.message = ""
+    s.shown_generation = generation
+    if generation > s.generation { s.generation = generation }
+    s.page_frame = .None
+    s.page_frame_dirty = false
+    true
+}
+
+/// Records a window geometry or scale change at `now_ns`. Updates `page_rect`
+/// immediately and bumps `generation` so frames from before the resize cannot
+/// appear afterwards; `request_size_at` emits the new request once settled.
+pub fn Shell.note_resize_at(
+    mut s: Shell,
+    vw_pt: f32,
+    vh_pt: f32,
+    scale: f32,
+    titlebar_pt: f32,
+    now_ns: u64,
+) -> bool {
+    let safe_scale = if scale > 0.0 { scale } else { 1.0 }
+    let safe_tb = if titlebar_pt > 0.0 { titlebar_pt } else { 0.0 }
+    if !(vw_pt > 0.0 && vh_pt > 0.0) { return false }
+    if vw_pt == s.viewport_w_pt && vh_pt == s.viewport_h_pt
+        && safe_scale == s.scale && safe_tb == s.titlebar_pt
+    {
+        return false
+    }
+    let next_rect = compute_page_rect(vw_pt, vh_pt, safe_scale, safe_tb)
+    s.viewport_w_pt = vw_pt
+    s.viewport_h_pt = vh_pt
+    s.scale = safe_scale
+    s.titlebar_pt = safe_tb
+    s.page_rect = next_rect
+    if s.generation == 0u64 {
+        if next_rect.w > 0u32 && next_rect.h > 0u32 {
+            s.generation = 1u64
+            s.request_pending = true
+            s.resize_pending = false
+        }
+    } else {
+        if !s.resize_pending || s.shown_generation >= s.generation {
+            s.generation += 1u64
+        }
+        s.resize_pending = true
+        s.request_pending = false
+        s.resize_at_ns = now_ns
+    }
+    true
+}
+
+pub fn Shell.note_resize(mut s: Shell, vw_pt: f32, vh_pt: f32, scale: f32, titlebar_pt: f32) -> bool {
+    s.note_resize_at(vw_pt, vh_pt, scale, titlebar_pt, std.perf.now_ns())
+}
+
+/// Returns `(generation, width_px, height_px, scale)` once on initial non-empty
+/// size and once after each settled resize.
+pub fn Shell.request_size_at(mut s: Shell, now_ns: u64) -> Option<(u64, u32, u32, f32)> {
+    if s.request_pending {
+        s.request_pending = false
+        if s.page_rect.w > 0u32 && s.page_rect.h > 0u32 {
+            return .Some((s.generation, s.page_rect.w, s.page_rect.h, s.scale))
+        }
+        return .None
+    }
+    if s.resize_pending {
+        if now_ns >= s.resize_at_ns && now_ns - s.resize_at_ns >= s.settle_ns {
+            s.resize_pending = false
+            if s.page_rect.w > 0u32 && s.page_rect.h > 0u32 {
+                return .Some((s.generation, s.page_rect.w, s.page_rect.h, s.scale))
+            }
+        }
+    }
+    .None
+}
+
+pub fn Shell.request_size(mut s: Shell) -> Option<(u64, u32, u32, f32)> {
+    s.request_size_at(std.perf.now_ns())
+}
+
+/// Sets both the committed address and the visible address field text.
+pub fn Shell.set_address(mut s: Shell, text: str) {
+    s.committed_address = text.clone()
+    s.address = text.clone()
+}
+
+/// Applies user editing to the address field, recording only text length.
+pub fn Shell.edit_address(mut s: Shell, move text: str) {
+    let now_ns = std.perf.now_ns()
+    s.address = move text
+    let len = s.address.len()
+    if !s.first_char_seen && len > 0u64 {
+        s.first_char_seen = true
+        s.first_char_pending = true
+        s.first_char_len = len
+        s.first_char_ns = now_ns
+    }
+    s.address_changed_pending = true
+    s.address_changed_len = len
+    s.address_changed_ns = now_ns
+}
+
+/// Restores the address field to its committed text (Escape).
+pub fn Shell.revert_address(mut s: Shell) -> bool {
+    if s.address == s.committed_address { return false }
+    s.address = s.committed_address.clone()
+    s.address_changed_pending = true
+    s.address_changed_len = s.address.len()
+    s.address_changed_ns = std.perf.now_ns()
+    true
+}
+
+pub fn Shell.set_title(mut s: Shell, title: str) {
+    s.title = title.clone()
+}
+
+/// Uploads any pending accepted page frame through `Presenter`, moving the CPU
+/// frame out so no duplicate pixel buffer stays in `Shell`.
+pub fn Shell.sync_presenter(mut s: Shell, mut p: Presenter, mut sh: ui.Window) -> PresentResult needs { ui.WindowHost } {
+    if !s.page_frame_dirty { return .Shown }
+    s.page_frame_dirty = false
+    let pending = std.mem.replace(mut s.page_frame, .None)
+    match move pending {
+        .Some(frame) => {
+            let res = Presenter.present(mut p, mut sh, frame)
+            if res is .Shown {
+                s.img = p.img
+            }
+            res
+        }
+        .None => .Shown
+    }
+}
+
+// ---------------------------------------------------------------------------
+// UI wiring and drawing
+
+@derive(Copy, Eq)
+pub enum ShellMsgKind {
+    AddressChanged
+    RevertAddress
+    FocusAddress
+}
+
+pub struct ShellMsg {
+    pub kind: ShellMsgKind
+    pub text: str = ""
+}
+
+pub fn shell_toolbar_id() -> ui.Id {
+    ui.key("root").child("toolbar")
+}
+
+pub fn shell_ring_id() -> ui.Id {
+    ui.key("root").child("toolbar").child("address_ring")
+}
+
+pub fn shell_field_id() -> ui.Id {
+    ui.key("root").child("toolbar").child("address_ring").child("url")
+}
+
+pub fn shell_divider_id() -> ui.Id {
+    ui.key("root").child("divider")
+}
+
+pub fn shell_page_area_id() -> ui.Id {
+    ui.key("root").child("page_area")
+}
+
+priv fn shell_on_field_change(move next: str) -> ShellMsg {
+    ShellMsg { kind: .AddressChanged, text: move next }
+}
+
+pub fn shell_on(mut s: Shell, move msg: ShellMsg, move cmds: ui.Cmds<ShellMsg>) -> ui.Cmds<ShellMsg> {
+    match msg.kind {
+        .AddressChanged => {
+            s.edit_address(move msg.text)
+        }
+        .RevertAddress => {
+            let _ = s.revert_address()
+        }
+        .FocusAddress => {
+            cmds.focus(shell_field_id())
+        }
+    }
+    move cmds
+}
+
+pub fn shell_draw(s: Shell, mut v: ui.View<ShellMsg>) {
+    let pal = ShellPalette.for_theme(s.theme)
+    let safe_tb = if s.titlebar_pt > 0.0 { s.titlebar_pt } else { 0.0 }
+    let safe_scale = if s.scale > 0.0 { s.scale } else { 1.0 }
+
+    let root_st = v.style(ui.Style {
+        bg: .Some(pal.surface)
+        pad: ui.Insets.zero()
+        radius: 0.0
+    })
+    let toolbar_st = v.style(ui.Style {
+        bg: .Some(pal.surface)
+        pad: ui.Insets {
+            top: safe_tb + TOOLBAR_PAD_Y_PT
+            left: TOOLBAR_PAD_X_PT
+            right: TOOLBAR_PAD_X_PT
+            bottom: TOOLBAR_PAD_Y_PT
+        }
+        radius: 0.0
+    })
+    let ring_st = v.style(ui.Style {
+        pad: ui.Insets.all(FOCUS_RING_PAD_PT)
+        radius: FOCUS_RING_RADIUS_PT
+        border_w: if s.address_focused { FOCUS_RING_W_PT } else { 0.0 }
+        border: if s.address_focused { .Some(pal.accent) } else { .None }
+    })
+    let addr_font = ui.Font.sized(ADDRESS_FONT_PT, ui.FACE_REGULAR)
+    let field_st = v.style(ui.Style {
+        bg: .Some(pal.field_bg)
+        color: .Some(if s.address.is_empty() { pal.muted } else { pal.text })
+        caret_ink: .Some(pal.text)
+        font: addr_font
+        pad: ui.Insets.xy(12.0, 6.0)
+        radius: ADDRESS_RADIUS_PT
+    })
+    let divider_st = v.style(ui.Style {
+        bg: .Some(pal.divider)
+        radius: 0.0
+    })
+    let page_area_st = v.style(ui.Style {
+        bg: .Some(pal.surface)
+        pad: ui.Insets.zero()
+        radius: 0.0
+        clip_children: true
+    })
+
+    v.col("root", ui.Box { w: .Fill, h: .Fill, gap: 0.0, style: root_st }) { mut v =>
+        v.key(ui.KeyIn.Char { ch: 'l' }, ui.Mods { cmd: true }, ShellMsg { kind: .FocusAddress })
+        v.col("toolbar", ui.Box {
+            w: .Fill
+            h: .Fixed { pt: safe_tb + TOOLBAR_H_PT }
+            gap: 0.0
+            style: toolbar_st
+        }) { mut v =>
+            v.col("address_ring", ui.Box {
+                w: .Fill
+                h: .Fixed { pt: ADDRESS_H_PT + FOCUS_RING_PAD_PT * 2.0 }
+                gap: 0.0
+                style: ring_st
+            }) { mut v =>
+                v.field(
+                    "url",
+                    ADDRESS_ACCESSIBLE_NAME,
+                    s.address,
+                    ui.FieldSpec {
+                        w: ui.Sizing.Fill
+                        h: ui.Sizing.Fixed { pt: ADDRESS_H_PT }
+                        font: .Some(addr_font)
+                        style: field_st
+                    },
+                    shell_on_field_change,
+                )
+                v.on_key(ui.KeyIn.Escape, ui.Mods {}, ShellMsg { kind: .RevertAddress })
+            }
+        }
+        v.rect("divider", ui.Box {
+            w: .Fill
+            h: .Fixed { pt: DIVIDER_H_PT }
+            style: divider_st
+        })
+        v.col("page_area", ui.Box {
+            w: .Fill
+            h: .Fill
+            gap: 0.0
+            style: page_area_st
+        }) { mut v =>
+            match s.view {
+                .Empty => {}
+                .Loading => {
+                    let body_font = ui.Font { line_height: BODY_LINE_H_PT, ..ui.Font.sized(BODY_FONT_PT, ui.FACE_REGULAR) }
+                    let loading_st = v.style(ui.Style {
+                        color: .Some(pal.muted)
+                        font: body_font
+                    })
+                    v.col("loading_box", ui.Box {
+                        w: .Fill
+                        h: .Hug
+                        max_w: MESSAGE_MAX_W_PT
+                        pad: ui.Insets.all(MESSAGE_PAD_PT)
+                    }) { mut v =>
+                        v.text_box("loading_text", LOADING_MESSAGE, ui.Sizing.Fill, ui.Sizing.Hug, loading_st)
+                    }
+                }
+                .Page => {
+                    if !s.img.is_none() && s.presented_w_px > 0u32 && s.presented_h_px > 0u32 {
+                        let img_st = v.style(ui.Style { radius: 0.0 })
+                        let img_w_pt = s.presented_w_px.to_f32() / safe_scale
+                        let img_h_pt = s.presented_h_px.to_f32() / safe_scale
+                        v.image_styled("page_img", ui.Size { w: img_w_pt, h: img_h_pt }, s.img, img_st)
+                    }
+                }
+                .Message => {
+                    let body_font = ui.Font { line_height: BODY_LINE_H_PT, ..ui.Font.sized(BODY_FONT_PT, ui.FACE_REGULAR) }
+                    let msg_st = v.style(ui.Style {
+                        color: .Some(pal.text)
+                        font: body_font
+                    })
+                    v.col("message_box", ui.Box {
+                        w: .Fill
+                        h: .Hug
+                        max_w: MESSAGE_MAX_W_PT
+                        pad: ui.Insets.all(MESSAGE_PAD_PT)
+                    }) { mut v =>
+                        v.text_box("message_text", s.message, ui.Sizing.Fill, ui.Sizing.Hug, msg_st)
+                    }
+                }
+            }
+        }
+    }
+}

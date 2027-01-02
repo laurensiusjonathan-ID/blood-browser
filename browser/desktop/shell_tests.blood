@@ -1,0 +1,287 @@
+/// Unit tests for the desktop window shell state machine, message mapping,
+/// layout geometry, focus ring, Escape/Enter key handling and clipping (E01-S4).
+namespace browser.desktop
+
+priv fn test_page_img_id() -> ui.Id {
+    shell_page_area_id().child("page_img")
+}
+
+priv fn test_message_text_id() -> ui.Id {
+    shell_page_area_id().child("message_box").child("message_text")
+}
+
+priv fn solid_frame(w: u32, h: u32, r: u8, g: u8, b: u8) -> engine.Frame fails { engine.FrameError } {
+    let n = w.to_u64() * h.to_u64()
+    let v: Vec<u8> = Vec.with_capacity<u8>(n * 4u64)
+    for _ in 0u64..n {
+        v.push(r)
+        v.push(g)
+        v.push(b)
+        v.push(255u8)
+    }
+    engine.Frame.new(w, h, w.to_u64() * 4u64, move v)?
+}
+
+test "shell initial size produces generation 1 immediately and then None" {
+    let s = Shell.new(640.0, 480.0, 1.0, 0.0, .Light)
+    assert s.view is PageView.Empty
+    assert s.title == "Blood Browser"
+    assert s.generation == 1u64
+    assert s.page_rect == PixelRect { x: 0u32, y: 49u32, w: 640u32, h: 431u32 }
+
+    let .Some(first) = s.request_size_at(0u64) else { assert false; return }
+    assert first.0 == 1u64 && first.1 == 640u32 && first.2 == 431u32 && first.3 == 1.0
+    assert s.request_size_at(100000000u64) is .None
+}
+
+test "page rect accounts for scale and macOS titlebar inset" {
+    assert compute_page_rect(480.0, 360.0, 1.0, 0.0) == PixelRect { x: 0u32, y: 49u32, w: 480u32, h: 311u32 }
+    assert compute_page_rect(480.0, 360.0, 2.0, 0.0) == PixelRect { x: 0u32, y: 98u32, w: 960u32, h: 622u32 }
+    assert compute_page_rect(480.0, 360.0, 2.0, 28.0) == PixelRect { x: 0u32, y: 154u32, w: 960u32, h: 566u32 }
+    // Window shorter than toolbar + divider clamps page height to 0 without underflow.
+    let tiny = compute_page_rect(200.0, 40.0, 1.0, 0.0)
+    assert tiny.w == 200u32 && tiny.h == 0u32
+}
+
+test "stale page frames are ignored and never replace newer frames" {
+    let s = Shell.new(480.0, 360.0, 1.0, 0.0, .Light)
+    let _ = s.request_size_at(0u64)
+
+    // Generation 0 is always rejected.
+    assert !s.set_page(0u64, solid_frame(480u32, 311u32, 10u8, 20u8, 30u8)?)
+    assert s.view is PageView.Empty
+
+    // Generation 1 is accepted.
+    assert s.set_page(1u64, solid_frame(480u32, 311u32, 10u8, 20u8, 30u8)?)
+    assert s.view is PageView.Page
+    assert s.shown_generation == 1u64
+    assert s.presented_w_px == 480u32 && s.presented_h_px == 311u32
+
+    // Resize bumps generation immediately: old generation 1 frame cannot replace after resize.
+    assert s.note_resize_at(600.0, 440.0, 1.0, 0.0, 10000000u64)
+    assert s.generation == 2u64
+    assert s.page_rect == PixelRect { x: 0u32, y: 49u32, w: 600u32, h: 391u32 }
+    assert !s.set_page(1u64, solid_frame(480u32, 311u32, 255u8, 0u8, 0u8)?)
+    assert s.shown_generation == 1u64
+    // Unsettled resize emits no request yet.
+    assert s.request_size_at(10000000u64 + RESIZE_SETTLE_NS - 1u64) is .None
+    // Once settled, emits generation 2 with the new size.
+    let .Some(req2) = s.request_size_at(10000000u64 + RESIZE_SETTLE_NS) else { assert false; return }
+    assert req2.0 == 2u64 && req2.1 == 600u32 && req2.2 == 391u32 && req2.3 == 1.0
+    assert s.request_size_at(10000000u64 + RESIZE_SETTLE_NS + 1000u64) is .None
+
+    // Generation 2 frame is accepted; a subsequent late generation 1 frame is ignored.
+    assert s.set_page(2u64, solid_frame(600u32, 391u32, 0u8, 128u8, 255u8)?)
+    assert s.shown_generation == 2u64
+    assert s.presented_w_px == 600u32 && s.presented_h_px == 391u32
+    assert !s.set_page(1u64, solid_frame(480u32, 311u32, 255u8, 0u8, 0u8)?)
+    assert s.shown_generation == 2u64
+    assert s.presented_w_px == 600u32 && s.presented_h_px == 391u32
+}
+
+test "rapid repeated resizes coalesce into one settled request at newest size" {
+    let s = Shell.new(480.0, 360.0, 1.0, 0.0, .Light)
+    let _ = s.request_size_at(0u64)
+
+    assert s.note_resize_at(500.0, 370.0, 1.0, 0.0, 10000000u64)
+    assert s.request_size_at(20000000u64) is .None
+    assert s.note_resize_at(540.0, 390.0, 1.0, 0.0, 25000000u64)
+    assert s.request_size_at(40000000u64) is .None
+    assert s.note_resize_at(620.0, 450.0, 1.0, 0.0, 45000000u64)
+    // Duplicate resize with identical size is a no-op.
+    assert !s.note_resize_at(620.0, 450.0, 1.0, 0.0, 50000000u64)
+    assert s.request_size_at(45000000u64 + RESIZE_SETTLE_NS - 1u64) is .None
+    let .Some(r2) = s.request_size_at(45000000u64 + RESIZE_SETTLE_NS) else { assert false; return }
+    assert r2.0 == 2u64 && r2.1 == 620u32 && r2.2 == 401u32 && r2.3 == 1.0
+
+    // A second separate resize after settling increments to generation 3.
+    assert s.note_resize_at(700.0, 500.0, 1.0, 0.0, 200000000u64)
+    let .Some(r3) = s.request_size_at(200000000u64 + RESIZE_SETTLE_NS) else { assert false; return }
+    assert r3.0 == 3u64 && r3.1 == 700u32 && r3.2 == 451u32 && r3.3 == 1.0
+    assert !s.set_page(2u64, solid_frame(620u32, 401u32, 1u8, 2u8, 3u8)?)
+    assert s.set_page(3u64, solid_frame(700u32, 451u32, 4u8, 5u8, 6u8)?)
+}
+
+test "set_page rejects invalid frames before mutating shell state" {
+    let s = Shell.new(480.0, 360.0, 1.0, 0.0, .Light)
+    let _ = s.request_size_at(0u64)
+    let bad = engine.Frame { width: 16u32, height: 16u32, stride: 64u64, pixels: Vec.zeroed_u8(64u64) }
+    assert !s.set_page(1u64, move bad)
+    assert s.view is PageView.Empty
+    assert s.shown_generation == 0u64
+}
+
+test "messages map all fixed codes and respect generation ordering" {
+    assert refusal_message_for("outside_directory") == "Dokumen ditolak: di luar direktori yang diizinkan"
+    assert refusal_message_for("not_a_file") == "Dokumen ditolak: bukan berkas biasa"
+    assert refusal_message_for("too_large") == "Dokumen ditolak: ukuran berkas melebihi batas"
+    assert refusal_message_for("sandbox") == "Dokumen ditolak: sandbox tidak tersedia"
+    assert refusal_message_for("other") == "Dokumen ditolak: tidak dapat dibuka"
+    assert refusal_message_for("unknown_code") == "Dokumen ditolak: tidak dapat dibuka"
+    assert probe_message_for_code("load_failed") is .Some("Halaman gagal dimuat")
+    assert probe_message_for_code("bogus") is .None
+
+    let s = Shell.new(480.0, 360.0, 1.0, 0.0, .Light)
+    let _ = s.request_size_at(0u64)
+    assert s.set_message(1u64, LOAD_FAILED_MESSAGE)
+    assert s.view is PageView.Message
+    assert s.message == "Halaman gagal dimuat"
+
+    // Resize preserves the displayed message while rejecting stale replacements.
+    assert s.note_resize_at(520.0, 380.0, 1.0, 0.0, 10000000u64)
+    assert s.view is PageView.Message
+    assert s.message == "Halaman gagal dimuat"
+    assert !s.set_message(1u64, refusal_message_for("sandbox"))
+    assert s.message == "Halaman gagal dimuat"
+    assert s.set_message(2u64, refusal_message_for("sandbox"))
+    assert s.message == "Dokumen ditolak: sandbox tidak tersedia"
+}
+
+test "address editing, Enter no-op and Escape restoration in Scene" {
+    let s = Shell.new(640.0, 480.0, 1.0, 0.0, .Light)
+    s.set_address("panduan.html")
+    let w = ui.Scene.open<ShellMsg>(64u64, 640.0, 480.0)
+    let sh = ui.FakeShell {}
+    let text_sys = ui.OutlineText { advance: 8.5 }
+
+    let _ = w.step_with(s, mut sh, text_sys, shell_draw)
+    w.input_with(mut s, ui.Input.Focus { id: shell_field_id() }, shell_draw, shell_on)
+    s.address_focused = w.focused() == shell_field_id()
+    assert s.address_focused
+
+    // Typing appends without a click.
+    w.input_with(mut s, ui.Input.Key { key: ui.KeyIn.Char { ch: 'x' }, mods: ui.Mods {} }, shell_draw, shell_on)
+    assert s.address == "panduan.htmlx"
+
+    // Enter does nothing and keeps focus and text.
+    w.input_with(mut s, ui.Input.Key { key: ui.KeyIn.Enter, mods: ui.Mods {} }, shell_draw, shell_on)
+    assert s.address == "panduan.htmlx"
+    assert w.focused() == shell_field_id()
+
+    // Escape restores the original committed text and keeps focus.
+    w.input_with(mut s, ui.Input.Key { key: ui.KeyIn.Escape, mods: ui.Mods {} }, shell_draw, shell_on)
+    assert s.address == "panduan.html"
+    assert w.focused() == shell_field_id()
+}
+
+test "shell layout dimensions, focus ring and oversized image clipping" {
+    for th in [ShellTheme.Light, ShellTheme.Dark] {
+        let s = Shell.new(640.0, 480.0, 1.0, 0.0, th)
+        s.address_focused = true
+        s.view = .Page
+        s.img = ui.ImageId { raw: 1u32 }
+        s.presented_w_px = 900u32
+        s.presented_h_px = 700u32
+
+        let w = ui.Scene.open<ShellMsg>(64u64, 640.0, 480.0)
+        let sh = ui.Window.headless(if th is .Dark { .Dark } else { .Light })
+        let text_sys = ui.OutlineText { advance: 8.5 }
+        let _ = w.step_with(s, mut sh, text_sys, shell_draw)
+
+        let tb = w.rect_of(shell_toolbar_id()) ?? ui.Rect.zero()
+        let ring = w.rect_of(shell_ring_id()) ?? ui.Rect.zero()
+        let fld = w.rect_of(shell_field_id()) ?? ui.Rect.zero()
+        let div = w.rect_of(shell_divider_id()) ?? ui.Rect.zero()
+        let page = w.rect_of(shell_page_area_id()) ?? ui.Rect.zero()
+        let img = w.rect_of(test_page_img_id()) ?? ui.Rect.zero()
+
+        assert tb == ui.Rect.new(0.0, 0.0, 640.0, 48.0)
+        assert ring == ui.Rect.new(8.0, 4.0, 624.0, 40.0)
+        assert fld == ui.Rect.new(12.0, 8.0, 616.0, 32.0)
+        assert div == ui.Rect.new(0.0, 48.0, 640.0, 1.0)
+        assert page == ui.Rect.new(0.0, 49.0, 640.0, 431.0)
+        // Oversized image keeps its exact 1:1 point dimensions while page_area clips it.
+        assert img == ui.Rect.new(0.0, 49.0, 900.0, 700.0)
+        let page_ix = w.slab.shown.find(shell_page_area_id()) ?? 0u64
+        assert w.slab.shown.style[page_ix].clip_children
+        let ring_ix = w.slab.shown.find(shell_ring_id()) ?? 0u64
+        assert w.slab.shown.style[ring_ix].border_w == 2.0
+        assert w.slab.shown.style[ring_ix].border == .Some(ShellPalette.for_theme(th).accent)
+        let fld_ix = w.slab.shown.find(shell_field_id()) ?? 0u64
+        assert w.slab.shown.style[fld_ix].radius == 9.0
+        assert w.slab.shown.style[fld_ix].font.effective_pt() == 14.0
+        // Accessible name on the address field mark is "Alamat".
+        let found_label = false
+        for m in w.slab.v.decl.marks {
+            if m.node.to_u64() == fld_ix {
+                if m.field_label is .Some(span) {
+                    let lo = span.0.to_u64()
+                    let hi = lo + span.1.to_u64()
+                    let raw: Vec<u8> = Vec.zeroed_u8(hi - lo)
+                    raw.copy_from_slice(0u64, w.slab.v.decl.bytes.view_of(), lo, hi - lo)
+                    let label = raw.into_str()?
+                    assert label == "Alamat"
+                    found_label = true
+                }
+            }
+        }
+        assert found_label
+    }
+}
+
+test "message wraps inside narrow page area and stays clipped below divider" {
+    let s = Shell.new(260.0, 300.0, 1.0, 0.0, .Light)
+    let _ = s.request_size_at(0u64)
+    assert s.set_message(1u64, refusal_message_for("outside_directory"))
+
+    let w = ui.Scene.open<ShellMsg>(64u64, 260.0, 300.0)
+    let sh = ui.FakeShell {}
+    let text_sys = ui.OutlineText { advance: 8.5 }
+    let _ = w.step_with(s, mut sh, text_sys, shell_draw)
+
+    let page = w.rect_of(shell_page_area_id()) ?? ui.Rect.zero()
+    let msg = w.rect_of(test_message_text_id()) ?? ui.Rect.zero()
+    assert page == ui.Rect.new(0.0, 49.0, 260.0, 251.0)
+    assert msg.x >= page.x && msg.right() <= page.right()
+    assert msg.y >= page.y
+    // 50 chars * 8.5 pt > 212 pt inner width, so it must wrap onto multiple lines.
+    assert msg.h > BODY_LINE_H_PT
+}
+
+test "macOS titlebar inset shifts toolbar, divider and page area down" {
+    let s = Shell.new(480.0, 360.0, 1.0, 28.0, .Light)
+    let w = ui.Scene.open<ShellMsg>(64u64, 480.0, 360.0)
+    let sh = ui.FakeShell {}
+    let text_sys = ui.OutlineText { advance: 8.5 }
+    let _ = w.step_with(s, mut sh, text_sys, shell_draw)
+
+    let tb = w.rect_of(shell_toolbar_id()) ?? ui.Rect.zero()
+    let fld = w.rect_of(shell_field_id()) ?? ui.Rect.zero()
+    let div = w.rect_of(shell_divider_id()) ?? ui.Rect.zero()
+    let page = w.rect_of(shell_page_area_id()) ?? ui.Rect.zero()
+    assert tb == ui.Rect.new(0.0, 0.0, 480.0, 76.0)
+    assert fld == ui.Rect.new(12.0, 36.0, 456.0, 32.0)
+    assert div == ui.Rect.new(0.0, 76.0, 480.0, 1.0)
+    assert page == ui.Rect.new(0.0, 77.0, 480.0, 283.0)
+}
+
+test "shell probe options validate strictly" {
+    assert shell_options_valid(["--shell-probe"])
+    assert shell_options_valid(["--shell-probe", "--width", "480", "--height", "360", "--theme", "dark"])
+    assert shell_options_valid(["--shell-probe", "--theme", "light", "--ui-scale", "2000"])
+    assert !shell_options_valid(["--shell-probe", "--width"])
+    assert !shell_options_valid(["--shell-probe", "--width", "0"])
+    assert !shell_options_valid(["--shell-probe", "--height", "99999"])
+    assert !shell_options_valid(["--shell-probe", "--theme", "sepia"])
+    assert !shell_options_valid(["--shell-probe", "--theme", "light", "--theme", "dark"])
+    assert !shell_options_valid(["--shell-probe", "--ui-scale", "500"])
+    assert !shell_options_valid(["--shell-probe", "--bogus", "1"])
+}
+
+test "shell probe stdin commands parse strictly" {
+    assert parse_shell_command("   ") is ShellCmd.Ignore
+    assert parse_shell_command("close") is ShellCmd.Close
+    assert parse_shell_command("quit") is ShellCmd.Close
+    assert parse_shell_command("loading 3") is ShellCmd.Loading { gen: 3u64 }
+    assert parse_shell_command("empty 4") is ShellCmd.Empty { gen: 4u64 }
+    assert parse_shell_command("frame 2 pattern") is ShellCmd.FramePattern { gen: 2u64, w: 0u32, h: 0u32 }
+    assert parse_shell_command("frame 2 pattern 640 431") is ShellCmd.FramePattern { gen: 2u64, w: 640u32, h: 431u32 }
+    assert parse_shell_command("frame 2 solid ff00ffff 800 600") is ShellCmd.FrameSolid { gen: 2u64, color: 0xFF00FFFFu32, w: 800u32, h: 600u32 }
+    assert parse_shell_command("message 2 sandbox") is ShellCmd.Message { gen: 2u64, .. }
+    assert parse_shell_command("message 2 load_failed") is ShellCmd.Message { gen: 2u64, .. }
+    assert parse_shell_command("message 2 unknown") is ShellCmd.BadCommand
+    assert parse_shell_command("frame 2 solid zzzz") is ShellCmd.BadCommand
+    assert parse_shell_command("frame 2 pattern 0 100") is ShellCmd.BadCommand
+    assert parse_shell_command("unknown_cmd") is ShellCmd.BadCommand
+}
+

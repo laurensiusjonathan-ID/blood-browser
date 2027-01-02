@@ -1,0 +1,582 @@
+/// The --shell-probe desktop mode (E01-S4).
+///
+/// Opens the desktop window shell with toolbar, focused "Alamat" address field,
+/// 1 px divider and clipped page area. Reads simple commands on stdin:
+///   - `frame <gen> pattern [<w> <h>]`
+///   - `frame <gen> solid <rrggbbaa> [<w> <h>]`
+///   - `message <gen> <code>` (outside_directory, not_a_file, too_large, sandbox, other, load_failed)
+///   - `loading <gen>`
+///   - `empty <gen>`
+///   - `commit_address_sample`
+///   - `close` (or `quit`)
+///
+/// Prints one JSON object per line on stdout (open, first_frame, first_char,
+/// address_changed, resize, page, message, loading, empty, close). Typed text
+/// is never written to stdout or stderr, only its length.
+namespace browser.desktop
+
+@derive(Copy)
+priv struct ShellArgs {
+    pub width: u64
+    pub height: u64
+    pub theme: ShellTheme
+    pub ui_scale_milli: u64
+}
+
+priv fn parse_shell_args(a: [str]) -> Option<ShellArgs> {
+    if a.is_empty() || a[0] != "--shell-probe" { return .None }
+    let width = SHELL_DEFAULT_W_PT.to_u64()
+    let height = SHELL_DEFAULT_H_PT.to_u64()
+    let theme = system_theme()
+    let ui_scale_milli = 0u64
+    let has_w = false
+    let has_h = false
+    let has_theme = false
+    let has_scale = false
+    let i = 1u64
+    while i < a.len() {
+        let opt = a[i]
+        if i + 1u64 >= a.len() { return .None }
+        let val = a[i + 1u64]
+        if opt == "--width" {
+            if has_w || !u64_arg(val) { return .None }
+            let n = parse_u64_arg(val)
+            if n == 0u64 || n > engine.MAX_SIDE.to_u64() { return .None }
+            width = n
+            has_w = true
+        } else if opt == "--height" {
+            if has_h || !u64_arg(val) { return .None }
+            let n = parse_u64_arg(val)
+            if n == 0u64 || n > engine.MAX_SIDE.to_u64() { return .None }
+            height = n
+            has_h = true
+        } else if opt == "--theme" {
+            if has_theme { return .None }
+            if val == "light" {
+                theme = .Light
+            } else if val == "dark" {
+                theme = .Dark
+            } else {
+                return .None
+            }
+            has_theme = true
+        } else if opt == "--ui-scale" {
+            if has_scale || !u64_arg(val) { return .None }
+            let n = parse_u64_arg(val)
+            if n < 750u64 || n > 2000u64 { return .None }
+            ui_scale_milli = n
+            has_scale = true
+        } else {
+            return .None
+        }
+        i += 2u64
+    }
+    .Some(ShellArgs { width, height, theme, ui_scale_milli })
+}
+
+pub fn shell_options_valid(a: [str]) -> bool {
+    parse_shell_args(a).is_some()
+}
+
+// ---------------------------------------------------------------------------
+// Stdin commands
+
+priv enum ShellCmd {
+    FramePattern { gen: u64, w: u32, h: u32 }
+    FrameSolid { gen: u64, color: u32, w: u32, h: u32 }
+    Message { gen: u64, code: str }
+    Loading { gen: u64 }
+    Empty { gen: u64 }
+    CommitAddressSample
+    Close
+    BadCommand
+    Ignore
+}
+
+priv fn parse_dim_pair(sw: str, sh: str) -> Option<(u32, u32)> {
+    if !u64_arg(sw) || !u64_arg(sh) { return .None }
+    let w = parse_u64_arg(sw)
+    let h = parse_u64_arg(sh)
+    if w == 0u64 || h == 0u64 || w > engine.MAX_SIDE.to_u64() || h > engine.MAX_SIDE.to_u64() {
+        return .None
+    }
+    .Some((w.to_u32(), h.to_u32()))
+}
+
+priv fn parse_shell_command(line: str) -> ShellCmd {
+    let raw = std.text.splitn(line, " ", 8)
+    let toks: Vec<str> = Vec.new()
+    for i in 0..raw.len() {
+        let t = std.text.trim(raw[i])
+        if !t.is_empty() { toks.push(t) }
+    }
+    if toks.len() == 0u64 { return .Ignore }
+    let head = toks[0]
+    if head == "frame" {
+        if toks.len() < 3u64 || !u64_arg(toks[1]) { return .BadCommand }
+        let gen = parse_u64_arg(toks[1])
+        if toks[2] == "pattern" {
+            if toks.len() == 3u64 {
+                return .FramePattern { gen, w: 0u32, h: 0u32 }
+            }
+            if toks.len() == 5u64 {
+                let .Some((w, h)) = parse_dim_pair(toks[3], toks[4]) else { return .BadCommand }
+                return .FramePattern { gen, w, h }
+            }
+            return .BadCommand
+        }
+        if toks[2] == "solid" {
+            if toks.len() < 4u64 || !rgba_arg(toks[3]) { return .BadCommand }
+            let color = parse_rgba(toks[3])
+            if toks.len() == 4u64 {
+                return .FrameSolid { gen, color, w: 0u32, h: 0u32 }
+            }
+            if toks.len() == 6u64 {
+                let .Some((w, h)) = parse_dim_pair(toks[4], toks[5]) else { return .BadCommand }
+                return .FrameSolid { gen, color, w, h }
+            }
+            return .BadCommand
+        }
+        return .BadCommand
+    }
+    if head == "message" {
+        if toks.len() != 3u64 || !u64_arg(toks[1]) { return .BadCommand }
+        if probe_message_for_code(toks[2]).is_none() { return .BadCommand }
+        return .Message { gen: parse_u64_arg(toks[1]), code: toks[2].clone() }
+    }
+    if head == "loading" {
+        if toks.len() != 2u64 || !u64_arg(toks[1]) { return .BadCommand }
+        return .Loading { gen: parse_u64_arg(toks[1]) }
+    }
+    if head == "empty" {
+        if toks.len() != 2u64 || !u64_arg(toks[1]) { return .BadCommand }
+        return .Empty { gen: parse_u64_arg(toks[1]) }
+    }
+    if head == "commit_address_sample" && toks.len() == 1u64 {
+        return .CommitAddressSample
+    }
+    if (head == "close" || head == "quit") && toks.len() == 1u64 {
+        return .Close
+    }
+    .BadCommand
+}
+
+// ---------------------------------------------------------------------------
+// Synthetic frame builders and JSON helpers
+
+priv fn build_solid_frame(w: u32, h: u32, color: u32) -> engine.Frame fails { engine.FrameError } {
+    if w == 0u32 || h == 0u32 { fail .Empty }
+    if w > engine.MAX_SIDE || h > engine.MAX_SIDE { fail .TooLarge }
+    let r = ((color >> 24) & 0xFFu32).to_u8()
+    let g = ((color >> 16) & 0xFFu32).to_u8()
+    let b = ((color >> 8) & 0xFFu32).to_u8()
+    let a = (color & 0xFFu32).to_u8()
+    let count = w.to_u64() * h.to_u64()
+    let pixels: Vec<u8> = Vec.with_capacity<u8>(count * 4u64)
+    for _ in 0u64..count {
+        pixels.push(r)
+        pixels.push(g)
+        pixels.push(b)
+        pixels.push(a)
+    }
+    engine.Frame.new(w, h, w.to_u64() * 4u64, move pixels)?
+}
+
+priv fn pixel_rect_json(r: PixelRect) -> str {
+    "[${r.x},${r.y},${r.w},${r.h}]"
+}
+
+priv fn pt_rect_json(r: ui.Rect) -> str {
+    "[${(r.x + 0.5).to_i64()},${(r.y + 0.5).to_i64()},${(r.w + 0.5).to_i64()},${(r.h + 0.5).to_i64()}]"
+}
+
+priv fn theme_name(t: ShellTheme) -> str {
+    match t {
+        .Light => "light"
+        .Dark => "dark"
+    }
+}
+
+priv fn presenter_sha(p: Presenter) -> u64 {
+    if p.current_idx == POOL_NONE { 0u64 } else { fnv1a64(p.pool[p.current_idx].bytes.view_of()) }
+}
+
+priv fn emit_page_event(
+    start_ns: u64,
+    gen: u64,
+    shown_gen: u64,
+    status: str,
+    w_px: u32,
+    h_px: u32,
+    sha: u64,
+    rect: PixelRect,
+) -> bool needs { std.sys.Stdio } {
+    emit_line("{\"event\":\"page\",\"t_ms\":${elapsed_ms(std.perf.now_ns(), start_ns)},\"generation\":$gen,\"shown_generation\":$shown_gen,\"status\":\"$status\",\"w\":$w_px,\"h\":$h_px,\"frame_sha\":$sha,\"page_rect\":${pixel_rect_json(rect)}}")
+}
+
+priv fn apply_shell_frame(
+    mut s: Shell,
+    mut p: Presenter,
+    mut sh: ui.Window,
+    mut w: ui.Scene<ShellMsg>,
+    start_ns: u64,
+    cmd_gen: u64,
+    move frame: engine.Frame,
+) -> bool needs { ui.WindowHost, std.sys.Stdio } {
+    if !s.accepts_generation(cmd_gen) {
+        return emit_page_event(
+            start_ns,
+            cmd_gen,
+            s.shown_generation,
+            "ignored",
+            s.presented_w_px,
+            s.presented_h_px,
+            presenter_sha(p),
+            s.page_rect,
+        )
+    }
+    let checked = try validate_frame(frame)
+    let bad: RejectReason = match checked {
+        .Ok(_) => .None
+        .Err(r) => r
+    }
+    if !(bad is RejectReason.None) {
+        std.sys.Stdio.eprintln("desktop: frame_rejected:${reason_str(bad)}")
+        return emit_page_event(
+            start_ns,
+            cmd_gen,
+            s.shown_generation,
+            "rejected",
+            s.presented_w_px,
+            s.presented_h_px,
+            presenter_sha(p),
+            s.page_rect,
+        )
+    }
+
+    let prev_view = s.view
+    let prev_msg = s.message.clone()
+    let prev_gen = s.shown_generation
+    let prev_w = s.presented_w_px
+    let prev_h = s.presented_h_px
+
+    let _ = s.set_page(cmd_gen, move frame)
+    let res = s.sync_presenter(mut p, mut sh)
+    if res is PresentResult.Rejected {
+        s.view = prev_view
+        s.message = move prev_msg
+        s.shown_generation = prev_gen
+        s.presented_w_px = prev_w
+        s.presented_h_px = prev_h
+        std.sys.Stdio.eprintln("desktop: frame_rejected:${reason_str(p.reason)}")
+        return emit_page_event(
+            start_ns,
+            cmd_gen,
+            s.shown_generation,
+            "rejected",
+            s.presented_w_px,
+            s.presented_h_px,
+            presenter_sha(p),
+            s.page_rect,
+        )
+    }
+    w.invalidate()
+    let kind = w.step_host_with(s, mut sh, shell_draw)
+    if !(kind is ui.engine.FrameKind.Idle) {
+        let _ = sh.present(mut w, kind, w.wants_frame())
+    }
+    emit_page_event(
+        start_ns,
+        cmd_gen,
+        s.shown_generation,
+        "shown",
+        s.presented_w_px,
+        s.presented_h_px,
+        presenter_sha(p),
+        s.page_rect,
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Main loop
+
+pub fn run_shell_probe() -> u8 needs { ui.WindowHost, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc } {
+    let start_ns = std.perf.now_ns()
+    std.sys.Process.ignore_sigpipe()
+    let args = std.os.args()
+    let .Some(cfg) = parse_shell_args(args.view_of()) else {
+        std.sys.Stdio.eprintln("desktop: bad_arguments")
+        return 2u8
+    }
+
+    let sh = ui.Window.open(
+        cfg.width.to_f32(),
+        cfg.height.to_f32(),
+        DEFAULT_TITLE,
+        if cfg.theme is .Dark { .Dark } else { .Light },
+        ui.SurfaceMode.Standard {},
+    )
+    if !sh.is_open() {
+        std.sys.Stdio.eprintln("desktop: window_unavailable")
+        return 2u8
+    }
+    if cfg.ui_scale_milli > 0u64 {
+        let _ = sh.set_ui_scale(cfg.ui_scale_milli)
+    }
+    let (_, _, scale) = effective_display_scale(sh)
+    let px = sh.pixel_size()
+    let vw_pt = if px.w > 0 { px.w.to_f32() / scale } else { cfg.width.to_f32() }
+    let vh_pt = if px.h > 0 { px.h.to_f32() / scale } else { cfg.height.to_f32() }
+    let titlebar_pt = sh.titlebar_insets().top
+
+    let s = Shell.new(vw_pt, vh_pt, scale, titlebar_pt, cfg.theme)
+    let p = Presenter.new()
+    let w = ui.Scene.open<ShellMsg>(64u64, vw_pt, vh_pt)
+    let text_sys = ui.OutlineText { advance: 8.5 }
+    let field_id = shell_field_id()
+
+    let gpu_us = 0u64
+    let kind0 = w.step_host_with(s, mut sh, shell_draw)
+    if !(kind0 is ui.engine.FrameKind.Idle) {
+        gpu_us = sh.present(mut w, kind0, w.wants_frame())
+    }
+    w.input_with(mut s, ui.Input.Focus { id: field_id }, shell_draw, shell_on)
+    s.address_focused = w.focused() == field_id
+    w.invalidate()
+    let kind1 = w.step_host_with(s, mut sh, shell_draw)
+    if !(kind1 is ui.engine.FrameKind.Idle) {
+        gpu_us = sh.present(mut w, kind1, w.wants_frame())
+    }
+
+    let _ = s.request_size()
+    let output_ok = emit_line("{\"event\":\"open\",\"t_ms\":${elapsed_ms(std.perf.now_ns(), start_ns)},\"w\":${(s.viewport_w_pt + 0.5).to_i64()},\"h\":${(s.viewport_h_pt + 0.5).to_i64()},\"scale_milli\":${to_milli(s.scale)},\"titlebar_milli\":${to_milli(s.titlebar_pt)},\"theme\":\"${theme_name(s.theme)}\",\"generation\":${s.generation},\"page_rect\":${pixel_rect_json(s.page_rect)}}")
+    let tb_r = w.rect_of(shell_toolbar_id()) ?? ui.Rect.zero()
+    let rg_r = w.rect_of(shell_ring_id()) ?? ui.Rect.zero()
+    let fl_r = w.rect_of(field_id) ?? ui.Rect.zero()
+    let dv_r = w.rect_of(shell_divider_id()) ?? ui.Rect.zero()
+    let pg_r = w.rect_of(shell_page_area_id()) ?? ui.Rect.zero()
+    output_ok = output_ok && emit_line("{\"event\":\"first_frame\",\"t_ms\":${elapsed_ms(std.perf.now_ns(), start_ns)},\"focused\":${if s.address_focused { "true" } else { "false" }},\"gpu_us\":$gpu_us,\"toolbar_pt\":${pt_rect_json(tb_r)},\"ring_pt\":${pt_rect_json(rg_r)},\"field_pt\":${pt_rect_json(fl_r)},\"divider_pt\":${pt_rect_json(dv_r)},\"page_pt\":${pt_rect_json(pg_r)},\"page_rect\":${pixel_rect_json(s.page_rect)}}")
+
+    let stdin_fd = std.os.from_raw(0i32)
+    let ev: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(
+        16u64,
+        ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 },
+    )
+    let pending: Vec<u8> = Vec.new()
+    let chunk: buf<u8> = std.buf.filled<u8>(MAX_LINE_BYTES, 0u8)
+    let had_display = sh.window_display().is_some()
+    let close_reason = "closed"
+    let input_ok = true
+    let eof = false
+    let running = output_ok
+
+    while running && output_ok {
+        let had_line = index_of_byte(pending, 10u8) != std.u64.MAX
+        if !had_line && !eof && stdin_ready() {
+            let n = 0u64
+            {
+                let dst: [u8] = std.buf.slice_u8_mut(mut chunk, 0u64, MAX_LINE_BYTES)
+                n = std.os.read(stdin_fd, mut dst) catch {
+                    std.os.Errno { .. } => {
+                        std.sys.Stdio.eprintln("desktop: stdin_read_failed")
+                        input_ok = false
+                        running = false
+                        0u64
+                    }
+                }
+                for i in 0..n { pending.push(dst[i]) }
+            }
+            if n == 0u64 && running {
+                eof = true
+                if !pending.is_empty() { pending.push(10u8) }
+            }
+            let newline = index_of_byte(pending, 10u8)
+            if running && pending.len() > MAX_LINE_BYTES && newline > MAX_LINE_BYTES {
+                std.sys.Stdio.eprintln("desktop: stdin_line_too_long")
+                input_ok = false
+                running = false
+            }
+            had_line = index_of_byte(pending, 10u8) != std.u64.MAX
+        }
+
+        let n = {
+            let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev, 0u64, 16u64)
+            sh.poll_window(if had_line { 0u64 } else { 16u64 }, mut into, mut w, text_sys)
+        }
+        let geom_changed = false
+        for i in 0..n {
+            let cur = ev.get(i)
+            if cur.kind == ui.engine.EV_QUIT {
+                running = false
+                break
+            }
+            if cur.kind == ui.engine.EV_RESIZE {
+                let rw = cur.a.to_f32() / 16.0
+                let rh = cur.b.to_f32() / 16.0
+                let (_, _, next_scale) = effective_display_scale(sh)
+                let next_tb = sh.titlebar_insets().top
+                if s.note_resize(rw, rh, next_scale, next_tb) {
+                    geom_changed = true
+                }
+            }
+            if !sh.route_event_with(cur, mut w, mut s, shell_draw, shell_on) {
+                running = false
+                break
+            }
+        }
+        if !running { break }
+
+        // Live relayout inside poll_window can apply EV_RESIZE synchronously
+        // before returning, so also observe Scene.vp() directly.
+        let vp = w.vp()
+        let (_, _, cur_scale) = effective_display_scale(sh)
+        let cur_tb = sh.titlebar_insets().top
+        if s.note_resize(vp.w, vp.h, cur_scale, cur_tb) {
+            geom_changed = true
+        }
+
+        let now_focused = w.focused() == field_id
+        if now_focused != s.address_focused {
+            s.address_focused = now_focused
+            geom_changed = true
+        }
+        if geom_changed {
+            w.invalidate()
+        }
+
+        let kind = w.step_host_with(s, mut sh, shell_draw)
+        if !(kind is ui.engine.FrameKind.Idle) {
+            let _ = sh.present(mut w, kind, w.wants_frame())
+        }
+
+        if s.first_char_pending {
+            s.first_char_pending = false
+            output_ok = output_ok && emit_line("{\"event\":\"first_char\",\"t_ms\":${elapsed_ms(s.first_char_ns, start_ns)},\"len\":${s.first_char_len}}")
+        }
+        if s.address_changed_pending {
+            s.address_changed_pending = false
+            output_ok = output_ok && emit_line("{\"event\":\"address_changed\",\"t_ms\":${elapsed_ms(s.address_changed_ns, start_ns)},\"len\":${s.address_changed_len}}")
+        }
+        if s.request_size() is .Some(req) {
+            output_ok = output_ok && emit_line("{\"event\":\"resize\",\"t_ms\":${elapsed_ms(std.perf.now_ns(), start_ns)},\"generation\":${req.0},\"w\":${(s.viewport_w_pt + 0.5).to_i64()},\"h\":${(s.viewport_h_pt + 0.5).to_i64()},\"scale_milli\":${to_milli(req.3)},\"titlebar_milli\":${to_milli(s.titlebar_pt)},\"page_rect\":${pixel_rect_json(s.page_rect)}}")
+        }
+        if !output_ok { break }
+
+        if !had_line {
+            if eof { break }
+            continue
+        }
+
+        let nl = index_of_byte(pending, 10u8)
+        let line_bytes: Vec<u8> = Vec.zeroed_u8(nl)
+        line_bytes.copy_from_slice(0u64, pending.view_of(), 0u64, nl)
+        pending.consume(nl + 1u64)
+        let line = line_bytes.into_str() catch {
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("desktop: stdin_not_utf8")
+                input_ok = false
+                running = false
+                ""
+            }
+        }
+        if !running { break }
+
+        let cmd = parse_shell_command(line)
+        match move cmd {
+            .Close => { running = false }
+            .Ignore => {}
+            .BadCommand => { std.sys.Stdio.eprintln("desktop: bad_command") }
+            .CommitAddressSample => {
+                s.set_address("panduan.html")
+                w.invalidate()
+                let k2 = w.step_host_with(s, mut sh, shell_draw)
+                if !(k2 is ui.engine.FrameKind.Idle) {
+                    let _ = sh.present(mut w, k2, w.wants_frame())
+                }
+                output_ok = output_ok && emit_line("{\"event\":\"address_changed\",\"t_ms\":${elapsed_ms(std.perf.now_ns(), start_ns)},\"len\":${s.address.len()}}")
+            }
+            .FramePattern { gen, w: fw, h: fh } => {
+                let target_w = if fw > 0u32 { fw } else { s.page_rect.w }
+                let target_h = if fh > 0u32 { fh } else { s.page_rect.h }
+                let built = try engine.pattern_scaled(target_w, target_h)
+                match move built {
+                    .Ok(frame) => {
+                        output_ok = output_ok && apply_shell_frame(mut s, mut p, mut sh, mut w, start_ns, gen, move frame)
+                    }
+                    .Err(_) => {
+                        std.sys.Stdio.eprintln("desktop: frame_rejected:empty")
+                        output_ok = output_ok && emit_page_event(start_ns, gen, s.shown_generation, "rejected", s.presented_w_px, s.presented_h_px, presenter_sha(p), s.page_rect)
+                    }
+                }
+            }
+            .FrameSolid { gen, color, w: fw, h: fh } => {
+                let target_w = if fw > 0u32 { fw } else { s.page_rect.w }
+                let target_h = if fh > 0u32 { fh } else { s.page_rect.h }
+                let built = try build_solid_frame(target_w, target_h, color)
+                match move built {
+                    .Ok(frame) => {
+                        output_ok = output_ok && apply_shell_frame(mut s, mut p, mut sh, mut w, start_ns, gen, move frame)
+                    }
+                    .Err(_) => {
+                        std.sys.Stdio.eprintln("desktop: frame_rejected:empty")
+                        output_ok = output_ok && emit_page_event(start_ns, gen, s.shown_generation, "rejected", s.presented_w_px, s.presented_h_px, presenter_sha(p), s.page_rect)
+                    }
+                }
+            }
+            .Message { gen, code } => {
+                let .Some(text) = probe_message_for_code(code) else {
+                    std.sys.Stdio.eprintln("desktop: bad_command")
+                    continue
+                }
+                let ok = s.set_message(gen, text)
+                if ok {
+                    w.invalidate()
+                    let k2 = w.step_host_with(s, mut sh, shell_draw)
+                    if !(k2 is ui.engine.FrameKind.Idle) {
+                        let _ = sh.present(mut w, k2, w.wants_frame())
+                    }
+                }
+                let st = if ok { "shown" } else { "ignored" }
+                output_ok = output_ok && emit_line("{\"event\":\"message\",\"t_ms\":${elapsed_ms(std.perf.now_ns(), start_ns)},\"generation\":$gen,\"shown_generation\":${s.shown_generation},\"code\":\"$code\",\"status\":\"$st\"}")
+            }
+            .Loading { gen } => {
+                let ok = s.set_loading(gen)
+                if ok {
+                    w.invalidate()
+                    let k2 = w.step_host_with(s, mut sh, shell_draw)
+                    if !(k2 is ui.engine.FrameKind.Idle) {
+                        let _ = sh.present(mut w, k2, w.wants_frame())
+                    }
+                }
+                let st = if ok { "shown" } else { "ignored" }
+                output_ok = output_ok && emit_line("{\"event\":\"loading\",\"t_ms\":${elapsed_ms(std.perf.now_ns(), start_ns)},\"generation\":$gen,\"shown_generation\":${s.shown_generation},\"status\":\"$st\"}")
+            }
+            .Empty { gen } => {
+                let ok = s.set_empty(gen)
+                if ok {
+                    w.invalidate()
+                    let k2 = w.step_host_with(s, mut sh, shell_draw)
+                    if !(k2 is ui.engine.FrameKind.Idle) {
+                        let _ = sh.present(mut w, k2, w.wants_frame())
+                    }
+                }
+                let st = if ok { "shown" } else { "ignored" }
+                output_ok = output_ok && emit_line("{\"event\":\"empty\",\"t_ms\":${elapsed_ms(std.perf.now_ns(), start_ns)},\"generation\":$gen,\"shown_generation\":${s.shown_generation},\"status\":\"$st\"}")
+            }
+        }
+    }
+
+    let _ = std.os.into_raw(stdin_fd)
+    let lost_display = std.os.linux() && had_display && sh.window_display().is_none()
+    if lost_display {
+        close_reason = "display_lost"
+    }
+    sh.close()
+    output_ok = output_ok && emit_line("{\"event\":\"close\",\"t_ms\":${elapsed_ms(std.perf.now_ns(), start_ns)},\"reason\":\"$close_reason\"}")
+    if lost_display {
+        std.sys.Stdio.eprintln("desktop: display_lost")
+        return 1u8
+    }
+    if !input_ok { return 1u8 }
+    if output_ok { 0u8 } else { 1u8 }
+}
