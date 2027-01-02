@@ -272,6 +272,17 @@ def _try_parse_json_container(text):
     return parsed if isinstance(parsed, (dict, list)) else None
 
 
+def _try_parse_json_str(text):
+    stripped = text.strip()
+    if len(stripped) < 2 or stripped[0] != '"' or stripped[-1] != '"':
+        return None
+    try:
+        parsed = json.loads(stripped)
+    except ValueError:
+        return None
+    return parsed if isinstance(parsed, str) else None
+
+
 def scan_json_text(text, literals, regexes):
     """Scan JSON documents, JSON lines, nested JSON strings (to depth 5), and credential pairs."""
     hits = []
@@ -290,6 +301,15 @@ def scan_json_text(text, literals, regexes):
                 add("nested_json_depth", "json_nesting_limit")
             else:
                 walk(inner, depth + 1)
+            return
+        inner_text = _try_parse_json_str(s)
+        if inner_text is not None:
+            if depth >= MAX_JSON_NESTING_DEPTH:
+                add("nested_json_depth", "json_nesting_limit")
+            else:
+                for hit in scan_text(inner_text, literals, regexes):
+                    add(*hit)
+                scan_nested_json_str(inner_text, depth + 1)
             return
         if "\n" in s:
             for line in s.splitlines():

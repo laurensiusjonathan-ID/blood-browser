@@ -349,7 +349,12 @@ def _extract_window_evidence(report):
             })
         else:
             if passed:
-                if obs.get("different") is not True or any(not _is_pos_int(obs.get(k)) for k in diff_int_keys):
+                if (
+                    obs.get("different") is not True
+                    or any(not _is_pos_int(obs.get(k)) for k in diff_int_keys)
+                    or obs["reopen_width"] <= obs["open_width"]
+                    or obs["reopen_height"] <= obs["open_height"]
+                ):
                     raise ValueError(f"{cid}: missing or invalid typed_characters_differ evidence fields")
             rows.append({
                 "id": cid,

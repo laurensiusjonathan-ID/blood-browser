@@ -359,6 +359,35 @@ class ArtifactScanTests(unittest.TestCase):
         _, f_short = asc.scan_paths([p_short], env={}, include_hostname=False)
         self.assertEqual(f_short, [])
 
+    def test_json_string_encoded_layers_are_scanned_to_the_depth_limit(self):
+        import json as _json
+
+        # A secret with a non-ASCII character inside two JSON-string encodings is found.
+        secret = "synthétique-clé-9876543210"
+        p_encoded = self.tmp / "encoded_secret.json"
+        p_encoded.write_text(_json.dumps({"message": _json.dumps(_json.dumps({"note": secret}))}),
+                             encoding="utf-8")
+        _, f_enc = asc.scan_paths([p_encoded], env={"SYNTHETIC_SECRET": secret}, include_hostname=False)
+        self.assertTrue(any(f["rule"] == "env_secret" for f in f_enc), f"encoded secret missed: {f_enc}")
+
+        # Encoding a string more times than MAX_JSON_NESTING_DEPTH is a depth finding.
+        wrapped = _json.dumps({"note": "plain filler value"})
+        for _ in range(asc.MAX_JSON_NESTING_DEPTH + 2):
+            wrapped = _json.dumps(wrapped)
+        p_deep = self.tmp / "encoded_deep.json"
+        p_deep.write_text(_json.dumps({"message": wrapped}), encoding="utf-8")
+        _, f_deep = asc.scan_paths([p_deep], env={}, include_hostname=False)
+        self.assertTrue(
+            any(f["rule"] == "nested_json_depth" and f["detail"] == "json_nesting_limit" for f in f_deep),
+            f"deep encoding missed: {f_deep}",
+        )
+
+        # An ordinary quoted word is decoded without any finding.
+        p_quoted = self.tmp / "quoted_word.json"
+        p_quoted.write_text('"\\"hello\\""', encoding="utf-8")
+        _, f_quoted = asc.scan_paths([p_quoted], env={}, include_hostname=False)
+        self.assertEqual(f_quoted, [], f"quoted word flagged: {f_quoted}")
+
     def test_iccp_mluc_utf16be_and_control_char_split_secrets(self):
         def build_icc_with_mluc(records):
             header_size = 16 + len(records) * 12

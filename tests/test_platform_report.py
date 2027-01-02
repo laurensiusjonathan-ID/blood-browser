@@ -698,6 +698,27 @@ class PlatformReportTests(unittest.TestCase):
             self.assertTrue(verdict["unexpected_reasons"], f"{label} should turn ci-verdict red")
             self.assertTrue(any(r["kind"] == "check_failed" and r.get("check") == "window" for r in verdict["unexpected_reasons"]))
 
+    def test_typed_characters_differ_requires_strictly_larger_reopen_glyph(self):
+        good = make_all_reports("linux", REV_A)["window"]["cases"][2]["observed"]
+
+        def window_probe_evidence(label, observed):
+            reports = make_all_reports("linux", REV_A)
+            reports["window"]["cases"][2]["observed"] = observed
+            d = self.tmp / f"typed_{label}"
+            write_report_dir(d, reports)
+            return pr.build_platform_report("linux", REV_A, d)["evidence"]["pixel_comparisons"]["window_probe"]
+
+        for label, width, height in (
+            ("width_equal", good["open_width"], good["reopen_height"]),
+            ("width_smaller", good["open_width"] - 1, good["reopen_height"]),
+            ("height_equal", good["reopen_width"], good["open_height"]),
+            ("height_smaller", good["reopen_width"], good["open_height"] - 1),
+        ):
+            ev = window_probe_evidence(label, dict(good, reopen_width=width, reopen_height=height))
+            self.assertFalse(ev["available"], f"{label} should refuse the evidence")
+            self.assertEqual(ev["error"], "ValueError", label)
+        self.assertTrue(window_probe_evidence("larger", dict(good))["available"])
+
     def test_markdown_summary_escapes_links_and_remote_images(self):
         import report_summary as rs
         raw = "see [click](https://evil.example) and ![pixel](https://evil.example/a.png) and \\[x\\](u) and \\!\\[y\\](u) ok!"

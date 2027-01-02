@@ -113,8 +113,8 @@ class FinishedTraceTests(unittest.TestCase):
                     stream.write("+++ exited with 3 +++\n")
 
             writer = threading.Thread(target=arrive_late)
-            writer.start()
             start = time.monotonic()
+            writer.start()
             lines = probe.finished_trace(path)
             writer.join()
             self.assertGreaterEqual(time.monotonic() - start, 0.05)
