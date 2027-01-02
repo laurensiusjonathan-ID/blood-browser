@@ -12,6 +12,7 @@ import contextlib
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -102,9 +103,22 @@ class FindingANewProcessesOnlyTests(unittest.TestCase):
         with mock.patch.object(bsys, "live_processes_of", return_value=None):
             self.assertIsNone(bsys.new_processes_of(["/tmp/any"], None))
             self.assertEqual(bsys.stop_processes_of("/tmp/any", keep=None), [])
-        with mock.patch.object(bsys, "live_processes_of", return_value=[101, 102]):
+        with mock.patch.object(bsys, "live_processes_of", return_value=[101, 102]), \
+                mock.patch.object(bsys.os, "kill") as kill:
             self.assertIsNone(bsys.new_processes_of(["/tmp/any"], None))
+            kill.assert_not_called()
             self.assertEqual(bsys.stop_processes_of("/tmp/any", keep=()), [101, 102])
+            self.assertEqual(
+                kill.call_args_list,
+                [mock.call(101, signal.SIGKILL), mock.call(102, signal.SIGKILL)],
+            )
+            # A pid in keep predates the run: it must get no signal at all.
+            self.assertEqual(bsys.stop_processes_of("/tmp/any", keep=(101,)), [102])
+            self.assertEqual(
+                kill.call_args_list,
+                [mock.call(101, signal.SIGKILL), mock.call(102, signal.SIGKILL),
+                 mock.call(102, signal.SIGKILL)],
+            )
         with mock.patch.object(bsys, "live_processes_of", return_value=None):
             self.assertIsNone(bsys.new_processes_of(["/tmp/any"], [101]))
 
@@ -134,18 +148,20 @@ class FindingBCacheCleanupTests(unittest.TestCase):
     fake_x11 = SimpleNamespace(X11=lambda: SimpleNamespace(close=lambda: None))
 
     @staticmethod
-    def _spy_tempdir():
+    def _spy_mkdtemp():
         cache_dirs = []
 
-        class Spy(tempfile.TemporaryDirectory):
-            def __init__(self, *args, **kwargs):
-                super().__init__(*args, **kwargs)
-                if kwargs.get("prefix") == "baseline-cache-":
-                    cache_dirs.append(self.name)
+        real_mkdtemp = tempfile.mkdtemp
 
-        return Spy, cache_dirs
+        def spy_mkdtemp(*args, **kwargs):
+            path = real_mkdtemp(*args, **kwargs)
+            if kwargs.get("prefix") == "baseline-cache-":
+                cache_dirs.append(path)
+            return path
 
-    def _run_desktop_smoke(self, out_dir, spy_cls, cache_dirs, fail_rmdir):
+        return spy_mkdtemp, cache_dirs
+
+    def _run_desktop_smoke(self, out_dir, spy_mkdtemp, cache_dirs, fail_rmdir):
         """Run a canned desktop smoke; with fail_rmdir, os.rmdir under the cache
         directory raises OSError ENOTEMPTY, the failure mode from finding B."""
         real_rmdir = os.rmdir
@@ -175,7 +191,7 @@ class FindingBCacheCleanupTests(unittest.TestCase):
             mock.patch.object(bo, "run_frame_origin_desktop", return_value=self.fake_origin),
             mock.patch.object(br, "run_desktop_startup_once", side_effect=startup_ok),
             mock.patch.object(br, "run_desktop_memory_once", side_effect=memory_ok),
-            mock.patch.object(tempfile, "TemporaryDirectory", spy_cls),
+            mock.patch.object(tempfile, "mkdtemp", spy_mkdtemp),
             mock.patch("builtins.print"),
         ]
         if fail_rmdir:
@@ -189,10 +205,10 @@ class FindingBCacheCleanupTests(unittest.TestCase):
             ))
 
     def test_failed_cache_cleanup_keeps_reports_and_exit_code(self):
-        spy_cls, cache_dirs = self._spy_tempdir()
+        spy_mkdtemp, cache_dirs = self._spy_mkdtemp()
         with tempfile.TemporaryDirectory(prefix="baseline-clnfail-") as tmp:
             try:
-                code = self._run_desktop_smoke(Path(tmp), spy_cls, cache_dirs, fail_rmdir=True)
+                code = self._run_desktop_smoke(Path(tmp), spy_mkdtemp, cache_dirs, fail_rmdir=True)
                 self.assertEqual(code, 0)
                 self.assertEqual(len(cache_dirs), 1, "cache dir was not created")
                 self.assertTrue(Path(cache_dirs[0]).exists(), "clean-up must actually have failed")
@@ -206,9 +222,9 @@ class FindingBCacheCleanupTests(unittest.TestCase):
                     shutil.rmtree(cache_dirs[0], ignore_errors=True)
 
     def test_cache_dir_removed_after_normal_run(self):
-        spy_cls, cache_dirs = self._spy_tempdir()
+        spy_mkdtemp, cache_dirs = self._spy_mkdtemp()
         with tempfile.TemporaryDirectory(prefix="baseline-clnok-") as tmp:
-            code = self._run_desktop_smoke(Path(tmp), spy_cls, cache_dirs, fail_rmdir=False)
+            code = self._run_desktop_smoke(Path(tmp), spy_mkdtemp, cache_dirs, fail_rmdir=False)
             self.assertEqual(code, 0)
             self.assertEqual(len(cache_dirs), 1)
             self.assertFalse(Path(cache_dirs[0]).exists(), "cache dir must be removed in the normal case")

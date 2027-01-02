@@ -358,11 +358,7 @@ def run_baseline(args):
     tool_untested = False
     tcc_untested_reason = None
     png_audit = png_floor = png_mem_method = unexpected_error = None
-    cache_tmp = (
-        tempfile.TemporaryDirectory(prefix="baseline-cache-", ignore_cleanup_errors=True)
-        if "desktop" in modes else None
-    )
-    cache_dir = Path(cache_tmp.name) if cache_tmp else None
+    cache_dir = None
 
     def cur_size():
         return frame_state["size"] or DEFAULT_FRAME_SIZE
@@ -382,6 +378,8 @@ def run_baseline(args):
         return target_list
 
     try:
+        if "desktop" in modes:
+            cache_dir = Path(tempfile.mkdtemp(prefix="baseline-cache-"))
         bins = build_binaries(modes, args, cases)
         if bins is not None:
             if "desktop" in modes:
@@ -565,8 +563,8 @@ def run_baseline(args):
                 screenshots=sorted(p.name for p in screens_dir.glob("baseline_*.png")),
             )
         finally:
-            if cache_tmp is not None:
-                cache_tmp.cleanup()
+            if cache_dir is not None:
+                shutil.rmtree(cache_dir, ignore_errors=True)
 
     for c in cases:
         if c["outcome"] == "failed":
