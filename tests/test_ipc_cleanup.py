@@ -1,6 +1,7 @@
 """Exercise harness failure paths with short-lived stand-ins in separate groups."""
 
 import json
+import signal
 import subprocess
 import sys
 import unittest
@@ -47,10 +48,10 @@ time.sleep(5)
         with patch.object(probe, "RENDERER_TIMEOUT_S", 0.1):
             with self.assertRaises(TimeoutError):
                 self.direct("import time; time.sleep(1)")
-        self.assertIsNotNone(self.renderer.returncode)
+        self.assertEqual(self.renderer.returncode, -signal.SIGKILL)
 
     def test_inspection_error_reaps_renderer(self):
         with patch.object(probe, "descriptors", side_effect=OSError("inspection failed")):
             with self.assertRaisesRegex(OSError, "inspection failed"):
                 self.direct("import os,time; os.write(1, bytes(40)); time.sleep(3)")
-        self.assertIsNotNone(self.renderer.returncode)
+        self.assertEqual(self.renderer.returncode, -signal.SIGKILL)

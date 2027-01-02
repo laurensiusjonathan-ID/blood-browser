@@ -202,9 +202,10 @@ class Probe:
         # Include children still starting up, before their first announcement.
         for pid, parent, _, _ in process_table():
             if parent == controller:
-                with suppress(ProcessLookupError):
+                # macOS refuses a group that holds only zombies with EPERM.
+                with suppress(ProcessLookupError, PermissionError):
                     os.killpg(pid, signal.SIGKILL)  # helpers in the original group
-                with suppress(ProcessLookupError):
+                with suppress(ProcessLookupError, PermissionError):
                     os.kill(pid, signal.SIGKILL)  # even if it moved groups
 
     def stop(self):
