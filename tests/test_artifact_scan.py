@@ -184,6 +184,88 @@ class ArtifactScanTests(unittest.TestCase):
         _, f_link = asc.scan_paths([self.tmp], env={}, include_hostname=False)
         self.assertTrue(any(f["rule"] == "symlink_not_allowed" for f in f_link))
 
+    def test_json_escapes_and_credential_key_values_fail(self):
+        tok = "ghs_0123456789abcdef0123456789abcdef"
+        aws = "AKIAIOSFODNN7EXAMPLE"
+        payloads = [
+            ("nl_tok.json", f'{{"stderr": "auth failed\\n{tok}"}}'),
+            ("tab_tok.json", f'{{"stderr": "auth failed\\t{tok}"}}'),
+            ("nl_aws.json", f'{{"stderr": "line1\\n{aws}"}}'),
+            ("nl_user.json", '{"stderr": "line1\\nUSER=alice"}'),
+            ("nl_path.json", '{"stderr": "line1\\n/Users/alice/work"}'),
+            ("nl_marker.json", '{"stderr": "line1\\nmarker-deadbeef"}'),
+            ("esc_slash.json", '{"path": "\\/Users\\/alice\\/file"}'),
+            ("uni_slash.json", '{"path": "\\u002fUsers\\u002falice\\u002ffile"}'),
+            ("auth_kv.json", '{"Authorization": "Bearer opaquevalue123"}'),
+            ("aws_kv.json", '{"AWS_SECRET_ACCESS_KEY": "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"}'),
+            ("pw_kv.json", '{"password": "my-secret-password"}'),
+            ("cookie_kv.json", '{"cookie": "session=abcdef1234"}'),
+        ]
+        for fname, raw in payloads:
+            p = self.tmp / fname
+            p.write_text(raw, encoding="utf-8")
+            _, findings = asc.scan_paths([p], env={}, include_hostname=False)
+            self.assertTrue(findings, f"{fname} was missed by scanner")
+
+        # JSON embedded inside PNG tEXt and zTXt chunks
+        p_t = self.tmp / "json_text.png"
+        p_t.write_bytes(_make_png([_png_chunk("tEXt", b'Comment\x00{"Authorization": "Bearer opaquevalue123"}')]))
+        _, ft = asc.scan_paths([p_t], env={}, include_hostname=False)
+        self.assertTrue(any(f["location"] == "chunk:tEXt" for f in ft), f"PNG tEXt JSON missed: {ft}")
+
+        p_z = self.tmp / "json_ztxt.png"
+        p_z.write_bytes(_make_png([_png_chunk("zTXt", b"Meta\x00\x00" + zlib.compress(b'{"password": "topsecret123"}'))]))
+        _, fz = asc.scan_paths([p_z], env={}, include_hostname=False)
+        self.assertTrue(any(f["location"] == "chunk:zTXt" for f in fz), f"PNG zTXt JSON missed: {fz}")
+
+    def test_plain_text_patterns_match_after_literal_escapes(self):
+        tok = "ghs_0123456789abcdef0123456789abcdef"
+        samples = [
+            ("lit_n.txt", f"plain text not json\\n{tok}"),
+            ("lit_t.txt", "plain text\\tmarker-deadbeef"),
+            ("lit_r.txt", "plain text\\r/Users/alice/work"),
+        ]
+        for fname, raw in samples:
+            p = self.tmp / fname
+            p.write_text(raw, encoding="utf-8")
+            _, findings = asc.scan_paths([p], env={}, include_hostname=False)
+            self.assertTrue(findings, f"{fname} missed literal escape match")
+
+    def test_relative_file_and_directory_names_scanned_and_redacted(self):
+        scan_dir = self.tmp / "scan_root"
+        scan_dir.mkdir()
+        # Clean file whose name carries a marker
+        f_marker = scan_dir / "marker-deadbeef.json"
+        f_marker.write_text('{"ok": true}\n', encoding="utf-8")
+        res1 = subprocess.run(
+            [sys.executable, str(ROOT / "tools" / "artifact_scan.py"), "--path", str(scan_dir)],
+            env={"PATH": "/usr/bin:/bin"},
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(res1.returncode, 1)
+        self.assertIn("<redacted name #1>", res1.stderr)
+        self.assertNotIn("marker-deadbeef", res1.stdout)
+        self.assertNotIn("marker-deadbeef", res1.stderr)
+
+        # File with content finding inside a directory named with a token: neither path nor token echoed!
+        tok = "ghp_0123456789abcdef0123456789abcdef"
+        scan_dir2 = self.tmp / "scan_root2"
+        bad_dir = scan_dir2 / tok
+        bad_dir.mkdir(parents=True)
+        (bad_dir / "report.json").write_text('{"secret_key": "value-long-enough"}\n', encoding="utf-8")
+        res2 = subprocess.run(
+            [sys.executable, str(ROOT / "tools" / "artifact_scan.py"), "--path", str(scan_dir2)],
+            env={"PATH": "/usr/bin:/bin"},
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(res2.returncode, 1)
+        self.assertIn("<redacted name #", res2.stderr)
+        self.assertNotIn(tok, res2.stdout)
+        self.assertNotIn(tok, res2.stderr)
+        self.assertNotIn("value-long-enough", res2.stderr)
+
     def test_runs_under_faked_darwin_arm64_platform(self):
         (self.tmp / "ok.json").write_text('{"ok": true}\n', encoding="utf-8")
         with mock.patch.object(common, "os_key", return_value="macos"), mock.patch.object(

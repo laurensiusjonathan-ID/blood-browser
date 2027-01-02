@@ -15,6 +15,7 @@ any finding, corrupt PNG, symlink or unreadable file.
 """
 
 import argparse
+import json
 import os
 import re
 import socket
@@ -71,6 +72,14 @@ RUNNER_ENV_VALUE_KEYS = (
 
 SECRET_ENV_NAME_RE = re.compile(
     r"(?:TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|API_KEY|PRIVATE_KEY|COOKIE|AUTH)",
+    re.IGNORECASE,
+)
+
+CREDENTIAL_KEY_RE = re.compile(
+    r"(?:authorization|token|secret|password|passwd|api[\s_-]*key|private[\s_-]*key|"
+    r"cookie|credential|aws[\s_-]*access[\s_-]*key[\s_-]*id|aws[\s_-]*secret[\s_-]*access[\s_-]*key|"
+    r"aws[\s_-]*session[\s_-]*token|gcp[\s_-]*credentials|google[\s_-]*application[\s_-]*credentials|"
+    r"azure[\s_-]*client[\s_-]*secret)",
     re.IGNORECASE,
 )
 
@@ -196,18 +205,73 @@ def scan_text(text, literals, regexes):
             seen.add(key)
             hits.append(key)
 
-    for rule, pattern in STATIC_RULES:
-        if pattern.search(text):
-            add(rule, "static_pattern")
+    variants = [text]
+    if "\\n" in text or "\\t" in text or "\\r" in text:
+        variants.append(text.replace("\\n", "\n").replace("\\t", "\t").replace("\\r", "\r"))
 
-    for rule, detail, needle in literals:
-        if needle in text:
-            add(rule, detail)
+    for sample in variants:
+        for rule, pattern in STATIC_RULES:
+            if pattern.search(sample):
+                add(rule, "static_pattern")
 
-    for rule, detail, pattern in regexes:
-        if pattern.search(text):
-            add(rule, detail)
+        for rule, detail, needle in literals:
+            if needle in sample:
+                add(rule, detail)
 
+        for rule, detail, pattern in regexes:
+            if pattern.search(sample):
+                add(rule, detail)
+
+    return hits
+
+
+def scan_json_text(text, literals, regexes):
+    """If text parses as JSON, scan every decoded key, string value, and credential key/value pair."""
+    stripped = text.strip()
+    if not stripped or stripped[0] not in "{[\"":
+        return []
+    try:
+        parsed = json.loads(stripped)
+    except ValueError:
+        return []
+
+    hits = []
+    seen = set()
+
+    def add(rule, detail):
+        key = (rule, detail)
+        if key not in seen:
+            seen.add(key)
+            hits.append(key)
+
+    def walk(obj):
+        if isinstance(obj, str):
+            for hit in scan_text(obj, literals, regexes):
+                add(*hit)
+        elif isinstance(obj, dict):
+            for k, v in obj.items():
+                if isinstance(k, str):
+                    for hit in scan_text(k, literals, regexes):
+                        add(*hit)
+                    if CREDENTIAL_KEY_RE.search(k) and isinstance(v, str) and len(v.strip()) >= 8:
+                        add("credential_key", "json_key_value")
+                walk(v)
+        elif isinstance(obj, list):
+            for item in obj:
+                walk(item)
+
+    walk(parsed)
+    return hits
+
+
+def scan_text_and_json(text, literals, regexes):
+    """Scan raw text (plus literal escapes) and, if valid JSON, all decoded JSON keys/values."""
+    hits = list(scan_text(text, literals, regexes))
+    seen = set(hits)
+    for hit in scan_json_text(text, literals, regexes):
+        if hit not in seen:
+            seen.add(hit)
+            hits.append(hit)
     return hits
 
 
@@ -240,7 +304,12 @@ def extract_png_text_segments(data):
             seen_iend = True
             break
         if ctype == "tEXt":
-            segments.append(("chunk:tEXt", body.decode("latin-1")))
+            nul = body.find(b"\x00")
+            if nul >= 0:
+                segments.append(("chunk:tEXt", body[:nul].decode("latin-1")))
+                segments.append(("chunk:tEXt", body[nul + 1 :].decode("latin-1")))
+            else:
+                segments.append(("chunk:tEXt", body.decode("latin-1")))
         elif ctype == "zTXt":
             nul = body.find(b"\x00")
             if nul < 0 or nul + 2 > len(body):
@@ -249,7 +318,8 @@ def extract_png_text_segments(data):
             if body[nul + 1] != 0:
                 raise ValueError("unsupported zTXt compression method")
             inflated = _decompress_bounded(body[nul + 2 :])
-            segments.append(("chunk:zTXt", keyword + "\n" + inflated.decode("latin-1")))
+            segments.append(("chunk:zTXt", keyword))
+            segments.append(("chunk:zTXt", inflated.decode("latin-1")))
         elif ctype == "iTXt":
             nul = body.find(b"\x00")
             if nul < 0 or nul + 3 > len(body):
@@ -275,7 +345,9 @@ def extract_png_text_segments(data):
             elif comp_flag != 0:
                 raise ValueError("invalid iTXt compression flag")
             text = payload.decode("utf-8", "replace")
-            segments.append(("chunk:iTXt", "\n".join((keyword, lang, translated, text))))
+            for part in (keyword, lang, translated, text):
+                if part:
+                    segments.append(("chunk:iTXt", part))
         elif ctype == "iCCP":
             nul = body.find(b"\x00")
             if nul < 0 or nul + 2 > len(body):
@@ -309,18 +381,19 @@ def scan_file(path, rel_label, literals, regexes):
         except (ValueError, zlib.error) as exc:
             return [{"file": rel_label, "location": "png", "rule": "png_corrupt", "detail": str(exc)}]
         for loc, text in segments:
-            for rule, detail in scan_text(text, literals, regexes):
+            for rule, detail in scan_text_and_json(text, literals, regexes):
                 findings.append({"file": rel_label, "location": loc, "rule": rule, "detail": detail})
         return findings
 
     text = data.decode("utf-8", "replace")
-    for rule, detail in scan_text(text, literals, regexes):
+    for rule, detail in scan_text_and_json(text, literals, regexes):
         findings.append({"file": rel_label, "location": "content", "rule": rule, "detail": detail})
     return findings
 
 
 def _iter_targets(paths):
-    """Yield (Path, display_label) for every file under paths; detect symlinks and missing roots."""
+    """Collect relative dir labels, (Path, rel_label) files, and filesystem errors."""
+    dir_labels = []
     targets = []
     errors = []
     for raw in paths:
@@ -342,10 +415,11 @@ def _iter_targets(paths):
                 kept_dirs = []
                 for d in dirnames:
                     dp = base / d
+                    rel = dp.relative_to(root).as_posix()
                     if dp.is_symlink():
-                        rel = dp.relative_to(root).as_posix()
                         errors.append({"file": rel, "location": "filesystem", "rule": "symlink_not_allowed", "detail": "symlink"})
                     else:
+                        dir_labels.append(rel)
                         kept_dirs.append(d)
                 dirnames[:] = kept_dirs
                 for fn in filenames:
@@ -354,7 +428,18 @@ def _iter_targets(paths):
                     targets.append((fp, rel))
             continue
         errors.append({"file": root.name, "location": "filesystem", "rule": "unsupported_file_type", "detail": "special file"})
-    return targets, errors
+    return dir_labels, targets, errors
+
+
+def _scan_path_label(rel_label, literals, regexes):
+    hits = list(scan_text(rel_label, literals, regexes))
+    seen = set(hits)
+    for part in Path(rel_label).parts:
+        for hit in scan_text(part, literals, regexes):
+            if hit not in seen:
+                seen.add(hit)
+                hits.append(hit)
+    return hits
 
 
 def _current_os_user():
@@ -367,7 +452,7 @@ def _current_os_user():
 
 
 def scan_paths(paths, *, env=None, markers=(), extra_users=(), include_hostname=True):
-    """Scan all files in `paths`. Returns (scanned_count, findings)."""
+    """Scan all files and relative paths in `paths`. Returns (scanned_count, findings)."""
     use_env = os.environ if env is None else env
     hostname = None
     users = list(extra_users)
@@ -381,9 +466,37 @@ def scan_paths(paths, *, env=None, markers=(), extra_users=(), include_hostname=
             except OSError:
                 hostname = None
     literals, regexes = build_dynamic_rules(use_env, markers=markers, extra_users=users, hostname=hostname)
-    targets, findings = _iter_targets(paths)
+    dir_labels, targets, raw_errors = _iter_targets(paths)
+
+    redacted = {}
+    findings = []
+
+    def safe_label(rel_label):
+        if rel_label in redacted:
+            return redacted[rel_label], []
+        name_hits = _scan_path_label(rel_label, literals, regexes)
+        if name_hits:
+            token = f"<redacted name #{len(redacted) + 1}>"
+            redacted[rel_label] = token
+            return token, name_hits
+        return rel_label, []
+
+    for err in raw_errors:
+        display, name_hits = safe_label(err["file"])
+        for rule, detail in name_hits:
+            findings.append({"file": display, "location": "path", "rule": rule, "detail": detail})
+        findings.append({**err, "file": display})
+
+    for drel in dir_labels:
+        display, name_hits = safe_label(drel)
+        for rule, detail in name_hits:
+            findings.append({"file": display, "location": "path", "rule": rule, "detail": detail})
+
     for fp, label in targets:
-        findings.extend(scan_file(fp, label, literals, regexes))
+        display, name_hits = safe_label(label)
+        for rule, detail in name_hits:
+            findings.append({"file": display, "location": "path", "rule": rule, "detail": detail})
+        findings.extend(scan_file(fp, display, literals, regexes))
     return len(targets), findings
 
 
