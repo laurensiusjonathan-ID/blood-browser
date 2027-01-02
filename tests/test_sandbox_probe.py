@@ -76,3 +76,8 @@ class SandboxChecks(unittest.TestCase):
         self.assertFalse(probe.startup(["landlock_add_rule(...) = 0"] + valid, True))
         self.assertFalse(probe.startup(["read(0, ...) = -1"] + valid, True))
         self.assertFalse(probe.startup(["landlock_restrict_self(...) = -1"] + valid[1:], True))
+
+    def test_failed_wait_is_not_a_fork_denial(self):
+        for op in ("fork", "clone", "helper_attach"):
+            result = probe.operation(op, record(errno.EPERM, stage="wait"), record(), op != "helper_attach")
+            self.assertEqual(result["outcome"], "failed")

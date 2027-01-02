@@ -44,7 +44,13 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
             // Open a granted file after confinement and hold it through Ready.
             let fd = provide { std.mem.Arena } {
                 try { testchild.operations.Raw.open(std.ffi.CStr.from_str("${a[1]}/hello")?, 0, 0)? }
-                catch { _ => -1 }
+                catch {
+                    std.Malformed { .. } => -1,
+                    std.os.Errno { code } => {
+                        std.sys.Stdio.eprintln("probe: descriptor open errno=$code")
+                        -1
+                    },
+                }
             }
             if fd != 3 { return 6 }
         }

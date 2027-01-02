@@ -74,7 +74,10 @@ def run(binary, op, peer, root, args):
         match = re.fullmatch(op.encode() + rb" (-?\d+)\n", result.stdout)
         if match:
             record["errno"] = int(match[1])
-            if op == "helper_attach":
+            if record["errno"] >= 512 and op in ("helper_attach", "fork", "clone"):
+                record["stage"] = "wait"
+                record["errno"] -= 512
+            elif op == "helper_attach":
                 record["stage"] = "fork" if 0 < record["errno"] < 256 else "attach"
                 if record["errno"] >= 256:
                     record["errno"] -= 256

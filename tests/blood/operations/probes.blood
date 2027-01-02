@@ -55,7 +55,10 @@ priv fn helper(op: str) -> i32 needs { Raw } fails { std.os.Errno } {
         Raw.exit(code)
     }
     let status = std.sys.SpawnStatus { value: 0 }
-    let _ = Raw.waitpid(pid, mut status, 0)?
+    let _ = Raw.waitpid(pid, mut status, 0) catch {
+        // Failure after a successful fork must never count as fork denial.
+        std.os.Errno { code } => return 512 + code,
+    }
     if op == "helper_attach" && status.value != 0 {
         // Report the result of the attach separately from fork.
         // Keep its errno distinct from a refusal of fork itself.

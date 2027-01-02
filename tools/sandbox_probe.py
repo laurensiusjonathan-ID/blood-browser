@@ -63,7 +63,7 @@ def operation(op, confined, control, linux, *, fork_calibrated=False, no_grant=F
         required = (errno.EACCES,) if op in LANDLOCK else (errno.EPERM,)
     effect = op if op in ("sendto", "bind", "listen") else None
     ok = (not confined.get("network_effect") and confined["status"] == 0 and code in required and confined["live_peer"]
-          and confined.get("stage") != "attach" and not confined["connected"] and confined["clean"] and confined["unchanged"])
+          and confined.get("stage") in (None, "fork") and not confined["connected"] and confined["clean"] and confined["unchanged"])
     control_ok = (control.get("network_effect") == effect and control["status"] == 0 and control["live_peer"]
                   and control["clean"] and control["connected"] == (op == "connect")
                   and control["unchanged"] == (op not in MUTATIONS))
@@ -285,7 +285,10 @@ def run_check(out_path):
     outcome = common.overall(cases)
     for c in cases:
         if c["outcome"] in ("failed", "untested"):
-            print(f"sandbox: {c['id']} {c['outcome']} ({c['observed']}, errno={c['errno']})", file=sys.stderr)
+            details = c.get("confined", {})
+            layer = details.get("layer", c.get("layer"))
+            print(f"sandbox: {c['id']} {c['outcome']} ({c['observed']}, errno={c['errno']}, "
+                  f"layer={layer}, status={details.get('status')})", file=sys.stderr)
     active = next((c["launches"][0] for c in cases if c.get("launches") and c["outcome"] == "passed"), {})
     common.write_report(
         out_path, "sandbox", outcome, cases, requirements=["E00-REQ-19", "E00-REQ-20", "E00-REQ-21"],
