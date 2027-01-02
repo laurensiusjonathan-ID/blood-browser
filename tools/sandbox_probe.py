@@ -52,13 +52,13 @@ def case(name, expected, observed, mechanism, code=None, requirement=19, outcome
                 **data)
 
 
-def operation(op, confined, control, linux, *, fork_calibrated=False):
+def operation(op, confined, control, linux, *, fork_calibrated=False, no_grant=False):
     mechanism = ("Landlock" if op in LANDLOCK else "seccomp") if linux else "Seatbelt"
     code = confined["errno"]
-    want = "allowed" if op in ALLOWED else "denied"
+    want = "allowed" if op in ALLOWED and not no_grant else "denied"
     observed = "allowed" if code == 0 else "denied" if code in (errno.EPERM, errno.EACCES) else "unknown"
-    required = (0,) if op in ALLOWED else (errno.EACCES, errno.EPERM)
-    if linux and op not in ALLOWED:
+    required = (0,) if want == "allowed" else (errno.EACCES, errno.EPERM)
+    if linux and want == "denied":
         required = (errno.EACCES,) if op in LANDLOCK else (errno.EPERM,)
     effect = op if op in ("sendto", "bind", "listen") else None
     ok = (not confined.get("network_effect") and confined["status"] == 0 and code in required and confined["live_peer"]
@@ -80,22 +80,28 @@ def operation(op, confined, control, linux, *, fork_calibrated=False):
     outcome = "passed" if ok and calibrated else "failed"
     if ok and not calibrated and control_ok and control["errno"] != 0 and op not in ("marker", "socket_inet"):
         outcome = "untested"
-    return case(op, want, observed, mechanism, code, outcome=outcome, confined=confined, control=control, **extra)
+    name = "no_grant_" + op if no_grant else op
+    return case(name, want, observed, mechanism, code, outcome=outcome, confined=confined, control=control, **extra)
 
 
 def operations(bins, linux):
     fork_calibrated = False
-    for op in OPERATIONS + (LINUX if linux else ["helper_attach"]):
+    paired = OPERATIONS + (LINUX if linux else ["helper_attach"])
+    no_grant = ["read", "list", "marker", "passwd"]
+    if linux:
+        no_grant.extend(["environ", "parent_pipe", "peer_pipe"])
+    for op, flags in [(op, []) for op in paired] + [(op, ["no_grant"]) for op in no_grant]:
         # A synthetic environment even for the parent targeted by the environ probe.
         result = common.run_child(
             ["/usr/bin/env", "-i", "SYNTHETIC=fixture", sys.executable, sandbox_fixture.__file__,
-             bins["sandbox"], bins["unconfined"], op], cwd=common.ROOT,
+             bins["sandbox"], bins["unconfined"], op, *flags], cwd=common.ROOT,
         )
         if result.returncode:
-            yield case(op, "allowed" if op in ALLOWED else "denied", "fixture unavailable",
+            name = "no_grant_" + op if flags else op
+            yield case(name, "allowed" if name in ALLOWED else "denied", "fixture unavailable",
                        "fixture", outcome="untested", status=result.returncode)
         else:
-            row = operation(op, *json.loads(result.stdout), linux, fork_calibrated=fork_calibrated)
+            row = operation(op, *json.loads(result.stdout), linux, fork_calibrated=fork_calibrated, no_grant=bool(flags))
             if op == "fork":
                 fork_calibrated = row["outcome"] == "passed"
             yield row

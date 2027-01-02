@@ -28,9 +28,10 @@ priv fn serve(c: browser.ipc.Confined, grant: str) needs { std.sys.Stdio, std.sy
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
     let a = std.os.args()
-    if a.len() != 2 && a.len() != 5 { return 2 }
+    let no_grant = a.len() == 6 && a[5] == "no_grant"
+    if a.len() != 2 && a.len() != 5 && !no_grant { return 2 }
     provide { browser.sandbox.SandboxSys, testchild.operations.Raw } {
-        let policy = browser.sandbox.Policy { parent: std.num.parse_u64(a[0]) ?? 0, grant: .Some(a[1].clone()) }
+        let policy = browser.sandbox.Policy { parent: std.num.parse_u64(a[0]) ?? 0, grant: if no_grant { .None } else { .Some(a[1].clone()) } }
         let c = browser.sandbox.confine(policy) catch {
             browser.sandbox.ConfineError { layer, errno, detail } => {
                 std.sys.Stdio.eprintln("${browser.ipc.CODE_CONFINE}$layer")
@@ -38,7 +39,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
                 return 3
             },
         }
-        if a.len() == 5 { return testchild.operations.run(a) }
+        if a.len() >= 5 { return testchild.operations.run(a) }
         try { serve(c, a[1])?; 0 } catch { _ => { std.sys.Stdio.eprintln("probe: protocol failure"); 5 } }
     }
 }

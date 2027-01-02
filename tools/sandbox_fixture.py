@@ -36,7 +36,7 @@ def snapshot(root):
     }
 
 
-def run(binary, op, peer, root):
+def run(binary, op, peer, root, args):
     marker = populate(root)
     before = snapshot(root)
     kind = socket.SOCK_DGRAM if op == "sendto" else socket.SOCK_STREAM
@@ -49,7 +49,7 @@ def run(binary, op, peer, root):
         stdin = endpoint if op in ("sendto", "bind", "listen") else subprocess.DEVNULL
         port = listener.getsockname()[1]
         result = subprocess.run(
-            [binary, str(os.getpid()), root / "current", op, str(peer.pid), str(port)],
+            [binary, str(os.getpid()), root / "current", op, str(peer.pid), str(port), *args],
             env={}, stdin=stdin, capture_output=True, timeout=6,
         )
         readable = bool(select.select([listener], [], [], 0)[0])
@@ -84,7 +84,7 @@ def run(binary, op, peer, root):
     return record
 
 
-def main(sandbox, control, op):
+def main(sandbox, control, op, *args):
     with tempfile.TemporaryDirectory() as directory:
         base = Path(directory).resolve()
         with subprocess.Popen([sandbox, str(os.getpid()), base], env={}, stdin=subprocess.PIPE,
@@ -95,9 +95,9 @@ def main(sandbox, control, op):
                     peer.kill()
                     peer.wait()
                 records = []
-                for binary in (sandbox, control):
+                for binary, flags in ((sandbox, args), (control, ())):
                     with tempfile.TemporaryDirectory() as root:
-                        records.append(run(binary, op, peer, Path(root).resolve()))
+                        records.append(run(binary, op, peer, Path(root).resolve(), flags))
                 print(json.dumps(records))
             finally:
                 if peer.poll() is None:

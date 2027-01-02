@@ -90,6 +90,8 @@ priv fn attempt(a: Vec<str>) -> i32
         return open_file(path, 0, true)?
     }
     if op == "list" {
+        // Capture the directory open errno before Fs.list maps it to IoKind.
+        let _ = open_file(grant, if linux { 65536 } else { 1048576 }, false)?
         let entries = std.sys.Fs.list(grant) catch { std.sys.IoError { .. } => return -1 }
         for e in entries { if e.name == "hello" { return 0 } }
         return -1
