@@ -503,7 +503,7 @@ def _extract_ipc_evidence(ipc):
 def _document_evidence(report):
     cases = report["cases"] if report else []
     fields = ("id", "requirement", "expected", "observed", "outcome", "errno", "control_connected",
-              "attempts", "accepted", "denied", "swaps")
+              "attempts", "accepted", "denied", "swaps", "child_gone")
     return {
         "available": report is not None,
         "source": "document.json",

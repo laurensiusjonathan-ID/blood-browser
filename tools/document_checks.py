@@ -17,6 +17,13 @@ EXPECTED = {
     0: "controller_network renderer_network",
 }
 VERDICTS = {name: verdict for verdict, names in EXPECTED.items() for name in names.split()}
+REPLY_CODES = {
+    "reply_silent": "timeout", "reply_early": "framing", "reply_oversized": "size",
+    "reply_second": "framing", "reply_extra": "framing", "reply_exit": "closed",
+    "reply_stderr": "closed", "reply_truncated": "truncated", "reply_op": "request_id",
+    "reply_id": "request_id", "reply_session": "session", "reply_origin": "origin",
+}
+VERDICTS.update(REPLY_CODES)
 TRACE_CASES = {"marker_trace", "no_sandbox_trace", "controller_network", "renderer_network"}
 
 
@@ -26,6 +33,8 @@ def consistent(row, os_name):
         return row["outcome"] == "not_applicable" and row.get("observed") == "Linux strace only"
     if row["outcome"] != "passed":
         return True
+    if name in REPLY_CODES and row.get("child_gone") is not True:
+        return False
     if name == "outbound":
         denied = (errno.EPERM,) if os_name == "linux" else (errno.EPERM, errno.EACCES)
         if row.get("control_connected") is not True or type(row.get("errno")) is not int or row["errno"] not in denied:

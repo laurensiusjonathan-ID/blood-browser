@@ -465,6 +465,7 @@ def make_all_reports(os_name="linux", revision=REV_A, *, smoke_baseline=False, m
         "cases": fill_expected_cases([], os_name, "verify"),
     }
     document_details = {
+        **{key: dict(child_gone=True) for key in document_checks.REPLY_CODES},
         "symlink_swap": dict(accepted=32, denied=32, swaps=300),
         "marker_trace": dict(attempts=14),
         "outbound": dict(errno=1, control_connected=True),

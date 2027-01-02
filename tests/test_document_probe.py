@@ -57,6 +57,16 @@ class DocumentTests(unittest.TestCase):
         lines = ['openat(3</root>, "link", O_RDONLY) = 4</outside>', 'open("x", O_RDONLY) = -1 ENOENT']
         self.assertEqual(probe.resolved_opens(lines), ["/outside"])
 
+    def test_reply_cases_require_exact_code_and_child_cleanup(self):
+        for name, code in document_checks.REPLY_CODES.items():
+            row = probe.case(name, 4, code, code, child_gone=True)
+            self.assertTrue(document_checks.consistent(row, "linux"))
+            for change in (dict(child_gone=False), dict(child_gone=1), dict(observed="wrong"),
+                           dict(observed="wrong", expected="wrong")):
+                self.assertFalse(document_checks.consistent(dict(row, **change), "linux"))
+            del row["child_gone"]
+            self.assertFalse(document_checks.consistent(row, "linux"))
+
     def test_mandatory_on_both_platforms(self):
         self.assertIn("document", dict(verify.STEPS))
         self.assertIn("document", report.MANDATORY_CHECKS)

@@ -11,9 +11,11 @@ import subprocess
 import sys
 import tempfile
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import common
+import document_checks
 import ipc_checks
 import sandbox_fixture
 import sandbox_probe
@@ -22,6 +24,7 @@ ATLAS = common.ROOT / "tests/fixtures/atlas"
 PROGRAMS = {
     "headless": "browser.headless.main",
     "browser-renderer": "browser.renderer.main",
+    "hostile": "testchild.ipc.main",
     "sandbox": "testchild.sandbox.main",
     "unconfined": "testchild.unconfined.main",
 }
@@ -329,6 +332,42 @@ def transfer_cases(bins):
         yield case(key, 4, "protocol error", "protocol error" if ok else "unexpected result")
 
 
+def reply_case(bins, root, mode):
+    # exec preserves the PID of this wrapper. Record it before the child
+    # confines itself so even a silent renderer can be checked for leaks.
+    pidfile = root.parent / (mode + ".pid")
+    wrapper = root.parent / mode
+    wrapper.write_text('#!/bin/sh\necho "$$" > ' + shlex.quote(str(pidfile)) +
+                       '\nexec ' + shlex.quote(str(bins["hostile"])) + ' "$@" ' + mode + '\n')
+    wrapper.chmod(0o700)
+    expected = document_checks.REPLY_CODES[mode]
+    name = "large" if mode == "reply_early" else "safe"
+    try:
+        result = invoke(bins, root, name, renderer=wrapper, timeout=16)
+        # Compare the entire stderr line. Never forward an unknown diagnostic.
+        observed = next((code for code in set(document_checks.REPLY_CODES.values())
+                         if refused(result, code.encode())), "unexpected result")
+    except subprocess.TimeoutExpired:
+        observed = "harness timeout"
+    gone = False
+    if pidfile.exists():
+        pid = int(pidfile.read_text())
+        if pid > 1:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                gone = True
+    return case(mode, 4, expected, observed, "passed" if gone and expected == observed else "failed",
+                child_gone=gone)
+
+
+def reply_cases(bins, root):
+    (root / "large").write_bytes(b"x" * 1048576)
+    # Only the silent child should consume the controller's ten-second deadline.
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        yield from pool.map(lambda mode: reply_case(bins, root, mode), document_checks.REPLY_CODES)
+
+
 def probe(bins, root, marker, linux):
     tracer = shutil.which("strace") if linux else None
     (root.parent / "marker").write_bytes(marker)
@@ -340,6 +379,7 @@ def probe(bins, root, marker, linux):
     yield from confinement_cases(bins, root, linux, tracer)
     yield from network_cases(bins, root, linux, tracer)
     yield from transfer_cases(bins)
+    yield from reply_cases(bins, root)
 
 
 def run_check(out_path):

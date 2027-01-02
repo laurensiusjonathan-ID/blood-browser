@@ -1,0 +1,51 @@
+/// Synthetic misbehaviour after the normal no-grant confinement and Ready.
+/// The eight zero bytes encode a valid empty title and zero content items.
+namespace testchild.ipc
+
+priv fn document_reply(mode: str)
+    needs { std.sys.Stdio, std.sys.Clock }
+    fails { std.sys.IoError, browser.ipc.DecodeError, browser.ipc.LimitError, Stop }
+{
+    let .Some(begin) = read_message()? else { fail .Protocol }
+    let transfer = browser.ipc.Transfer.start(begin.header, begin.payload.view_of())?
+    let header = begin.header
+    header.kind = .Reply
+    let empty: Vec<u8> = Vec.filled(8, 0)
+    if mode == "reply_early" {
+        // Leave the large body unread so the controller still has pending writes.
+        send(header, empty)?
+        std.time.sleep(std.time.millis(200))
+        return
+    }
+    loop {
+        let .Some(next) = read_message()? else { fail .Protocol }
+        if transfer.accept(next.header, next.payload.view_of())? { break }
+    }
+    if mode == "reply_silent" {
+        hang()
+    } else if mode == "reply_oversized" {
+        header.len = (browser.ipc.CONTENT_MAX + 1).to_u32()
+        put(browser.ipc.encode_header(header).view_of())?
+    } else if mode == "reply_truncated" {
+        header.len = 8
+        put(browser.ipc.encode_header(header).view_of())?
+        put([0, 0])?
+    } else if mode == "reply_extra" {
+        let wire = browser.ipc.encode(header, empty)?
+        wire.push_byte(1)
+        put(wire.view_of())?
+    } else {
+        if mode == "reply_op" { header.op = browser.ipc.OP_PING }
+        if mode == "reply_id" { header.request += 1 }
+        if mode == "reply_session" { header.session = header.session ^ 1 }
+        if mode == "reply_origin" { header.origin = header.origin ^ 1 }
+        send(header, empty)?
+        if mode == "reply_second" {
+            // EOF acknowledges receipt of the first reply. This reliably
+            // exercises the separate read after the inbox has been drained.
+            if read_message()?.is_some() { fail .Protocol }
+            send(header, empty)?
+        }
+        if mode == "reply_stderr" { std.sys.Stdio.eprintln("synthetic") }
+    }
+}
