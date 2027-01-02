@@ -1,0 +1,176 @@
+/// Forward-only scanning of validated UTF-8. All slice endpoints are ASCII
+/// delimiters, positions just after them, or the end of the input.
+namespace engine
+
+priv const LT: u8 = 60
+priv const GT: u8 = 62
+priv const SLASH: u8 = 47
+priv const EQUALS: u8 = 61
+priv const AMP: u8 = 38
+
+priv fn skip_space(s: str, start: u64) -> u64 {
+    let i = start
+    while i < s.len() && std.text.is_ascii_space(s.byte(i)) { i += 1 }
+    i
+}
+
+priv fn tag_separator(c: u8) -> bool {
+    c == GT || c == SLASH || std.text.is_ascii_space(c)
+}
+
+/// Stop only on markup. In particular, a run of literal '<' is one span.
+priv fn text_end(s: str, start: u64) -> u64 {
+    let i = start
+    while i + 1 < s.len() {
+        if s.byte(i) == LT {
+            let c = s.byte(i + 1)
+            if c == 33 || c == 63 || std.text.is_ascii_alpha(c) { return i }
+            if c == SLASH && i + 2 < s.len() && std.text.is_ascii_alpha(s.byte(i + 2)) { return i }
+        }
+        i += 1
+    }
+    s.len()
+}
+
+/// Match the exact raw element name, including its following delimiter.
+/// Compare bytes to avoid slicing across a multibyte character on a miss.
+priv fn raw_end(s: str, start: u64, name: str) -> u64 {
+    let i = start
+    while i + 2 + name.len() < s.len() {
+        if s.byte(i) == LT && s.byte(i + 1) == SLASH {
+            let j = 0u64
+            while j < name.len() && std.text.ascii_lower(s.byte(i + 2 + j)) == name.byte(j) {
+                j += 1
+            }
+            if j == name.len() && tag_separator(s.byte(i + 2 + j)) { return i }
+        }
+        i += 1
+    }
+    s.len()
+}
+
+priv fn skip_declaration(s: str, start: u64) -> u64 {
+    if start + 3 < s.len() && s.byte(start + 1) == 33 &&
+        s.byte(start + 2) == 45 && s.byte(start + 3) == 45 {
+        let end = s.find_from("-->", start + 4) ?? s.len()
+        if end == s.len() { return end }
+        return end + 3
+    }
+    let end = s.find_from(">", start + 2) ?? s.len()
+    if end == s.len() { return end }
+    end + 1
+}
+
+priv fn tag_name(s: str, mut i: u64) -> str {
+    let start = i
+    while i < s.len() && !tag_separator(s.byte(i)) { i += 1 }
+    std.text.ascii_lower_str(s[start..i].clone())
+}
+
+priv fn named_scalar(name: str) -> u32 {
+    match name {
+        "amp" => 38, "lt" => 60, "gt" => 62, "quot" => 34,
+        "apos" => 39, "nbsp" => 160, _ => 0
+    }
+}
+
+/// Zero means no reference. On a miss the caller keeps the original span.
+priv fn reference_scalar(s: str, mut i: u64) -> u32 {
+    if i == s.len() { return 0 }
+    if s.byte(i) != 35 {
+        let start = i
+        while i < s.len() && i - start < 4 && std.text.is_ascii_alpha(s.byte(i)) { i += 1 }
+        if i == s.len() || s.byte(i) != 59 { return 0 }
+        i += 1
+        return named_scalar(s[start..i - 1])
+    }
+    i += 1
+    let radix = 10u32
+    if i < s.len() && std.text.ascii_lower(s.byte(i)) == 120 {
+        radix = 16
+        i += 1
+    }
+    let start = i
+    let value = 0u32
+    while i < s.len() && std.text.is_ascii_hexdigit(s.byte(i)) {
+        let c = std.text.ascii_lower(s.byte(i)).to_u32()
+        let digit = if c <= 57 { c - 48 } else { c - 87 }
+        if digit >= radix { break }
+        // Saturate before multiplying, even for a megabyte of digits.
+        if value <= 0x10FFFF { value = value * radix + digit }
+        i += 1
+    }
+    if i == start { return 0 }
+    if i < s.len() && s.byte(i) == 59 { i += 1 }
+    if value == 0 || value > 0x10FFFF || (value >= 0xD800 && value <= 0xDFFF) {
+        return 0xFFFD
+    }
+    value
+}
+
+priv fn decoded(s: str) -> str {
+    let out = std.text.Builder.new()
+    let start = 0u64
+    let i = 0u64
+    while i < s.len() {
+        if s.byte(i) != AMP {
+            i += 1
+            continue
+        }
+        let at = i
+        i += 1
+        let scalar = reference_scalar(s, mut i)
+        if scalar != 0 {
+            out.push_str(s[start..at])
+            let _ = out.push_scalar(scalar)
+            start = i
+        }
+    }
+    if start == 0 { return s.clone() }
+    out.push_str(s[start..s.len()])
+    out.finish()
+}
+
+priv fn attribute_value(s: str, mut i: u64) -> str {
+    if i == s.len() || s.byte(i) != EQUALS { return "" }
+    i = skip_space(s, i + 1)
+    if i == s.len() { return "" }
+    let quote = s.byte(i)
+    if quote == 34 || quote == 39 {
+        i += 1
+        let start = i
+        while i < s.len() && s.byte(i) != quote { i += 1 }
+        let end = i
+        if i < s.len() { i += 1 }
+        return decoded(s[start..end].clone())
+    }
+    let start = i
+    while i < s.len() && !std.text.is_ascii_space(s.byte(i)) && s.byte(i) != GT { i += 1 }
+    decoded(s[start..i].clone())
+}
+
+/// Consume the remainder of a tag. Every iteration consumes at least one
+/// byte, even for a stray slash or '='. A slash in an unquoted value is data.
+priv fn tag_tail(s: str, mut i: u64, mut attrs: Map<str, str>) -> bool {
+    while i < s.len() {
+        i = skip_space(s, i)
+        if i == s.len() { break }
+        let c = s.byte(i)
+        i += 1
+        if c == GT { return false }
+        if c == SLASH {
+            if i < s.len() && s.byte(i) == GT {
+                i += 1
+                return true
+            }
+            continue
+        }
+        let start = i - 1
+        while i < s.len() && !tag_separator(s.byte(i)) && s.byte(i) != EQUALS { i += 1 }
+        let key = std.text.ascii_lower_str(s[start..i].clone())
+        i = skip_space(s, i)
+        let value = attribute_value(s, mut i)
+        if !attrs.contains(key) { attrs.insert(move key, move value) }
+    }
+    false
+}

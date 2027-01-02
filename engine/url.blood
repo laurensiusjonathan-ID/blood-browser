@@ -1,0 +1,55 @@
+/// Local reference resolution for reports. Nothing here opens a destination.
+namespace engine
+
+priv fn has_scheme(s: str) -> bool {
+    if s.is_empty() || !std.text.is_ascii_alpha(s.byte(0)) { return false }
+    for i in 1..s.len() {
+        let c = s.byte(i)
+        if c == 58 { return true } // :
+        if !std.text.is_ascii_alnum(c) && c != 43 && c != 45 && c != 46 { return false }
+    }
+    false
+}
+
+/// RFC 3986 dot segments. Keep empty segments (including a trailing slash).
+priv fn clean_path(path: str) -> str {
+    let parts: Vec<str> = Vec.new()
+    for part in move path.split("/") {
+        if part == ".." {
+            let _ = parts.pop() ?? ""
+        } else if part != "." {
+            parts.push(move part)
+        }
+    }
+    if path == "." || path == ".." || path.ends_with("/.") || path.ends_with("/..") {
+        parts.push("")
+    }
+    std.text.join(parts, "/")
+}
+
+/// Resolves against /base_name, returning a directory-relative report value.
+/// Schemes and network-path references stay opaque.
+pub fn resolve(base_name: str, reference: str) -> str {
+    let start = 0u64
+    let end = reference.len()
+    while start < end && std.text.is_ascii_space(reference.byte(start)) { start += 1 }
+    while end > start && std.text.is_ascii_space(reference.byte(end - 1)) { end -= 1 }
+    let s = reference[start..end].clone()
+    if s.starts_with("//") || has_scheme(s) { return s }
+    let cut = 0u64
+    while cut < s.len() && s.byte(cut) != 63 && s.byte(cut) != 35 { cut += 1 }
+    if cut == 0 { return "${base_name}${s}" }
+
+    let path = ""
+    if s.starts_with("/") {
+        path.push(s[1..cut])
+    } else {
+        let dir = base_name.len()
+        while dir > 0 && base_name.byte(dir - 1) != 47 { dir -= 1 }
+        path.push(base_name[0..dir])
+        path.push(s[0..cut])
+    }
+    let result = clean_path(path)
+    result.push(s[cut..s.len()])
+    result
+}
