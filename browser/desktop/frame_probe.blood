@@ -298,8 +298,30 @@ priv fn emit_event(e: FpEvent) -> bool needs { std.sys.Stdio } {
 // ---------------------------------------------------------------------------
 // Run loop
 
-priv fn parse_args() -> (u64, u64, u64) needs { std.sys.Env } {
-    let args = std.os.args()
+/// One decimal option value; anything unparsable or overflowing is refused.
+priv fn u64_arg(s: str) -> bool {
+    let n = std.num.parse_u64(s) catch {
+        std.Malformed { .. } => { return false }
+        std.Overflow { .. } => { return false }
+    }
+    let _ = n
+    return true
+}
+
+/// `--frame-probe` may be followed only by known options, each with a value.
+pub fn frame_options_valid(a: [str]) -> bool {
+    let i = 1u64
+    while i < a.len() {
+        let opt = a[i]
+        if opt != "--width" && opt != "--height" && opt != "--ui-scale" { return false }
+        if i + 1u64 >= a.len() { return false }
+        if !u64_arg(a[i + 1u64]) { return false }
+        i += 2u64
+    }
+    return true
+}
+
+priv fn parse_args() -> (u64, u64, u64) needs { std.sys.Env } {    let args = std.os.args()
     let w: u64 = PROBE_W_PT.to_u64()
     let h: u64 = PROBE_H_PT.to_u64()
     let ui_scale_milli: u64 = 0u64

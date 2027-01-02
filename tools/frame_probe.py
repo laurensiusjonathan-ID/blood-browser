@@ -84,8 +84,11 @@ class FrameApp(window_probe.App):
         self._t_err.start()
 
     def send(self, line):
-        self.proc.stdin.write(line + "\n")
-        self.proc.stdin.flush()
+        try:
+            self.proc.stdin.write(line + "\n")
+            self.proc.stdin.flush()
+        except (BrokenPipeError, ValueError, OSError):
+            pass  # the app already exited; its wait reports the status
 
     def wait_exit(self, timeout=10.0):
         """Like window_probe.App.wait_exit, but frame events are the only
@@ -604,6 +607,87 @@ def macos_run(out_dir, screens_dir):
     return cases, events
 
 
+def linux_cli_cases(screens_dir):
+    """The command line: --frame-probe takes known options with valid numbers;
+    everything else is refused with usage and exit 2 (also on Linux)."""
+    cases = []
+
+    def run(args, label):
+        env = {**common.child_env(), "DISPLAY": os.environ["DISPLAY"]}
+        if os.environ.get("XAUTHORITY"):
+            env["XAUTHORITY"] = os.environ["XAUTHORITY"]
+        app = FrameApp([str(BIN_PATH), *args], env)
+        try:
+            rc = app.proc.wait(timeout=20)
+            return rc, list(app.lines), list(app.err_lines)
+        finally:
+            app.kill()
+
+    for args, want_rc, label in (
+        (["--frame-probe", "--ui-scale"], 2, "missing value"),
+        (["--frame-probe", "--ui-scale", "abc"], 2, "non-numeric value"),
+        (["--frame-probe", "--ui-scale", "1e3"], 2, "non-integer value"),
+        (["--frame-probe", "--width"], 2, "missing width"),
+        (["--frame-probe", "--bogus", "1"], 2, "unknown option"),
+        (["--frame-probe", "--width", "640", "--width"], 2, "dangling option"),
+        (["--window-probe", "--ui-scale", "2000"], 2, "options after --window-probe"),
+    ):
+        rc, lines, err = run(args, label)
+        usage = any(l.startswith("usage: browser.desktop") for l in err)
+        cases.append({
+            "id": f"cli_refused_{label.replace(' ', '_')}", "requirement": "E00-REQ-07",
+            "expected": f"{' '.join(args)} is refused with usage on stderr and exit 2",
+            "observed": {"exit_rc": rc, "usage_on_stderr": usage, "stderr_tail": err[-2:]},
+            "outcome": "passed" if rc == 2 and usage else "failed",
+        })
+
+    # A valid option list starts the probe; --ui-scale 2000 really applies here
+    # on Linux (Xvfb reports CAP_UI_SCALE).
+    env = {**common.child_env(), "DISPLAY": os.environ["DISPLAY"]}
+    if os.environ.get("XAUTHORITY"):
+        env["XAUTHORITY"] = os.environ["XAUTHORITY"]
+    app = FrameApp([str(BIN_PATH), "--frame-probe", "--ui-scale", "2000"], env)
+    try:
+        try:
+            _, open_ev = app.wait_event("open", timeout=15)
+            app.send("quit")
+            rc = app.proc.wait(timeout=10)
+            cases.append({
+                "id": "cli_ui_scale_2000", "requirement": "E00-REQ-07",
+                "expected": "--frame-probe --ui-scale 2000 starts and reports scale_milli 2000",
+                "observed": {"scale_milli": open_ev.get("scale_milli"),
+                             "rect": open_ev.get("rect"), "exit_rc": rc},
+                "outcome": "passed" if open_ev.get("scale_milli") == 2000 and rc == 0 else "failed",
+            })
+        except Exception as e:  # noqa: BLE001
+            cases.append({"id": "cli_ui_scale_2000", "requirement": "E00-REQ-07",
+                          "expected": "--frame-probe --ui-scale 2000 starts at 2x",
+                          "observed": {"error": str(e), "stderr_tail": app.err_lines[-3:]},
+                          "outcome": "failed"})
+    finally:
+        app.kill()
+
+    app = FrameApp([str(BIN_PATH), "--frame-probe", "--width", "500", "--height", "400"], env)
+    try:
+        try:
+            _, open_ev = app.wait_event("open", timeout=15)
+            cases.append({
+                "id": "cli_width_height", "requirement": "E00-REQ-07",
+                "expected": "--width 500 --height 400 opens a 500x400 pt window",
+                "observed": {"w": open_ev.get("rect"), "scale_milli": open_ev.get("scale_milli")},
+                "outcome": "passed" if open_ev.get("rect") == [16, 60, 468, 324] else "failed",
+            })
+        except Exception as e:  # noqa: BLE001
+            cases.append({"id": "cli_width_height", "requirement": "E00-REQ-07",
+                          "expected": "--width 500 --height 400 opens",
+                          "observed": {"error": str(e)}, "outcome": "failed"})
+        finally:
+            app.send("quit")
+    finally:
+        app.kill()
+    return cases
+
+
 def build_app():
     compiler = common.compiler_path()
     BIN_PATH.parent.mkdir(parents=True, exist_ok=True)
@@ -668,6 +752,7 @@ def main(argv=None):
     build_app()
     if os_key == "linux":
         cases, events = linux_run(out_dir, screens_dir)
+        cases.extend(linux_cli_cases(screens_dir))
     else:
         cases, events = macos_run(out_dir, screens_dir)
 

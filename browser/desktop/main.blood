@@ -23,15 +23,16 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError
         std.sys.Stdio.write_out(dump(f).view_of())?
         return 0
     }
-    // No arguments means the window probe, as on origin/main. Exactly one
-    // probe argument is also accepted; anything else is refused.
+    // No arguments means the window probe, as on origin/main. --window-probe
+    // takes no options; --frame-probe takes only known options with valid
+    // numbers. Anything else is refused with usage.
     let mode = ""
     if a.is_empty() || (a.len() == 1 && a[0] == "--window-probe") {
         mode = "window"
-    } else if a.len() == 1 && a[0] == "--frame-probe" {
+    } else if !a.is_empty() && a[0] == "--frame-probe" && frame_options_valid(a) {
         mode = "frame"
     } else {
-        std.sys.Stdio.eprintln("usage: browser.desktop [--dump-pattern | --window-probe | --frame-probe]")
+        std.sys.Stdio.eprintln("usage: browser.desktop [--dump-pattern | --window-probe [--] | --frame-probe [--width N] [--height N] [--ui-scale N]]")
         return 2
     }
     provide {
