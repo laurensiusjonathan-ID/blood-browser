@@ -245,9 +245,12 @@ class MacGrabber:
     def grab(self):
         return self.grab_to(self.path)
 
-    def grab_to(self, path):
+    def _bounds(self):
         x, y, w, h = self.m.window_bounds(self.pid)
-        h -= self.extra
+        return x, y, w, h - self.extra
+
+    def _grab_area(self, path, area):
+        x, y, w, h = area
         path.unlink(missing_ok=True)
         self.m.capture_region(x, y + self.extra, w, h, path)
         gw, gh, rgb = read_png(path)
@@ -258,6 +261,9 @@ class MacGrabber:
         self.display_scale = ratio
         return Capture(gw, gh, rgb, fc.png_profile_name(path.read_bytes()))
 
+    def grab_to(self, path):
+        return self._grab_area(path, self._bounds())
+
     @contextmanager
     def watch(self, rect):
         """Record the image area with repeated grabs while the body runs.
@@ -266,9 +272,12 @@ class MacGrabber:
         the largest interval between two grab starts is reported as
         max_gap_ms, and leaving folds in the interval from the last grab
         start. Only this thread uses screencapture while the watch runs, and
-        the watch png is deleted afterwards.
+        the watch png is deleted afterwards. The area is looked up once
+        before recording starts, so a window that disappears or moves shows
+        up as changed pixels.
         """
         path = self.screens_dir / f"{self.tag}_watch.png"
+        area = self._bounds()
         watch = Watch()
         first_frame = threading.Event()
         stop = threading.Event()
@@ -277,7 +286,7 @@ class MacGrabber:
             try:
                 while not stop.is_set():
                     watch.frame_at(time.monotonic())
-                    watch.add_frame(rect_bytes(self.grab_to(path), rect))
+                    watch.add_frame(rect_bytes(self._grab_area(path, area), rect))
                     if watch.frames == 1:
                         first_frame.set()
             except Exception as error:  # noqa: BLE001

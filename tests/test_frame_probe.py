@@ -7,6 +7,7 @@ import os
 import struct
 import sys
 import tempfile
+import threading
 import time
 import unittest
 import zlib
@@ -97,6 +98,85 @@ class FakeMacWin:
         write_png(path, width, height, bytes(width * height * 3))
 
 
+def pattern_row(width):
+    """Checkerboard columns: a one-pixel shift changes every pixel."""
+    return bytes(v for c in range(width) for v in ((c % 2) * 3,) * 3)
+
+
+class FakeWatchMacWin:
+    """Bounds lookups are counted; grabs flip to a different image once gone.
+
+    While gone is set, window_bounds raises (only reachable when the watch
+    still looks up per grab) and capture_region returns different pixels
+    (only reachable when the watch uses a fixed area), so exactly one of the
+    two code paths can observe the disappearance. While moved is set, a
+    capture that is not at the window's current position shows a
+    one-pixel-shifted pattern (first_moved_grab, then second_moved_grab):
+    the fixed-area watch always captures stale positions, while per-grab
+    lookups keep up with the move and can shift at most the one grab that
+    was already in flight.
+    """
+
+    def __init__(self):
+        self.bounds = (50, 79, 480, 360)
+        self.home = (50, 79)
+        self.density = 1
+        self.gone = threading.Event()
+        self.first_gone_grab = threading.Event()
+        self.gone_raised = threading.Event()
+        self.moved = threading.Event()
+        self.first_moved_grab = threading.Event()
+        self.second_moved_grab = threading.Event()
+        self.arm_event = None  # set by a test to hold a watch capture until it is done
+        self.settle = threading.Event()
+        self.lookups = 0
+        self.grabs = 0
+
+    def window_bounds(self, pid):
+        self.lookups += 1
+        if self.gone.is_set():
+            self.gone_raised.set()
+            raise RuntimeError("window disappeared")
+        return self.bounds
+
+    def capture_region(self, x, y, w, h, path):
+        self.grabs += 1
+        if self.arm_event is not None and self.grabs >= 2:
+            self.arm_event.wait(5)
+        row = pattern_row(w)
+        shifted = bytes(v for c in range(w) for v in (((c + 1) % 2) * 3,) * 3)
+        stale = self.moved.is_set() and (x, y) != tuple(self.bounds[:2])
+        if self.gone.is_set():
+            pixels = b"\x09" * (w * h * 3)
+        elif stale:
+            pixels = shifted * h
+            if self.first_moved_grab.is_set():
+                self.second_moved_grab.set()
+            else:
+                self.first_moved_grab.set()
+        else:
+            pixels = row * h
+        write_png(path, w, h, pixels)
+        if self.gone.is_set():
+            self.first_gone_grab.set()
+        if self.grabs >= 4:  # the construction grab is the first one
+            self.settle.set()
+
+
+class SimpleApp:
+    def __init__(self):
+        self.proc = Mock()
+        self.proc.poll.return_value = None
+        self.sent = []
+
+    def send(self, line):
+        self.sent.append(line)
+
+    def event(self, name, action=None, timeout=5):
+        return {"event": name, "action": action, "reason": "",
+                "frame_id": 7, "frame_sha": 11, "rect": [4, 4, 8, 8]}
+
+
 class MacTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -150,6 +230,73 @@ class MacTests(unittest.TestCase):
                 cases, _ = platforms.macos_run(self.screens, lambda *args: ([], []))
             self.assertEqual(cases[0]["outcome"], outcome)
             self.assertIn("untested_reason", cases[0]["observed"])
+
+    def test_watch_reports_a_window_that_disappears(self):
+        mac = FakeWatchMacWin()
+        conn = platforms.MacGrabber(mac, 3, self.screens, "gone")
+        before = platforms.Capture(480, 360, pattern_row(480) * 360)
+        with conn.watch([4, 4, 8, 8]) as watch:
+            mac.gone.set()
+            deadline = time.monotonic() + 5
+            while not (mac.first_gone_grab.is_set() or mac.gone_raised.is_set()):
+                if time.monotonic() >= deadline:
+                    raise AssertionError("recorder never observed the disappearance")
+                time.sleep(0.01)
+        mac.gone.clear()
+        after = conn.grab()
+        # The steady check Scenario.unchanged applies to the recorded frames.
+        steady = (watch.frames >= conn.watch_min_frames and watch.changed_frames == 0
+                  and not probe.watched_changes(watch.first, before, [4, 4, 8, 8]))
+        self.assertGreaterEqual(watch.frames, conn.watch_min_frames)
+        self.assertFalse(steady)
+        self.assertGreaterEqual(watch.changed_frames, 1)
+        self.assertEqual(probe.changes(before, after, [4, 4, 8, 8]), [])
+
+    def test_watch_looks_up_the_window_once(self):
+        mac = FakeWatchMacWin()
+        conn = platforms.MacGrabber(mac, 3, self.screens, "once")
+        lookups = mac.lookups
+        with conn.watch([4, 4, 8, 8]) as watch:
+            if not mac.settle.wait(5):
+                raise AssertionError("recorder never made three grabs")
+        self.assertGreaterEqual(watch.frames, 3)
+        self.assertEqual(mac.lookups - lookups, 1)
+
+    def test_untouched_window_still_passes(self):
+        mac = FakeWatchMacWin()
+        conn = platforms.MacGrabber(mac, 3, self.screens, "steady")
+        lookups = mac.lookups
+        app = SimpleApp()
+        scenario = probe.Scenario(app, conn, {"titlebar_milli": 0}, "t", self.screens)
+        scenario.step = "check"
+        before = platforms.Capture(480, 360, pattern_row(480) * 360)
+        previous = app.event("present")
+
+        def send_and_wait():
+            app.send("bad short")
+            if not mac.settle.wait(5):
+                raise AssertionError("recorder never made three grabs")
+            return app.event("rejected")
+
+        with patch.object(probe.time, "sleep"):
+            scenario.unchanged(before, [4, 4, 8, 8], previous, "", send_and_wait)
+        self.assertEqual(scenario.cases[-1]["outcome"], "passed")
+        # One lookup for the watch and one for the live grab unchanged makes afterwards.
+        self.assertEqual(mac.lookups - lookups, 2)
+
+    def test_watch_reports_a_window_that_moves(self):
+        mac = FakeWatchMacWin()
+        conn = platforms.MacGrabber(mac, 3, self.screens, "moved")
+        with conn.watch([4, 4, 8, 8]) as watch:
+            mac.bounds = (51, 79, 480, 360)
+            mac.moved.set()
+            deadline = time.monotonic() + 5
+            while not mac.second_moved_grab.is_set():
+                if time.monotonic() >= deadline:
+                    raise AssertionError("recorder never grabbed the moved window twice")
+                time.sleep(0.01)
+        self.assertGreaterEqual(watch.frames, conn.watch_min_frames)
+        self.assertGreaterEqual(watch.changed_frames, 1)
 
 
 class FailureTests(unittest.TestCase):

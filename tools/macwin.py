@@ -12,7 +12,9 @@ permission on the runner; failures surface as the "tcc_accessibility" and
 """
 
 import os
+import re
 import subprocess
+import sys
 import time
 
 
@@ -24,6 +26,9 @@ class MacWinError(Exception):
 
 
 OSASCRIPT_TIMEOUT_S = 30
+WINDOW_LOOKUP_TIMEOUT_S = 2.0
+WINDOW_LOOKUP_POLL_S = 0.1
+WINDOW_LOOKUP_MISS_RE = re.compile(r"Can.t get window 1 of ")
 
 
 def _run(argv, what):
@@ -38,6 +43,30 @@ def _run(argv, what):
             raise MacWinError("tcc_accessibility", err)
         raise MacWinError(what, err or f"exit {r.returncode}")
     return (r.stdout or "").strip()
+
+
+def _run_on_window(cmd, what):
+    """Retry only System Events' short gap before a window appears in a listing.
+
+    "Can't get window 1 of ..." means osascript failed before it did
+    anything, so repeating the command cannot act twice; a missing button
+    or process, TCC refusal and timeouts are raised at once.
+    """
+    started = time.monotonic()
+    retries = 0
+    try:
+        while True:
+            try:
+                return _run(cmd, what)
+            except MacWinError as e:
+                if (e.errclass != what or not WINDOW_LOOKUP_MISS_RE.search(str(e))
+                        or time.monotonic() - started >= WINDOW_LOOKUP_TIMEOUT_S):
+                    raise
+                retries += 1
+                time.sleep(WINDOW_LOOKUP_POLL_S)
+    finally:
+        if retries:
+            print(f"macwin: window lookup retried {retries} times ({what})", file=sys.stderr)
 
 
 def _process_ref(pid):
@@ -62,7 +91,7 @@ def focus_app(pid):
 
 def window_bounds(pid):
     """(x, y, w, h) of the app's window 1 in points, from System Events."""
-    out = _run(
+    out = _run_on_window(
         ["osascript", "-e",
          f'tell application "System Events" to tell {_process_ref(pid)} '
          'to get {position, size} of window 1'],
@@ -83,7 +112,7 @@ def type_text(text):
 
 
 def resize_window(pid, w, h):
-    _run(
+    _run_on_window(
         ["osascript", "-e",
          f'tell application "System Events" to tell {_process_ref(pid)} '
          f'to set size of window 1 to {{{w}, {h}}}'],
@@ -93,7 +122,7 @@ def resize_window(pid, w, h):
 
 def close_window(pid):
     """AXPress the window's close button (the AXCloseButton subrole)."""
-    _run(
+    _run_on_window(
         ["osascript", "-e",
          f'tell application "System Events" to tell {_process_ref(pid)} '
          'to click (first button of window 1 whose subrole is "AXCloseButton")'],
