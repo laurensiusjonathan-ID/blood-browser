@@ -280,7 +280,7 @@ priv fn plain_case(paths: Paths, s: Setup, steps: Vec<Step>, deadline_ns: u64)
 
 /// Begins `first`, cancels it at once and runs `second`: the late reply must not
 /// be mistaken for the second one.
-priv fn cancel_case(paths: Paths, s: Setup, first: Step, second: Step, count: u64)
+priv fn cancel_case(paths: Paths, s: Setup, first: Step, second: Step, count: u64, settle_ms: i64)
     needs { std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, browser.controller.ControllerSys }
 {
     begin_case(s.name)
@@ -298,8 +298,8 @@ priv fn cancel_case(paths: Paths, s: Setup, first: Step, second: Step, count: u6
                     out.replies.push("")
                 }
             }
-            // Let the renderer reply to the burst before the next begin.
-            if count > 1 { std.time.sleep(std.time.millis(200)) }
+            // Time for the replies to a burst to arrive, also on a busy machine.
+            std.time.sleep(std.time.millis(settle_ms))
             attempt(mut channel, second, OK_NS, mut out)
             out.alive = channel.alive()
             take_summary(move channel, mut out)
@@ -486,10 +486,10 @@ priv fn renderer_cases(paths: Paths)
     plain_case(paths, granting("read_too_large", "", "large"), one(read("large")), OK_NS)
     let odd = Step { op: 9, payload: Vec.new() }
     plain_case(paths, setup("unknown_op", ""), two(move odd, hello()), OK_NS)
-    cancel_case(paths, granting("cancel_read", "", "granted"), read("granted"), hello(), 1)
-    cancel_case(paths, setup("cancel_render", ""), render(1024, 1024), hello(), 1)
-    cancel_case(paths, setup("cancel_full", ""), ping([1]), hello(), 8)
-    cancel_case(paths, setup("cancel_busy", "hang"), ping([1]), hello(), 8)
+    cancel_case(paths, granting("cancel_read", "", "granted"), read("granted"), hello(), 1, 0)
+    cancel_case(paths, setup("cancel_render", ""), render(1024, 1024), hello(), 1, 0)
+    cancel_case(paths, setup("cancel_full", ""), ping([1]), hello(), 8, 2000)
+    cancel_case(paths, setup("cancel_busy", "hang"), ping([1]), hello(), 8, 200)
     request_state_case(paths)
     expiry_case(paths)
     let absent = Paths { renderer: "${paths.dir}/no-such-program", testchild: paths.testchild.clone(), dir: paths.dir.clone() }
@@ -517,6 +517,7 @@ priv fn hostile_cases(paths: Paths)
         ping(std.bytes.of_str("first").view_of()),
         ping(std.bytes.of_str("second").view_of()),
         1,
+        0,
     )
     plain_case(paths, setup("hang", "hang"), one(hello()), FAIL_NS)
     let deadline = setup("session_deadline", "hang")

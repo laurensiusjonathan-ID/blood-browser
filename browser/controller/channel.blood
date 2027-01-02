@@ -201,6 +201,10 @@ priv fn Channel.drop_pending(mut channel: Channel, at: u64) {
 }
 
 /// Queues a request and returns its id. Only one request may be live at a time.
+///
+/// `Busy` is not fatal. With `CANCELLED_MAX` cancelled requests still unanswered, each
+/// call reads at most 64 KiB of late replies and never waits, so after cancelled large
+/// renders the caller may have to try again several times.
 pub fn Channel.begin(mut channel: Channel, op: u8, payload: [u8]) -> u64
     needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Stdio, ControllerSys }
     fails { Fault }
