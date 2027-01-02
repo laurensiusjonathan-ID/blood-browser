@@ -8,8 +8,10 @@ Linux reads /proc directly (status, fd, io, smaps_rollup, stat) and uses
 import os
 import platform
 import shutil
+import signal
 import subprocess
 import tempfile
+import time
 from pathlib import Path
 
 import baseline_stats as bs
@@ -217,6 +219,21 @@ def live_processes_of(paths):
         if any(command == w or command.startswith(w + " ") for w in wanted):
             found.append(pid)
     return found
+
+
+def stop_processes_of(path):
+    """Send SIGKILL only to live processes whose command matches `path` exactly."""
+    pids = live_processes_of([path]) or []
+    for pid in pids:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+    if pids:
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline and (live_processes_of([path]) or []):
+            time.sleep(0.05)
+    return pids
 
 
 def verify_desktop_renderer_external(desktop_pid, renderer_pid, expected_frame_bytes, os_key):

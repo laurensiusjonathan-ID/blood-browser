@@ -95,3 +95,10 @@ What stays unprotected:
   `/proc/<pid>/fd`, `/proc/<pid>/io` and `strace -f` on Linux) verify
   measurement integrity for the harness; they are not a runtime security
   boundary.
+- The harness's combined desktop memory sum discovers processes via the
+  parent-child tree, process group and environment mark. A helper that detaches
+  from the process tree, changes its process group and clears its environment
+  is not counted.
+- `browser.desktop --baseline-probe` polls its renderer's liveness via
+  `Channel.check_alive` (non-blocking `waitid`) about every 250 ms and once at
+  close, reporting `desktop: renderer_lost` and exiting 1 if the child dies.

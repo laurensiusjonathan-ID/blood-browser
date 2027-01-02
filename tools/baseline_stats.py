@@ -18,6 +18,8 @@ import stats
 MIN_BASELINE_RUNS = 30
 MIN_SETTLE_S = 30
 MAX_REPLACEMENTS = 3
+ALTERED_PIXEL = (3, 1, 0x00FFFFFF)
+ALTERED_RGBA = bytes((0, 255, 255, 255))
 
 EXPECTED_OS_CODE = {"linux": 1, "macos": 2}
 EXPECTED_LAYERS = {"linux": 31, "macos": 41}
@@ -627,11 +629,60 @@ def check_cross_mode_hashes(groups, expected_sha):
     return not problems, by_mode, problems
 
 
+def verify_frame_origin_grab(rgb, stride_px, rect, w, h, tol=0, convert=None):
+    """Require the grabbed page rect to match the altered frame and differ from
+    the reference at exactly ALTERED_PIXEL (3, 1) with the altered color."""
+    ref_bytes = fc.expected_pattern_bytes(w, h)
+    alt_bytes = fc.expected_pattern_bytes(w, h, [ALTERED_PIXEL])
+    box = (rect[0], rect[1], rect[0] + rect[2], rect[1] + rect[3])
+    cmp_alt = fc.compare_rect(rgb, stride_px, box, alt_bytes, tol=tol, convert=convert)
+    cmp_ref = fc.compare_rect(rgb, stride_px, box, ref_bytes, tol=tol, convert=convert)
+    ax, ay = rect[0] + ALTERED_PIXEL[0], rect[1] + ALTERED_PIXEL[1]
+    exact_one_ref_diff = (
+        cmp_ref["bad_count"] == 1
+        and len(cmp_ref["bad"]) == 1
+        and cmp_ref["bad"][0]["x"] == ax
+        and cmp_ref["bad"][0]["y"] == ay
+    )
+    ok = cmp_alt["matches"] and exact_one_ref_diff
+    return ok, {
+        "matches_altered": cmp_alt["matches"],
+        "altered_mismatches": cmp_alt["bad_count"],
+        "ref_diff_count": cmp_ref["bad_count"],
+        "ref_diff_sample": cmp_ref["bad"][:3],
+        "expected_altered_xy": [ax, ay],
+    }
+
+
+def verify_frame_origin_png_bytes(rgba, w, h):
+    """Require decoded PNG RGBA bytes to differ from reference at only (3, 1) with cyan."""
+    ref_bytes = fc.expected_pattern_bytes(w, h)
+    alt_bytes = fc.expected_pattern_bytes(w, h, [ALTERED_PIXEL])
+    diffs = [
+        ((i // 4) % w, (i // 4) // w)
+        for i in range(0, min(len(rgba), len(ref_bytes)), 4)
+        if rgba[i:i + 4] != ref_bytes[i:i + 4]
+    ]
+    ax, ay = ALTERED_PIXEL[0], ALTERED_PIXEL[1]
+    at = (ay * w + ax) * 4
+    color_ok = len(rgba) == len(alt_bytes) and rgba[at:at + 4] == ALTERED_RGBA
+    ok = rgba == alt_bytes and diffs == [(ax, ay)] and color_ok
+    return ok, {
+        "matches_altered": rgba == alt_bytes,
+        "ref_diff_count": len(diffs),
+        "ref_diff_positions": diffs[:5],
+        "altered_pixel_rgba": list(rgba[at:at + 4]) if at + 4 <= len(rgba) else None,
+        "altered_sha": fc.fnv1a64(alt_bytes),
+        "decoded_sha": fc.fnv1a64(rgba),
+    }
+
+
 def verify_report_stats(report):
     """Recompute every statistic strictly from raw_samples and report any mismatch.
 
-    Catches tampered statistics, dropped slow runs, invalid samples counted as
-    valid, <30 valid runs claiming complete/passed, hash disagreements, and
+    Catches tampered statistics, dropped/replaced runs, bad attempt numbering,
+    excess excluded attempts, invalid samples counted as valid, <30 valid runs
+    or overrides/single-mode claiming complete/passed, hash disagreements, and
     dirty trees claiming baseline eligibility.
     """
     problems = []
@@ -654,6 +705,7 @@ def verify_report_stats(report):
         return problems
 
     all_complete = True
+    total_excluded = 0
     for gname, group in groups.items():
         cfg = group.get("config") or {}
         mode = cfg.get("mode")
@@ -673,6 +725,9 @@ def verify_report_stats(report):
                 problems.append(f"{gname}.{key}: missing raw_samples or statistics")
                 group_complete = False
                 continue
+            attempts = [s.get("attempt") for s in samples]
+            if attempts != list(range(len(samples))):
+                problems.append(f"{gname}.{key}: attempt sequence {attempts} != 0..{len(samples) - 1}")
             for idx, s in enumerate(samples):
                 ok, reasons = validate_sample(s, kind, os_key, expected_sha, (expected_w, expected_h))
                 if bool(s.get("valid")) != ok:
@@ -680,6 +735,7 @@ def verify_report_stats(report):
                         f"{gname}.{key}[{idx}]: valid={s.get('valid')} disagrees with raw validation ({ok}, {reasons})"
                     )
             recomputed = summarize_series(samples, kind, os_key, expected_sha, (expected_w, expected_h), settle_s=settle_s)
+            total_excluded += recomputed["excluded_runs"]
             if not recomputed["complete"]:
                 group_complete = False
             for field, want in recomputed.items():
@@ -694,6 +750,9 @@ def verify_report_stats(report):
         if not group_complete:
             all_complete = False
 
+    if total_excluded > MAX_REPLACEMENTS:
+        problems.append(f"total excluded runs {total_excluded} exceeds MAX_REPLACEMENTS ({MAX_REPLACEMENTS})")
+
     hash_ok, by_mode, hash_problems = check_cross_mode_hashes(groups, expected_sha)
     non_empty_modes = {m: hs for m, hs in by_mode.items() if hs}
     for mode, hashes in non_empty_modes.items():
@@ -707,18 +766,32 @@ def verify_report_stats(report):
 
     provenance = report.get("provenance") or {}
     eligible = (not provenance.get("git_dirty", True)) and bool(provenance.get("pin_valid"))
-    if report.get("baseline_status") == "complete":
+    requested = report.get("requested") or {}
+    has_overrides = bool(requested.get("overrides"))
+    req_modes = set(requested.get("modes") or [])
+    group_modes = {g.get("config", {}).get("mode") for g in groups.values()}
+    full_scope = (not has_overrides) and req_modes == {"desktop", "png"} and group_modes == {"desktop", "png"}
+    cases_by_id = {c.get("id"): c.get("outcome") for c in (report.get("cases") or []) if isinstance(c, dict)}
+    origin_ok = (
+        cases_by_id.get("frame-origin-desktop") == "passed"
+        and cases_by_id.get("frame-origin-png") == "passed"
+    )
+
+    for label, active, req_msg in (
+        ("baseline_status", report.get("baseline_status") == "complete", "incomplete group(s)"),
+        ("outcome", report.get("outcome") == "passed", "fewer than 30 valid runs or short settle"),
+    ):
+        if not active:
+            continue
+        verb = "claims complete" if label == "baseline_status" else "claims passed"
         if not all_complete:
-            problems.append("baseline_status claims complete with incomplete group(s)")
+            problems.append(f"{label} {verb} with {req_msg}")
         if not eligible:
-            problems.append("baseline_status claims complete on dirty tree or missing pin")
-        if not hash_ok:
-            problems.extend(hash_problems)
-    if report.get("outcome") == "passed":
-        if not all_complete:
-            problems.append("outcome claims passed with fewer than 30 valid runs or short settle")
-        if not eligible:
-            problems.append("outcome claims passed on dirty tree or missing pin")
+            problems.append(f"{label} {verb} on dirty tree or missing pin")
+        if not full_scope:
+            problems.append(f"{label} {verb} with binary overrides or missing mode")
+        if not origin_ok:
+            problems.append(f"{label} {verb} without passing frame-origin checks")
         if not hash_ok:
             problems.extend(hash_problems)
     return list(dict.fromkeys(problems))

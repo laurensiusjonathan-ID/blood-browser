@@ -21,6 +21,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -52,9 +53,12 @@ def _build_release_one(compiler, entry, out_bin):
 
 
 def build_binaries(modes, args, cases):
-    """Build needed release binaries one at a time."""
+    """Build needed release binaries one at a time, plus confined testchild.altered."""
     compiler = common.compiler_path()
-    targets = {"renderer": Path(args.renderer).resolve() if args.renderer else BIN_DIR / "baseline-renderer"}
+    targets = {
+        "renderer": Path(args.renderer).resolve() if args.renderer else BIN_DIR / "baseline-renderer",
+        "altered": BIN_DIR / "baseline-altered-renderer",
+    }
     if "desktop" in modes:
         targets["desktop"] = Path(args.desktop_bin).resolve() if args.desktop_bin else BIN_DIR / "baseline-desktop"
     if "png" in modes:
@@ -63,6 +67,7 @@ def build_binaries(modes, args, cases):
     to_build = []
     if not args.renderer:
         to_build.append(("renderer", "browser.renderer.main", targets["renderer"]))
+    to_build.append(("altered", "testchild.altered.main", targets["altered"]))
     if "desktop" in modes and not args.desktop_bin:
         to_build.append(("desktop", "browser.desktop.main", targets["desktop"]))
     if "png" in modes and not args.headless_bin:
@@ -94,6 +99,33 @@ def build_binaries(modes, args, cases):
 
 def _make_config(host, mode, frame_size, scale_milli, settle_s=None):
     w, h = frame_size
+    if mode == "desktop" and host["os"] == "linux":
+        cache_state = {
+            "state": "warm_shader_cache_private_dir",
+            "how_ensured": (
+                "private XDG_CACHE_HOME and MESA_SHADER_CACHE_DIR created by the harness and "
+                "removed on exit; filled by one unmeasured warmup run (frame-origin-desktop at "
+                "the same window and viewport size) before measured runs; fresh process per run; "
+                "OS page cache warm after build"
+            ),
+        }
+    elif mode == "desktop":
+        cache_state = {
+            "state": "warm_shader_cache_system_metal",
+            "how_ensured": (
+                "one unmeasured warmup run (frame-origin-desktop at the same window and viewport "
+                "size) before measured runs; private XDG_CACHE_HOME created and removed on exit, "
+                "but macOS system Metal shader cache is not under harness control; fresh process per run"
+            ),
+        }
+    else:
+        cache_state = {
+            "state": "warm_fs_cold_process",
+            "how_ensured": (
+                "fresh process per run with clean minimal environment and disposable temp output "
+                "directory; OS page cache warm after build; PNG mode does not initialize GPU or shader caches"
+            ),
+        }
     cfg = {
         "os": host["os"],
         "os_version": host["os_version"],
@@ -107,13 +139,7 @@ def _make_config(host, mode, frame_size, scale_milli, settle_s=None):
         "scale": round(scale_milli / 1000.0, 3) if scale_milli else 1.0,
         "font": "OutlineText (ui built-in, advance 8.5pt)" if mode == "desktop" else "none (synthetic pattern)",
         "viewport": f"{w}x{h}",
-        "cache_state": {
-            "state": "warm_fs_cold_process",
-            "how_ensured": (
-                "fresh process per run with clean minimal environment and disposable temp directory; "
-                "OS page cache warm after build; no browser profile or disk cache exists in E00"
-            ),
-        },
+        "cache_state": cache_state,
         "device_class": host["device_class"],
         "device_note": host["device_note"],
         "frame_kind": host["frame_kind"],
@@ -158,7 +184,7 @@ def _finalize_groups(groups, os_key, expected_sha, frame_size, settle_s):
 
 
 def _append_cases(cases, groups, modes, os_key, args, is_smoke, host, expected_sha,
-                  tcc_untested_reason, png_audit, png_mem_method, png_floor):
+                  tcc_untested_reason, png_audit, png_mem_method, png_floor, overrides=()):
     prov_ok = host["baseline_eligible"]
     cases.append({
         "id": "baseline-provenance",
@@ -173,10 +199,25 @@ def _append_cases(cases, groups, modes, os_key, args, is_smoke, host, expected_s
         },
         "outcome": "passed" if prov_ok else ("untested" if is_smoke else "failed"),
     })
+    both_modes = set(modes) == {"desktop", "png"}
+    if overrides or not both_modes:
+        reasons = [f"binary_override:{flag}" for flag in overrides]
+        if not both_modes:
+            reasons.append(f"single_mode:{','.join(modes)}")
+        cases.append({
+            "id": "baseline-configuration-scope",
+            "requirement": "E00-REQ-22",
+            "expected": "both desktop and png modes run with workspace release binaries and no overrides",
+            "observed": {"status": "incomplete", "reasons": reasons},
+            "outcome": "untested",
+        })
     need = args.runs if is_smoke else bs.MIN_BASELINE_RUNS
     if "desktop" in modes:
         if tcc_untested_reason:
-            for cid, req in (("desktop-startup", "E00-REQ-24"), ("desktop-memory", "E00-REQ-25")):
+            for cid, req in (("frame-origin-desktop", "E00-REQ-22, E00-REQ-23"),
+                             ("desktop-startup", "E00-REQ-24"), ("desktop-memory", "E00-REQ-25")):
+                if any(c["id"] == cid for c in cases):
+                    continue
                 cases.append({
                     "id": cid, "requirement": req, "expected": f"{need} valid desktop runs",
                     "observed": {"untested_reason": tcc_untested_reason}, "outcome": "untested",
@@ -259,6 +300,16 @@ def run_baseline(args):
         return reexec_under_xvfb(args._raw_argv)
 
     is_smoke = args.runs < bs.MIN_BASELINE_RUNS or args.settle < bs.MIN_SETTLE_S
+    overrides = [
+        flag for flag, val in (
+            ("--renderer", args.renderer),
+            ("--desktop-bin", args.desktop_bin),
+            ("--headless-bin", args.headless_bin),
+        )
+        if val
+    ]
+    both_modes = set(modes) == {"desktop", "png"}
+    full_scope = (not overrides) and both_modes
     host = bsys.collect_host_info(os_key)
     cases, groups = [], {}
     frame_state = {"size": None, "scale_milli": 1000, "titlebar_milli": 0}
@@ -266,6 +317,8 @@ def run_baseline(args):
     tool_untested = False
     tcc_untested_reason = None
     png_audit = png_floor = png_mem_method = unexpected_error = None
+    cache_tmp = tempfile.TemporaryDirectory(prefix="baseline-cache-") if "desktop" in modes else None
+    cache_dir = Path(cache_tmp.name) if cache_tmp else None
 
     def cur_size():
         return frame_state["size"] or DEFAULT_FRAME_SIZE
@@ -285,15 +338,19 @@ def run_baseline(args):
 
                         fp.set_linux_scale(1)
                         conn = x11.X11()
+                    # Unmeasured warmup + frame-origin check (Decision 1 & 3): fills private shader cache.
+                    cases.append(br.run_frame_origin_desktop(bins, os_key, conn, screens_dir, frame_state, cache_dir))
                     startup_raw = br.run_series(
                         "desktop_startup", args.runs, os_key,
-                        lambda i: br.run_desktop_startup_once(i, bins, os_key, conn, screens_dir, save_state, frame_state),
+                        lambda i: br.run_desktop_startup_once(
+                            i, bins, os_key, conn, screens_dir, save_state, frame_state, cache_dir
+                        ),
                         cur_sha, cur_size, budget,
                     )
                     memory_raw = br.run_series(
                         "desktop_memory", args.runs, os_key,
                         lambda i: br.run_desktop_memory_once(
-                            i, bins, os_key, conn, args.settle, screens_dir, save_state, frame_state
+                            i, bins, os_key, conn, args.settle, screens_dir, save_state, frame_state, cache_dir
                         ),
                         cur_sha, cur_size, budget,
                     )
@@ -314,6 +371,7 @@ def run_baseline(args):
                 expected_bytes = fc.expected_pattern_bytes(w, h)
                 expected_sha = fc.fnv1a64(expected_bytes)
                 png_env = png_system.minimal_env()
+                cases.append(br.run_frame_origin_png(bins, os_key, w, h, png_env))
                 if os_key == "linux":
                     png_audit = bsys.audit_png_linux(
                         bins["headless"], bins["renderer"], w, h, expected_bytes, expected_sha, png_env
@@ -359,12 +417,18 @@ def run_baseline(args):
             "observed": {"error": type(exc).__name__}, "outcome": "failed",
         })
     finally:
+        if cache_tmp is not None:
+            cache_tmp.cleanup()
         w, h = cur_size()
         expected_sha = cur_sha()
+        requested_meta = {
+            "runs": args.runs, "settle_s": args.settle, "modes": modes,
+            "smoke_mode": is_smoke, "overrides": overrides, "both_modes": both_modes,
+        }
         raw_payload = {
             "schema": 1, "check": "baseline_raw", "revision": host["revision"], "provenance": host,
             "frame": {"width": w, "height": h, "expected_sha": expected_sha},
-            "requested": {"runs": args.runs, "settle_s": args.settle, "modes": modes, "smoke_mode": is_smoke},
+            "requested": requested_meta,
             "replacements": {"used": budget["used"], "max": bs.MAX_REPLACEMENTS},
             "groups": {k: {"config": g["config"], "raw_samples": g["raw_samples"]} for k, g in groups.items()},
         }
@@ -373,13 +437,13 @@ def run_baseline(args):
         _finalize_groups(groups, os_key, expected_sha, (w, h), args.settle)
         _append_cases(
             cases, groups, modes, os_key, args, is_smoke, host, expected_sha,
-            tcc_untested_reason, png_audit, png_mem_method, png_floor,
+            tcc_untested_reason, png_audit, png_mem_method, png_floor, overrides=overrides,
         )
         all_complete = bool(groups) and all(g["status"] == "complete" for g in groups.values())
         any_failed = any(c["outcome"] == "failed" for c in cases)
         if any_failed:
-            baseline_status = "incomplete" if not all_complete else "failed"
-        elif all_complete and host["baseline_eligible"] and not tool_untested:
+            baseline_status = "failed"
+        elif all_complete and host["baseline_eligible"] and full_scope and not tool_untested:
             baseline_status = "complete"
         else:
             baseline_status = "incomplete"
@@ -387,13 +451,17 @@ def run_baseline(args):
         methods = {
             "p95": bs.P95_METHOD, "median": bs.MEDIAN_METHOD,
             "outliers": bs.OUTLIER_POLICY, "png_child_memory": bs.CHILD_MEMORY_NOTE,
+            "desktop_memory_limit": (
+                "a helper that detaches from the process tree, changes its process group "
+                "and clears its environment is not counted"
+            ),
         }
         report_data = {
             "schema": 1, "check": "baseline", "outcome": common.overall(cases),
             "baseline_status": baseline_status, "revision": host["revision"],
             "platform": common.platform_info(), "provenance": host,
             "frame": {"width": w, "height": h, "expected_sha": expected_sha},
-            "requested": {"runs": args.runs, "settle_s": args.settle, "modes": modes, "smoke_mode": is_smoke},
+            "requested": requested_meta,
             "replacements": {"used": budget["used"], "max": bs.MAX_REPLACEMENTS},
             "methods": methods, "groups": groups, "cases": cases,
         }
@@ -406,12 +474,12 @@ def run_baseline(args):
         })
         outcome = common.overall(cases)
         if outcome == "failed":
-            baseline_status = "incomplete" if not all_complete else "failed"
+            baseline_status = "failed"
         common.write_report(
             report_path, "baseline", outcome, cases,
             baseline_status=baseline_status, provenance=host,
             frame={"width": w, "height": h, "expected_sha": expected_sha},
-            requested={"runs": args.runs, "settle_s": args.settle, "modes": modes, "smoke_mode": is_smoke},
+            requested=requested_meta,
             replacements={"used": budget["used"], "max": bs.MAX_REPLACEMENTS},
             methods=methods, groups=groups, raw_samples_file=raw_path.name,
             screenshots=sorted(p.name for p in screens_dir.glob("baseline_*.png")),
