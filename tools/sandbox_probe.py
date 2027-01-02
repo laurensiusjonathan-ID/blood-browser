@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 import common
@@ -173,6 +174,25 @@ def occurrence(lines, prefix):
     return None
 
 
+TRACE_DONE = re.compile(r"^\+\+\+ (exited with \d+|killed by \S+.*) \+\+\+$")
+
+
+def trace_complete(lines):
+    """strace writes its exit line last; before that the log is not evidence."""
+    tail = next((line for line in reversed(lines) if line.strip()), "")
+    return bool(TRACE_DONE.match(tail))
+
+
+def finished_trace(path, timeout=5.0):
+    """-D detaches strace, so read until the log carries its final line."""
+    end = time.monotonic() + timeout
+    while True:
+        lines = path.read_text(errors="replace").splitlines() if path.exists() else []
+        if trace_complete(lines) or time.monotonic() >= end:
+            return lines
+        time.sleep(0.002)
+
+
 def trace(bins, root, command, target, injection=None):
     # -D keeps the tracee a direct child of Channel.open. No product hooks.
     path = root / "trace"
@@ -184,8 +204,7 @@ def trace(bins, root, command, target, injection=None):
     wrapper.write_text('#!/bin/sh\nexec ' + shlex.join(list(map(str, argv + [bins[target]]))) + ' "$@"\n')
     wrapper.chmod(0o700)
     (row,), result = controller(bins, wrapper, root, target)
-    lines = path.read_text(errors="replace").splitlines() if path.exists() else []
-    return row, result.stderr, lines
+    return row, result.stderr, finished_trace(path)
 
 
 def stdin_reads(lines):
@@ -212,13 +231,15 @@ def trace_cases(bins, root, target):
     baseline = []
     if command:
         row, _, baseline = trace(bins, root, command, target)
-        ok = (startup(baseline, renderer) and claim_ok(row, True) and row["gone"]
+        complete = trace_complete(baseline)
+        ok = (complete and startup(baseline, renderer) and claim_ok(row, True) and row["gone"]
               and row["exit"] == "code 0" and row["dispatched"] == 1
               and row["reply"] == ("2a" if renderer else "0100"))
         yield case(target + "_startup", "confined before input", "confined before input" if ok else "invalid startup",
                    "strace", requirement=20, launch=row,
                    rules=sum(line.startswith("landlock_add_rule(") for line in baseline),
-                   restricted=any(line.startswith("landlock_restrict_self(") for line in baseline))
+                   restricted=any(line.startswith("landlock_restrict_self(") for line in baseline),
+                   trace_complete=complete)
     for layer, prefix in INJECT.items():
         if renderer and layer in ("landlock_grant", "landlock_rule"):
             continue
@@ -229,16 +250,17 @@ def trace_cases(bins, root, target):
                        requirement=20, outcome="untested")
             continue
         row, err, lines = trace(bins, root, command, target, injection)
+        complete = trace_complete(lines)
         reads = stdin_reads(lines)
         writes = sum(bool(re.match(r"writev?\(1,", line)) for line in lines)
         match = re.search(rb"confine_failed:([a-z_]+)", err)
         actual = match[1].decode() if match else None
         injected = any("EPERM" in line and "(INJECTED)" in line for line in lines)
-        ok = (refused(row) and actual == layer and injected and reads == writes == 0 and row["exit"] == "code 3"
-              and not row["layers"] and "+++ exited with 3 +++" in lines)
+        ok = (complete and refused(row) and actual == layer and injected and reads == writes == 0
+              and row["exit"] == "code 3" and not row["layers"] and "+++ exited with 3 +++" in lines)
         yield case(name, "refused", "refused" if ok else "unexpected startup",
                    "strace", errno.EPERM if injected else None, 20, layer=actual,
-                   stdin_reads=reads, stdout_writes=writes, launch=row)
+                   stdin_reads=reads, stdout_writes=writes, launch=row, trace_complete=complete)
 
 
 def injections(bins, root, linux):
