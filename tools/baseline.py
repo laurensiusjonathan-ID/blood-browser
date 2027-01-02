@@ -344,7 +344,10 @@ def run_baseline(args):
     tool_untested = False
     tcc_untested_reason = None
     png_audit = png_floor = png_mem_method = unexpected_error = None
-    cache_tmp = tempfile.TemporaryDirectory(prefix="baseline-cache-") if "desktop" in modes else None
+    cache_tmp = (
+        tempfile.TemporaryDirectory(prefix="baseline-cache-", ignore_cleanup_errors=True)
+        if "desktop" in modes else None
+    )
     cache_dir = Path(cache_tmp.name) if cache_tmp else None
 
     def cur_size():
@@ -481,8 +484,6 @@ def run_baseline(args):
             "observed": {"error": type(exc).__name__}, "outcome": "failed",
         })
     finally:
-        if cache_tmp is not None:
-            cache_tmp.cleanup()
         w, h = cur_size()
         expected_sha = cur_sha()
         requested_meta = {
@@ -496,58 +497,62 @@ def run_baseline(args):
             "replacements": {"used": budget["used"], "max": bs.MAX_REPLACEMENTS},
             "groups": {k: {"config": g["config"], "raw_samples": g["raw_samples"]} for k, g in groups.items()},
         }
-        raw_path.write_text(json.dumps(raw_payload, indent=2) + "\n")
+        try:
+            raw_path.write_text(json.dumps(raw_payload, indent=2) + "\n")
 
-        _finalize_groups(groups, os_key, expected_sha, (w, h), args.settle)
-        _append_cases(
-            cases, groups, modes, os_key, args, is_smoke, host, expected_sha,
-            tcc_untested_reason, png_audit, png_mem_method, png_floor, overrides=overrides,
-        )
-        all_complete = bool(groups) and all(g["status"] == "complete" for g in groups.values())
-        any_failed = any(c["outcome"] == "failed" for c in cases)
-        if any_failed:
-            baseline_status = "failed"
-        elif all_complete and host["baseline_eligible"] and full_scope and not tool_untested:
-            baseline_status = "complete"
-        else:
-            baseline_status = "incomplete"
+            _finalize_groups(groups, os_key, expected_sha, (w, h), args.settle)
+            _append_cases(
+                cases, groups, modes, os_key, args, is_smoke, host, expected_sha,
+                tcc_untested_reason, png_audit, png_mem_method, png_floor, overrides=overrides,
+            )
+            all_complete = bool(groups) and all(g["status"] == "complete" for g in groups.values())
+            any_failed = any(c["outcome"] == "failed" for c in cases)
+            if any_failed:
+                baseline_status = "failed"
+            elif all_complete and host["baseline_eligible"] and full_scope and not tool_untested:
+                baseline_status = "complete"
+            else:
+                baseline_status = "incomplete"
 
-        methods = {
-            "p95": bs.P95_METHOD, "median": bs.MEDIAN_METHOD,
-            "outliers": bs.OUTLIER_POLICY, "png_child_memory": bs.CHILD_MEMORY_NOTE,
-            "desktop_memory_limit": (
-                "a helper that detaches from the process tree, changes its process group "
-                "and clears its environment is not counted"
-            ),
-        }
-        report_data = {
-            "schema": 1, "check": "baseline", "outcome": common.overall(cases),
-            "baseline_status": baseline_status, "revision": host["revision"],
-            "platform": common.platform_info(), "provenance": host,
-            "frame": {"width": w, "height": h, "expected_sha": expected_sha},
-            "requested": requested_meta,
-            "replacements": {"used": budget["used"], "max": bs.MAX_REPLACEMENTS},
-            "methods": methods, "groups": groups, "cases": cases,
-        }
-        integrity_problems = bs.verify_report_stats(report_data)
-        cases.append({
-            "id": "stats-integrity", "requirement": "E00-REQ-22, E00-REQ-23",
-            "expected": "all reported statistics match values recomputed strictly from raw_samples",
-            "observed": "verified" if not integrity_problems else integrity_problems,
-            "outcome": "passed" if not integrity_problems else "failed",
-        })
-        outcome = common.overall(cases)
-        if outcome == "failed":
-            baseline_status = "failed"
-        common.write_report(
-            report_path, "baseline", outcome, cases,
-            baseline_status=baseline_status, provenance=host,
-            frame={"width": w, "height": h, "expected_sha": expected_sha},
-            requested=requested_meta,
-            replacements={"used": budget["used"], "max": bs.MAX_REPLACEMENTS},
-            methods=methods, groups=groups, raw_samples_file=raw_path.name,
-            screenshots=sorted(p.name for p in screens_dir.glob("baseline_*.png")),
-        )
+            methods = {
+                "p95": bs.P95_METHOD, "median": bs.MEDIAN_METHOD,
+                "outliers": bs.OUTLIER_POLICY, "png_child_memory": bs.CHILD_MEMORY_NOTE,
+                "desktop_memory_limit": (
+                    "a helper that detaches from the process tree, changes its process group "
+                    "and clears its environment is not counted"
+                ),
+            }
+            report_data = {
+                "schema": 1, "check": "baseline", "outcome": common.overall(cases),
+                "baseline_status": baseline_status, "revision": host["revision"],
+                "platform": common.platform_info(), "provenance": host,
+                "frame": {"width": w, "height": h, "expected_sha": expected_sha},
+                "requested": requested_meta,
+                "replacements": {"used": budget["used"], "max": bs.MAX_REPLACEMENTS},
+                "methods": methods, "groups": groups, "cases": cases,
+            }
+            integrity_problems = bs.verify_report_stats(report_data)
+            cases.append({
+                "id": "stats-integrity", "requirement": "E00-REQ-22, E00-REQ-23",
+                "expected": "all reported statistics match values recomputed strictly from raw_samples",
+                "observed": "verified" if not integrity_problems else integrity_problems,
+                "outcome": "passed" if not integrity_problems else "failed",
+            })
+            outcome = common.overall(cases)
+            if outcome == "failed":
+                baseline_status = "failed"
+            common.write_report(
+                report_path, "baseline", outcome, cases,
+                baseline_status=baseline_status, provenance=host,
+                frame={"width": w, "height": h, "expected_sha": expected_sha},
+                requested=requested_meta,
+                replacements={"used": budget["used"], "max": bs.MAX_REPLACEMENTS},
+                methods=methods, groups=groups, raw_samples_file=raw_path.name,
+                screenshots=sorted(p.name for p in screens_dir.glob("baseline_*.png")),
+            )
+        finally:
+            if cache_tmp is not None:
+                cache_tmp.cleanup()
 
     for c in cases:
         if c["outcome"] == "failed":

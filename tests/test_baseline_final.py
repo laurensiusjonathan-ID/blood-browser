@@ -8,6 +8,7 @@ C: a macOS TCC denial must not report finished or already-failing desktop
    series as untested.
 """
 
+import contextlib
 import json
 import os
 import shutil
@@ -106,6 +107,106 @@ class FindingANewProcessesOnlyTests(unittest.TestCase):
             self.assertEqual(bsys.stop_processes_of("/tmp/any", keep=()), [101, 102])
         with mock.patch.object(bsys, "live_processes_of", return_value=None):
             self.assertIsNone(bsys.new_processes_of(["/tmp/any"], [101]))
+
+
+def _fake_host(os_key="linux"):
+    return {
+        "os": os_key, "os_version": "test", "arch": "x86_64" if os_key == "linux" else "arm64",
+        "cpu": "c", "memory_bytes": 1, "revision": "0" * 40, "git_dirty": False,
+        "pin_valid": True, "pin_version": "0.0.30", "baseline_eligible": True,
+        "device_class": "d", "device_note": "n", "frame_kind": "f", "thresholds": "t",
+    }
+
+
+class FindingBCacheCleanupTests(unittest.TestCase):
+    """Finding B: a failing cache clean-up must not lose the reports."""
+
+    fake_bins = {"renderer": Path("/tmp/r"), "altered": Path("/tmp/a"), "desktop": Path("/tmp/d")}
+    fake_origin = {"id": "frame-origin-desktop", "requirement": "E00-REQ-22", "expected": "ok",
+                   "observed": {}, "outcome": "passed"}
+    fake_x11 = SimpleNamespace(X11=lambda: SimpleNamespace(close=lambda: None))
+
+    @staticmethod
+    def _spy_tempdir():
+        cache_dirs = []
+
+        class Spy(tempfile.TemporaryDirectory):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                if kwargs.get("prefix") == "baseline-cache-":
+                    cache_dirs.append(self.name)
+
+        return Spy, cache_dirs
+
+    def _run_desktop_smoke(self, out_dir, spy_cls, cache_dirs, fail_rmdir):
+        """Run a canned desktop smoke; with fail_rmdir, os.rmdir under the cache
+        directory raises OSError ENOTEMPTY, the failure mode from finding B."""
+        real_rmdir = os.rmdir
+
+        def failing_rmdir(path, *args, **kwargs):
+            cache = cache_dirs[-1] if cache_dirs else None
+            p = str(path)
+            if cache is not None and (p == cache or p.startswith(cache + os.sep)):
+                raise OSError(39, "Directory not empty")
+            return real_rmdir(path, *args, **kwargs)
+
+        def startup_ok(i, *a, **k):
+            return tb._valid_sample("desktop_startup", attempt=i)
+
+        def memory_ok(i, *a, **k):
+            return tb._valid_sample("desktop_memory", attempt=i)
+
+        patches = [
+            mock.patch.object(common, "os_key", return_value="linux"),
+            mock.patch.object(common, "platform_info",
+                              return_value={"os": "linux", "arch": "x86_64", "os_version": "6.8"}),
+            mock.patch.dict(os.environ, {baseline.XVFB_GUARD: "1"}),
+            mock.patch.dict(sys.modules, {"x11": self.fake_x11}),
+            mock.patch.object(baseline.fp, "set_linux_scale"),
+            mock.patch.object(bsys, "collect_host_info", return_value=_fake_host("linux")),
+            mock.patch.object(baseline, "build_binaries", return_value=self.fake_bins),
+            mock.patch.object(bo, "run_frame_origin_desktop", return_value=self.fake_origin),
+            mock.patch.object(br, "run_desktop_startup_once", side_effect=startup_ok),
+            mock.patch.object(br, "run_desktop_memory_once", side_effect=memory_ok),
+            mock.patch.object(tempfile, "TemporaryDirectory", spy_cls),
+            mock.patch("builtins.print"),
+        ]
+        if fail_rmdir:
+            patches.append(mock.patch.object(os, "rmdir", side_effect=failing_rmdir))
+        with contextlib.ExitStack() as stack:
+            for p in patches:
+                stack.enter_context(p)
+            return baseline.run_baseline(SimpleNamespace(
+                modes="desktop", runs=3, settle=2, out=out_dir,
+                renderer=None, desktop_bin=None, headless_bin=None,
+            ))
+
+    def test_failed_cache_cleanup_keeps_reports_and_exit_code(self):
+        spy_cls, cache_dirs = self._spy_tempdir()
+        with tempfile.TemporaryDirectory(prefix="baseline-clnfail-") as tmp:
+            try:
+                code = self._run_desktop_smoke(Path(tmp), spy_cls, cache_dirs, fail_rmdir=True)
+                self.assertEqual(code, 0)
+                self.assertEqual(len(cache_dirs), 1, "cache dir was not created")
+                self.assertTrue(Path(cache_dirs[0]).exists(), "clean-up must actually have failed")
+                raw = json.loads((Path(tmp) / "baseline_raw.json").read_text())
+                rep = json.loads((Path(tmp) / "baseline.json").read_text())
+                self.assertEqual(len(raw["groups"]["linux_desktop"]["raw_samples"]["startup"]), 3)
+                self.assertEqual(len(rep["groups"]["linux_desktop"]["raw_samples"]["startup"]), 3)
+                self.assertEqual(bs.verify_report_stats(rep), [])
+            finally:
+                if cache_dirs:
+                    shutil.rmtree(cache_dirs[0], ignore_errors=True)
+
+    def test_cache_dir_removed_after_normal_run(self):
+        spy_cls, cache_dirs = self._spy_tempdir()
+        with tempfile.TemporaryDirectory(prefix="baseline-clnok-") as tmp:
+            code = self._run_desktop_smoke(Path(tmp), spy_cls, cache_dirs, fail_rmdir=False)
+            self.assertEqual(code, 0)
+            self.assertEqual(len(cache_dirs), 1)
+            self.assertFalse(Path(cache_dirs[0]).exists(), "cache dir must be removed in the normal case")
+            rep = json.loads((Path(tmp) / "baseline.json").read_text())
+            self.assertEqual(bs.verify_report_stats(rep), [])
 
 
 if __name__ == "__main__":
