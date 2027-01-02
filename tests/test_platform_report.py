@@ -782,6 +782,50 @@ class PlatformReportTests(unittest.TestCase):
         self.assertEqual(comb["platforms"]["linux"]["checks"]["window"]["outcome"], "failed")
         self.assertEqual(comb["platforms"]["linux"]["checks"]["window"]["reason"], "malformed case at index 1")
 
+    def test_png_run_count_minimum_and_frame_max_diff_tolerance(self):
+        import png_probe
+
+        # 1. PNG passed report with fewer than png_probe.RUNS duration_runs fails (stats recomputed cleanly)
+        for series_key in ("duration_runs", "memory_runs"):
+            r_png = make_all_reports("linux", REV_A)
+            cfg = r_png["png"]["configurations"]["no_display"]
+            cfg[series_key] = cfg[series_key][: png_probe.RUNS - 1]
+            floor = cfg["stats"]["floor_peak_rss_bytes"]
+            method = cfg["stats"]["memory_method"]
+            cfg["stats"] = {**png_probe.summarize(cfg["duration_runs"]), **png_probe.memory_summary(cfg["memory_runs"], floor, method)}
+            for c in r_png["png"]["cases"]:
+                if c["id"] == "perf-no_display":
+                    c["observed"] = dict(cfg["stats"])
+            d = self.tmp / f"png_short_{series_key}"
+            write_report_dir(d, r_png)
+            rep = pr.build_platform_report("linux", REV_A, d)
+            self.assertEqual(rep["checks"]["png"]["outcome"], "failed", f"short {series_key} should fail")
+            self.assertIn(f"expected at least {png_probe.RUNS}", rep["checks"]["png"]["reason"])
+
+        # 2. Frame compared case with max_diff > tolerance fails (even with mismatched_pixels == 0)
+        r_fr = make_all_reports("linux", REV_A)
+        r_fr["frame"]["cases"][0]["observed"]["max_diff"] = 3
+        r_fr["frame"]["cases"][0]["observed"]["tolerance"] = 2
+        write_report_dir(self.tmp / "fr_diff", r_fr)
+        rep_fr = pr.build_platform_report("linux", REV_A, self.tmp / "fr_diff")
+        self.assertEqual(rep_fr["checks"]["frame"]["outcome"], "failed")
+        self.assertIn("frame pixel data missing or invalid", rep_fr["checks"]["frame"]["reason"])
+
+        # Also check a non-required compared case with max_diff > tolerance fails all_pixel_cases_matched
+        r_fr2 = make_all_reports("linux", REV_A)
+        for c in r_fr2["frame"]["cases"]:
+            if c["id"] == "frame_scale1_pixel_rejected":
+                c["observed"] = {
+                    "compared_pixels": 100,
+                    "mismatched_pixels": 0,
+                    "max_diff": 5,
+                    "tolerance": 2,
+                    "sha_matches": True,
+                }
+        write_report_dir(self.tmp / "fr_diff2", r_fr2)
+        rep_fr2 = pr.build_platform_report("linux", REV_A, self.tmp / "fr_diff2")
+        self.assertEqual(rep_fr2["checks"]["frame"]["outcome"], "failed")
+
     def test_runs_under_faked_darwin_arm64_platform(self):
         with mock.patch.object(common, "os_key", return_value="macos"), mock.patch.object(
             common, "platform_info", return_value={"os": "darwin", "arch": "arm64", "os_version": "15.8.3"}

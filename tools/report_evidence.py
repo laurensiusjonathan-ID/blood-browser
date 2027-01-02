@@ -113,10 +113,14 @@ def verify_png_report_stats(report):
         if passed:
             if not isinstance(alpha_runs, list) or not alpha_runs:
                 problems.append(f"configurations.{cname}: missing or empty alpha_runs")
-            if not dur_runs:
-                problems.append(f"configurations.{cname}: empty duration_runs")
-            if not mem_runs:
-                problems.append(f"configurations.{cname}: empty memory_runs")
+            if len(dur_runs) < png_probe.RUNS:
+                problems.append(
+                    f"configurations.{cname}: duration_runs has {len(dur_runs)} runs, expected at least {png_probe.RUNS}"
+                )
+            if len(mem_runs) < png_probe.RUNS:
+                problems.append(
+                    f"configurations.{cname}: memory_runs has {len(mem_runs)} runs, expected at least {png_probe.RUNS}"
+                )
             for series_name, runs in (("duration_runs", dur_runs), ("alpha_runs", alpha_runs or []), ("memory_runs", mem_runs)):
                 if any(not isinstance(s, dict) or s.get("matched") is not True for s in runs):
                     problems.append(f"configurations.{cname}.{series_name}: contains unmatched run(s)")
@@ -254,7 +258,8 @@ def extract_frame_evidence(report):
             if not _is_nonneg_int(tol):
                 raise TypeError("tolerance must be a non-negative integer")
             tolerances.add(tol)
-        case_ok = c.get("outcome") == "passed" and px > 0 and bad == 0 and obs.get("sha_matches") is True
+        diff_ok = _is_nonneg_int(md) and _is_nonneg_int(tol) and md <= tol
+        case_ok = c.get("outcome") == "passed" and px > 0 and bad == 0 and diff_ok and obs.get("sha_matches") is True
         if not case_ok:
             all_matched = False
         cid = c.get("id", "")

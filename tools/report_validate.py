@@ -620,6 +620,11 @@ def _validate_check_inner(check_name, path, target_os, expected_revision, *, exp
                 or obs["compared_pixels"] <= 0
                 or type(obs.get("mismatched_pixels")) is not int
                 or obs["mismatched_pixels"] != 0
+                or type(obs.get("max_diff")) is not int
+                or obs["max_diff"] < 0
+                or type(obs.get("tolerance")) is not int
+                or obs["tolerance"] < 0
+                or obs["max_diff"] > obs["tolerance"]
                 or obs.get("sha_matches") is not True
             ):
                 bad_pixel_cases.append(cid)
