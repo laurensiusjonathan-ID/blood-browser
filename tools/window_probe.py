@@ -328,6 +328,35 @@ def out_events(lines):
     return evs
 
 
+def linux_no_args_opens(conn):
+    """No arguments must open the window probe, exactly like --window-probe."""
+    import x11
+
+    case = {"id": "no_args_opens", "requirement": "E00-REQ-05",
+            "expected": "browser.desktop with no arguments opens the window, closes "
+                        "on WM_DELETE_WINDOW and exits 0 with no process left",
+            "outcome": "failed"}
+    try:
+        app = App([str(BIN_PATH)], {**common.child_env(), "DISPLAY": os.environ["DISPLAY"]})
+        try:
+            app.wait_event("open")
+            wid = x11.wait_for_window(app.proc.pid)
+            conn.move_window(wid, 0, 0)
+            time.sleep(0.2)
+            conn.send_wm_delete(wid)
+            rc = app.wait_exit()
+            closed = [e for e in out_events(app.lines) if e["event"] == "close"]
+            left = processes_in_group(app.proc.pid)
+            case["observed"] = {"exit_rc": rc, "close": closed, "processes_left_in_group": left}
+            if rc == 0 and len(closed) == 1 and closed[0].get("reason") == "closed" and not left:
+                case["outcome"] = "passed"
+        finally:
+            app.kill()
+    except Exception as e:  # noqa: BLE001
+        case["observed"] = {"error": str(e)}
+    return case
+
+
 def linux_no_display(name, env_overrides, display_present):
     """REQ-06: no usable display must exit 2 with the short message, no child."""
     env = {k: v for k, v in common.child_env().items() if k not in ("DISPLAY", "WAYLAND_DISPLAY")}
@@ -454,6 +483,7 @@ def run_linux(out_dir, screens_dir):
             events.extend({"run": tag, **e} for e in evs)
         cases.append(typed_characters_differ(cases, glyphs))
         cases.append(extra_argument())
+        cases.append(linux_no_args_opens(x))
         cases.append(linux_stdout_broken("stdout_full", os.open("/dev/full", os.O_WRONLY)))
         cases.append(linux_stdout_broken("stdout_reader_gone", pipe_without_reader()))
         cases.append(linux_no_display("display_unset", {}, display_present=False))

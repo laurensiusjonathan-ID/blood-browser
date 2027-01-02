@@ -23,8 +23,14 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError
         std.sys.Stdio.write_out(dump(f).view_of())?
         return 0
     }
-    // Exactly one argument: the probe mode. Anything else is refused.
-    if !(a.len() == 1 && (a[0] == "--window-probe" || a[0] == "--frame-probe")) {
+    // No arguments means the window probe, as on origin/main. Exactly one
+    // probe argument is also accepted; anything else is refused.
+    let mode = ""
+    if a.is_empty() || (a.len() == 1 && a[0] == "--window-probe") {
+        mode = "window"
+    } else if a.len() == 1 && a[0] == "--frame-probe" {
+        mode = "frame"
+    } else {
         std.sys.Stdio.eprintln("usage: browser.desktop [--dump-pattern | --window-probe | --frame-probe]")
         return 2
     }
@@ -34,7 +40,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError
         std.sys.SystemStdio
         std.sys.SystemProcess
     } {
-        if a[0] == "--frame-probe" {
+        if mode == "frame" {
             run_frame_probe() catch {
                 engine.FrameError.Empty | engine.FrameError.TooLarge
                 | engine.FrameError.BadStride | engine.FrameError.ShortBuffer => {
