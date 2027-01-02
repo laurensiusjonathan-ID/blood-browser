@@ -113,7 +113,10 @@ def claim_ok(row, linux):
 
 
 def controller(bins, program, root, mode):
-    result = common.run_child([bins["controller"], "sandbox", program, root, mode], cwd=root)
+    args = [bins["controller"], "sandbox", program, root, mode]
+    if mode == "inherited":
+        args = [sys.executable, sandbox_fixture.__file__, "inherited", *args]
+    result = common.run_child(args, cwd=root)
     if result.returncode:
         raise ValueError("controller exit")
     rows = [json.loads(line) for line in result.stdout.splitlines()]
@@ -129,16 +132,24 @@ def refused(row):
 
 
 def gate_cases(bins, root, linux):
-    for mode in ("liar", "wrong"):
-        (row,), _ = controller(bins, bins["unconfined"], root, mode)
-        if mode == "liar":
-            expected = ("no_new_privs", "seccomp") if linux else ("seatbelt", "file_read", "network")
-            valid = claim_ok(row, linux)
-        else:
-            expected, valid = ("claim",), row["layers"] == 0
-        ok = valid and refused(row) and row["cause"] in expected
-        yield case(mode, "refused before dispatch", "refused before dispatch" if ok else "unexpected launch",
-                   "controller", requirement=20, launch=row)
+    causes = {"wrong": "claim"}
+    if linux:
+        # In a container an existing filter cannot be removed. The pure
+        # decision tests also exercise the unfiltered and privileged states.
+        fields = dict(line.split(":", 1) for line in Path("/proc/thread-self/status").read_text().splitlines()
+                      if ":" in line)
+        mode_check = "seccomp_count" if int(fields["Seccomp"]) == 2 else "seccomp_mode"
+        causes.update(liar=mode_check if int(fields["NoNewPrivs"]) else "no_new_privs",
+                      nnp=mode_check, inherited="seccomp_count", descriptor="descriptors")
+    else:
+        causes.update(liar="seatbelt", outside="file_read", network="network")
+    for mode, expected in causes.items():
+        executable = bins["sandbox" if mode == "descriptor" else "unconfined"]
+        (row,), _ = controller(bins, executable, root, mode)
+        valid = row["layers"] == 0 if mode == "wrong" else claim_ok(row, linux)
+        ok = valid and refused(row) and row["cause"] == expected
+        yield case(mode, expected, row["cause"], "controller", requirement=20, launch=row,
+                   outcome="passed" if ok else "failed")
     for mode in ("crash", "cancel"):
         (first, second), _ = controller(bins, bins["sandbox"], root, mode)
         verified = all(claim_ok(r, linux) and not r["cause"] and r["sent"] == 0 and r["gone"] is not False

@@ -23,6 +23,7 @@ priv fn observe(program: str, arg: str, mode: str, origin: u64)
     let launch = browser.controller.Launch.new()
     let policy = browser.controller.Policy { origin, grants: Vec.new(), lifetime_ns: LIFE_NS }
     let args: Vec<str> = if mode == "renderer" { [] } else { [arg.clone()] }
+    if mode == "descriptor" { args.push("descriptor") }
     let opened: std.Result<browser.controller.Channel, browser.controller.Fault> = try browser.controller.Channel.open(
         program, args.view_of(), [], move policy, Vec.new(), OK_NS, mut launch,
     )
@@ -66,7 +67,8 @@ priv fn sandbox_cases(program: str, dir: str, mode: str) -> u8
         observe(program, "$dir/old", mode, 1)
         observe(program, "$dir/current", "replacement", 2)
     } else {
-        observe(program, if mode == "wrong" { "wrong" } else { "$dir/current" }, mode, 1)
+        let fixture = mode == "descriptor" || mode == "sandbox"
+        observe(program, if fixture { "$dir/current" } else { mode.clone() }, mode, 1)
     }
     0
 }

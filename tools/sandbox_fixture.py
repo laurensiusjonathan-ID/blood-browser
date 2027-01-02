@@ -105,5 +105,24 @@ def main(sandbox, control, op, *args):
                 peer.wait()
 
 
+def inherited_filter(argv):
+    """Start only the disposable Linux controller under an inherited filter."""
+    import ctypes
+    import struct
+
+    # x86-64 cBPF: deny ptrace (101). Both controller and child now have
+    # a filter, but the child has installed no additional confinement.
+    program = ctypes.create_string_buffer(b"".join(struct.pack("HBBI", *insn) for insn in (
+        (32, 0, 0, 0), (21, 0, 1, 101), (6, 0, 0, 0x50001), (6, 0, 0, 0x7fff0000),
+    )))
+    descriptor = ctypes.create_string_buffer(struct.pack("@HP", 4, ctypes.addressof(program)))
+    prctl = ctypes.CDLL(None).prctl
+    if prctl(38, 1, 0, 0, 0) or prctl(22, 2, descriptor, 0, 0):
+        raise RuntimeError("cannot install inherited test filter")
+    os.execv(argv[0], argv)
+
+
 if __name__ == "__main__":
+    if sys.argv[1] == "inherited":
+        inherited_filter(sys.argv[2:])
     main(*sys.argv[1:])
