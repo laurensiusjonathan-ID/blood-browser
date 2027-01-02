@@ -224,7 +224,12 @@ def live_processes_of(paths):
 def stop_processes_of(path, keep=()):
     """Send SIGKILL only to live processes whose command matches `path` exactly,
     and never to a pid in `keep`: those were already running before the run
-    started and may belong to another session."""
+    started and may belong to another session. `keep=None` means the caller
+    never learned which processes were there before (the first `ps` failed),
+    so it returns [] immediately, before any scan or signal.
+    """
+    if keep is None:
+        return []
     pids = [pid for pid in live_processes_of([path]) or [] if pid not in keep]
     for pid in pids:
         try:

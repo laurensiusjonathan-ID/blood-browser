@@ -108,6 +108,13 @@ class FindingANewProcessesOnlyTests(unittest.TestCase):
         with mock.patch.object(bsys, "live_processes_of", return_value=None):
             self.assertIsNone(bsys.new_processes_of(["/tmp/any"], [101]))
 
+    def test_none_keep_never_scans_or_signals_even_when_a_process_matches(self):
+        with mock.patch.object(bsys, "live_processes_of", return_value=[4242]) as scan, \
+                mock.patch.object(os, "kill") as kill:
+            self.assertEqual(bsys.stop_processes_of("/tmp/fake-renderer", keep=None), [])
+            scan.assert_not_called()
+            kill.assert_not_called()
+
 
 def _fake_host(os_key="linux"):
     return {
