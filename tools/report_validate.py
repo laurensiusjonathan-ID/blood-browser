@@ -10,6 +10,7 @@ from pathlib import Path
 
 import baseline_stats as bs
 import common
+import document_checks
 import report_baseline as rb
 import report_evidence as ev
 
@@ -25,6 +26,7 @@ MANDATORY_CHECKS = (
     "png",
     "ipc",
     "sandbox",
+    "document",
     "window",
     "frame",
     "baseline",
@@ -591,6 +593,15 @@ def _validate_check_inner(check_name, path, target_os, expected_revision, *, exp
         return entry, None
 
     # Check-specific evidence and raw-sample statistics integrity checks.
+    if check_name == "document" and entry["outcome"] != "failed":
+        for case in cases:
+            if not document_checks.consistent(case, target_os):
+                entry["outcome"] = "failed"
+                entry["reason"] = f"missing or contradictory document evidence in {case['id']}"
+                entry["failed_cases"].append({"id": "document-evidence-contradiction",
+                                              "requirement": case.get("requirement"), "reason": entry["reason"]})
+                return entry, None
+
     if check_name in ("sandbox", "ipc") and entry["outcome"] != "failed":
         for case in cases:
             if case.get("outcome") != "passed":

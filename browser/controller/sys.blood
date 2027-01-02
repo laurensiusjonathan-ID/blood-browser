@@ -3,6 +3,15 @@
 namespace browser.controller
 
 pub extern service ControllerSys {
+    // The same POSIX ABI and target-specific CStat as std.os.FdAtSys.
+    @target(os = "linux", os = "macos")
+    fn openat(dir: i32, name: std.ffi.CStr, flags: i32, ...mode: u32) -> i32 fails { std.os.Errno } = "openat";
+    @target(os = "linux", os = "macos")
+    fn fstat(fd: i32, mut st: std.sys.CStat) -> i32 fails { std.os.Errno } = "fstat";
+    @target(os = "linux", os = "macos")
+    fn read(fd: i32, mut buf: [u8]) -> i64 fails { std.os.Errno } = "read";
+    @target(os = "linux", os = "macos")
+    fn close(fd: i32) -> i32 = "close";
     @target(os = "linux", os = "macos")
     fn getpid() -> i32 = "getpid";
     @target(os = "linux", os = "macos")

@@ -103,6 +103,8 @@ pub fn op_name(op: u8) -> str {
         "render"
     } else if op == browser.ipc.OP_READ_RESOURCE {
         "read_resource"
+    } else if op == browser.ipc.OP_DOCUMENT_BEGIN {
+        "document"
     } else {
         "unknown"
     }

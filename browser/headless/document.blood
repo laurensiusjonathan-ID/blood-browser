@@ -1,0 +1,61 @@
+/// Temporary test output for local synthetic documents.
+namespace browser.headless
+
+priv fn document_json(content: browser.ipc.Content) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"title\":")
+    out.push_str(std.json.encode(content.title))
+    out.push_str(",\"items\":[")
+    for i in 0..content.items.len() {
+        if i > 0 { out.push_byte(',') }
+        let item = content.items[i]
+        if item.kind == browser.ipc.LINK {
+            out.push_str("{\"kind\":\"link\",\"text\":")
+            out.push_str(std.json.encode(item.text))
+            out.push_str(",\"href\":")
+            out.push_str(std.json.encode(item.href))
+        } else {
+            out.push_str("{\"kind\":\"text\",\"text\":")
+            out.push_str(std.json.encode(item.text))
+        }
+        out.push_byte('}')
+    }
+    out.push_str("]}\n")
+    out
+}
+
+priv fn run_document(args: [str]) -> u8
+    needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, browser.controller.ControllerSys }
+{
+    if (args.len() != 4 && args.len() != 6) || args[2] != "--root" || args[3].is_empty()
+        || (args.len() == 6 && (args[4] != "--renderer" || args[5].is_empty())) {
+        std.sys.Stdio.eprintln("arguments")
+        return 2
+    }
+    // args() alone would silently substitute U+FFFD in an OS path.
+    for raw in std.os.args_bytes() {
+        if !std.bytes.is_valid_utf8(raw.view_of()) {
+            std.sys.Stdio.eprintln("arguments")
+            return 2
+        }
+    }
+    let program = if args.len() == 6 { args[5].clone() } else {
+        browser.controller.default_renderer_path() catch {
+            _ => { std.sys.Stdio.eprintln("spawn"); return 1 },
+        }
+    }
+    let result: std.Result<browser.ipc.Content, browser.controller.Fault> =
+        try browser.controller.document_content(args[3], args[1], program)
+    match move result {
+        .Err(fault) => {
+            std.sys.Stdio.eprintln(fault.reason())
+            if fault is .Unconfined { 3 } else { 1 }
+        },
+        .Ok(content) => {
+            std.sys.Stdio.write_out(document_json(content).view_of()) catch {
+                _ => { std.sys.Stdio.eprintln("stdout"); return 1 },
+            }
+            0
+        },
+    }
+}

@@ -1,0 +1,333 @@
+/// A bounded, preorder arena. The open elements are the parent chain of
+/// the insertion point. No document-dependent recursion or pointer links.
+namespace engine
+
+pub const MAX_DOCUMENT_BYTES: u64 = 1048576
+pub const MAX_NODES: u64 = 50000
+pub const MAX_DEPTH: u64 = 256
+
+@derive(Eq, Show, Copy) pub enum DocumentError { TooLarge, TooManyNodes, TooDeep, NotUtf8 }
+
+/// Empty name denotes text. The first child, if any, is at index + 1.
+/// Jump to a child's end to reach its next sibling. The root is its own parent.
+pub struct Node {
+    pub name: str,
+    pub attrs: Map<str, str>,
+    pub text: str,
+    pub parent: u64,
+    pub end: u64,
+    pub depth: u64
+}
+
+/// Root at index zero, head at one, body immediately after the head subtree.
+pub struct Document { pub nodes: Vec<Node>, pub body: u64 }
+
+priv fn is_block(name: str) -> bool {
+    match name {
+        "address" | "article" | "aside" | "blockquote" | "details" | "dialog" |
+        "div" | "dl" | "dt" | "dd" | "fieldset" | "figcaption" | "figure" |
+        "footer" | "form" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" |
+        "header" | "hgroup" | "hr" | "li" | "main" | "menu" | "nav" | "ol" |
+        "p" | "pre" | "section" | "summary" | "table" | "caption" | "thead" |
+        "tbody" | "tfoot" | "tr" | "th" | "td" | "ul" => true,
+        _ => false
+    }
+}
+
+priv fn is_void(name: str) -> bool {
+    match name {
+        "area" | "base" | "br" | "col" | "embed" | "hr" | "img" | "input" |
+        "link" | "meta" | "param" | "source" | "track" | "wbr" => true,
+        _ => false
+    }
+}
+
+priv fn in_head(name: str) -> bool {
+    match name {
+        "title" | "style" | "meta" | "link" | "script" | "base" => true,
+        _ => false
+    }
+}
+
+priv fn raw_text(name: str) -> bool {
+    name == "style" || name == "script"
+}
+
+priv fn new_node(move name: str, parent: u64, depth: u64, end: u64) -> Node {
+    Node { name, attrs: Map.new<str, str>(), text: "", parent, depth, end }
+}
+
+priv struct Tree {
+    nodes: Vec<Node>,
+    top: u64,
+    body: u64,
+    // Multiplicities allow constant-time rejection of unmatched end tags.
+    open: Map<str, u64>
+}
+
+priv fn begin_body(mut tree: Tree) {
+    if tree.body != 0 { return }
+    tree.body = tree.nodes.len()
+    tree.nodes[1].end = tree.body
+    tree.top = tree.body
+    tree.nodes.push(new_node("body", 0, 2, tree.body + 1))
+}
+
+/// Reserve a slot for the body even while collecting the head.
+priv fn check_child(tree: Tree) fails { DocumentError } {
+    let reserved = if tree.body == 0 { 1u64 } else { 0u64 }
+    if tree.nodes.len() + reserved >= MAX_NODES { fail .TooManyNodes }
+    if tree.nodes[tree.top].depth >= MAX_DEPTH { fail .TooDeep }
+}
+
+priv fn append_text(mut tree: Tree, span: str, raw: bool) fails { DocumentError } {
+    if span.is_empty() { return }
+    if tree.top == 1 && skip_space(span, 0) < span.len() { begin_body(mut tree) }
+    let at = tree.nodes.len()
+    if !tree.nodes[at - 1].name.is_empty() || tree.nodes[at - 1].parent != tree.top {
+        check_child(tree)?
+        let depth = tree.nodes[tree.top].depth + 1
+        tree.nodes.push(new_node("", tree.top, depth, at + 1))
+    }
+    let last = tree.nodes.len() - 1
+    if raw {
+        tree.nodes[last].text.push(span)
+    } else {
+        tree.nodes[last].text.push(decoded(span))
+    }
+}
+
+priv fn pop_element(mut tree: Tree) {
+    let tag = tree.nodes[tree.top].name.clone()
+    let count = tree.open.remove(tag).unwrap_or(0)
+    if count > 1 { tree.open.insert(move tag, count - 1) }
+    let end = tree.nodes.len()
+    tree.nodes[tree.top].end = end
+    tree.top = tree.nodes[tree.top].parent
+}
+
+/// Search without modifying the stack until a match is known. A nested
+/// list starts a new scope for implicit list item closures.
+priv fn close_element(mut tree: Tree, name: str, implicit_li: bool) {
+    if !tree.open.contains(name) { return }
+    let at = tree.top
+    while at > tree.body {
+        if tree.nodes[at].name == name {
+            while tree.top >= at { pop_element(mut tree) }
+            return
+        }
+        if implicit_li && (tree.nodes[at].name == "ul" || tree.nodes[at].name == "ol") { return }
+        at = tree.nodes[at].parent
+    }
+}
+
+priv fn start_element(mut tree: Tree, s: str, mut i: u64, move name: str) fails { DocumentError } {
+    if name == "html" || (name == "head" && tree.body == 0) || name == "body" {
+        if name == "body" { begin_body(mut tree) }
+        let at = if name == "html" { 0u64 } else if name == "head" { 1u64 } else { tree.body }
+        let _ = tag_tail(s, mut i, mut tree.nodes[at].attrs)
+        return
+    }
+    if !in_head(name) { begin_body(mut tree) }
+    if is_block(name) { close_element(mut tree, "p", false) }
+    if name == "li" { close_element(mut tree, "li", true) }
+    if name == "a" { close_element(mut tree, "a", false) }
+    check_child(tree)?
+    let depth = tree.nodes[tree.top].depth + 1
+    let at = tree.nodes.len()
+    let node = new_node(move name, tree.top, depth, at + 1)
+    let closed = tag_tail(s, mut i, mut node.attrs) || is_void(node.name)
+    let raw = raw_text(node.name)
+    let special = raw || node.name == "title" || node.name == "textarea"
+    tree.nodes.push(move node)
+    if closed { return }
+    tree.top = at
+    let count = tree.open.get_cloned(tree.nodes[at].name).unwrap_or(0)
+    tree.open.insert(tree.nodes[at].name.clone(), count + 1)
+    if special {
+        let end = raw_end(s, i, tree.nodes[at].name)
+        append_text(mut tree, s[i..end], raw)?
+        i = end
+        pop_element(mut tree)
+        if i < s.len() {
+            i += 2 + tree.nodes[at].name.len()
+            let ignored = Map.new<str, str>()
+            let _ = tag_tail(s, mut i, mut ignored)
+        }
+    }
+}
+
+/// Parse exactly one document. Size takes precedence over UTF-8 validation.
+pub fn parse_document(bytes: [u8]) -> Document fails { DocumentError } {
+    if bytes.len() > MAX_DOCUMENT_BYTES { fail .TooLarge }
+    let s = std.text.from_utf8_slice(bytes) catch { _ => fail .NotUtf8 }
+    let tree = Tree { nodes: Vec.new<Node>(), top: 1, body: 0, open: Map.new<str, u64>() }
+    tree.nodes.push(new_node("html", 0, 1, 1))
+    tree.nodes.push(new_node("head", 0, 2, 2))
+    let i = 0u64
+    // Optional UTF-8 BOM.
+    if bytes.len() >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF { i = 3 }
+    while i < s.len() {
+        let end = text_end(s, i)
+        append_text(mut tree, s[i..end], false)?
+        if end == s.len() { break }
+        let c = s.byte(end + 1)
+        if c == 33 || c == 63 {
+            i = skip_declaration(s, end)
+        } else if c == SLASH {
+            i = end + 2
+            let name = tag_name(s, mut i)
+            let ignored = Map.new<str, str>()
+            let _ = tag_tail(s, mut i, mut ignored)
+            if name == "head" && tree.body == 0 {
+                begin_body(mut tree)
+            } else if tree.body != 0 && (name == "body" || name == "html") {
+                // Stray trailing content still belongs to the one body.
+                while tree.top > tree.body { pop_element(mut tree) }
+            } else {
+                close_element(mut tree, name, false)
+            }
+        } else {
+            i = end + 1
+            let name = tag_name(s, mut i)
+            start_element(mut tree, s, mut i, move name)?
+        }
+    }
+    begin_body(mut tree)
+    while tree.top != 0 { pop_element(mut tree) }
+    tree.nodes[0].end = tree.nodes.len()
+    Document { nodes: tree.nodes, body: tree.body }
+}
+
+@derive(Eq, Show, Copy) pub enum ContentKind { Text, Link }
+pub struct ContentItem { pub kind: ContentKind, pub text: str, pub href: str }
+pub struct Content { pub title: str, pub items: Vec<ContentItem> }
+
+/// Delay a collapsed space until the following word, even across inline tags.
+priv struct Words { value: str, space: bool }
+
+priv fn add_words(mut words: Words, s: str) {
+    let i = 0u64
+    while i < s.len() {
+        if std.text.is_ascii_space(s.byte(i)) {
+            words.space = true
+            i = skip_space(s, i)
+        } else {
+            let start = i
+            while i < s.len() && !std.text.is_ascii_space(s.byte(i)) { i += 1 }
+            if words.space && !words.value.is_empty() && !words.value.ends_with("\n") {
+                words.value.push(" ")
+            }
+            words.space = false
+            words.value.push(s[start..i])
+        }
+    }
+}
+
+priv fn add_break(mut words: Words, pre: u64) {
+    if pre > 0 {
+        words.space = false
+        words.value.push("\n")
+    } else {
+        words.space = true
+    }
+}
+
+priv fn hidden(name: str) -> bool {
+    name == "head" || name == "title" || raw_text(name)
+}
+
+/// A label stays one item across blocks. Only explicit breaks in pre
+/// preserve newlines, including when pre surrounds the link.
+priv fn label(doc: Document, at: u64, outer_pre: u64) -> str {
+    let words = Words { value: "", space: false }
+    let pre = outer_pre
+    let i = at + 1
+    while i < doc.nodes[at].end {
+        let closing = i
+        if hidden(doc.nodes[i].name) {
+            i = doc.nodes[i].end
+        } else {
+            if is_block(doc.nodes[i].name) { words.space = true }
+            if doc.nodes[i].name == "pre" { pre += 1 }
+            if doc.nodes[i].name == "br" { add_break(mut words, pre) }
+            if doc.nodes[i].name.is_empty() { add_words(mut words, doc.nodes[i].text) }
+            i += 1
+        }
+        while closing > at && doc.nodes[closing].end == i {
+            if is_block(doc.nodes[closing].name) { words.space = true }
+            if doc.nodes[closing].name == "pre" { pre -= 1 }
+            closing = doc.nodes[closing].parent
+        }
+    }
+    words.value
+}
+
+priv fn flush_text(mut items: Vec<ContentItem>, mut words: Words) {
+    if !words.value.is_empty() {
+        items.push(ContentItem { kind: .Text, text: words.value.clone(), href: "" })
+    }
+    words.value = ""
+    words.space = false
+}
+
+priv fn add_preserved(mut words: Words, s: str, first: bool) {
+    let start = 0u64
+    if first && s.starts_with("\r\n") {
+        start = 2
+    } else if first && (s.starts_with("\n") || s.starts_with("\r")) {
+        start = 1
+    }
+    words.value.push(s[start..s.len()])
+}
+
+/// Walk body in preorder, skipping hidden subtrees and consuming each link
+/// as a unit. Finish blocks on both entry and exit, even at implicit EOF.
+pub fn content(doc: Document, name: str) -> Content {
+    let title = ""
+    for at in 1..doc.nodes.len() {
+        if doc.nodes[at].name == "title" {
+            title = label(doc, at, 0)
+            break
+        }
+    }
+    let items = Vec.new<ContentItem>()
+    let words = Words { value: "", space: false }
+    let pre = 0u64
+    let i = doc.body + 1
+    while i < doc.nodes.len() {
+        let at = i
+        let tag = doc.nodes[i].name.clone()
+        if hidden(tag) {
+            i = doc.nodes[i].end
+        } else if tag == "a" && doc.nodes[i].attrs.contains("href") {
+            flush_text(mut items, mut words)
+            let reference = doc.nodes[i].attrs.get_cloned("href").unwrap_or("")
+            let href = resolve(name, reference)
+            items.push(ContentItem { kind: .Link, text: label(doc, i, pre), href })
+            i = doc.nodes[i].end
+        } else {
+            if is_block(tag) { flush_text(mut items, mut words) }
+            if tag == "pre" { pre += 1 }
+            if tag == "br" { add_break(mut words, pre) }
+            if tag.is_empty() {
+                if pre > 0 {
+                    let parent = doc.nodes[i].parent
+                    let first = i == parent + 1 && doc.nodes[parent].name == "pre"
+                    add_preserved(mut words, doc.nodes[i].text, first)
+                } else {
+                    add_words(mut words, doc.nodes[i].text)
+                }
+            }
+            i += 1
+        }
+        let closing = at
+        while closing > doc.body && doc.nodes[closing].end == i {
+            if is_block(doc.nodes[closing].name) { flush_text(mut items, mut words) }
+            if doc.nodes[closing].name == "pre" { pre -= 1 }
+            closing = doc.nodes[closing].parent
+        }
+    }
+    flush_text(mut items, mut words)
+    Content { title, items }
+}

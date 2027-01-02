@@ -1,0 +1,102 @@
+/// One logical request, with the same session, origin and id on every
+/// fragment. Only Begin has a reply. All lengths and offsets are big-endian.
+namespace browser.ipc
+
+pub const OP_DOCUMENT_BEGIN: u8 = 4
+pub const OP_DOCUMENT_CHUNK: u8 = 5
+pub const OP_DOCUMENT_END: u8 = 6
+pub const DOCUMENT_MAX: u64 = 1048576
+pub const NAME_MAX: u64 = 1024
+pub const ITEMS_MAX: u64 = 50000
+/// Title and body text, original destinations, and up to one source
+/// directory prefix per link. Allow one kind and two lengths per item.
+pub const CONTENT_MAX: u64 = 8 + 3 * DOCUMENT_MAX + ITEMS_MAX * (NAME_MAX + 9)
+
+/// Begin carries total bytes then the relative name. Each nonempty Chunk
+/// carries its absolute byte offset then data. End has no payload.
+pub struct Transfer {
+    pub name: str,
+    pub bytes: std.bytes.Bytes,
+    total: u64,
+    first: Header,
+}
+
+pub fn Transfer.start(h: Header, payload: [u8]) -> Transfer fails { LimitError } {
+    if !(h.kind is .Request) || h.op != OP_DOCUMENT_BEGIN || payload.len() <= 4 || payload.len() > 4 + NAME_MAX {
+        fail .BadLength
+    }
+    let total = be32(payload, 0).to_u64()
+    if total > DOCUMENT_MAX { fail .TooLarge }
+    let name = std.text.from_utf8_slice(payload[4..]) catch { _ => fail .BadFrame }
+    Transfer { first: h, name, total, bytes: std.bytes.Bytes.with_capacity(total) }
+}
+
+/// True only for a complete End. EOF before that is a protocol failure.
+pub fn Transfer.accept(mut t: Transfer, h: Header, payload: [u8]) -> bool fails { LimitError } {
+    if !(h.kind is .Request) || h.session != t.first.session || h.origin != t.first.origin || h.request != t.first.request {
+        fail .BadFrame
+    }
+    if h.op == OP_DOCUMENT_END {
+        if !payload.is_empty() || t.bytes.len() != t.total { fail .BadLength }
+        return true
+    }
+    if h.op != OP_DOCUMENT_CHUNK || payload.len() <= 4 || payload.len() > DEFAULT_MAX { fail .BadLength }
+    if be32(payload, 0).to_u64() != t.bytes.len() || payload.len() - 4 > t.total - t.bytes.len() { fail .BadFrame }
+    t.bytes.push_bytes(payload[4..])
+    false
+}
+
+/// Reply layout: title, u32 count, then (kind byte, text, [link destination]).
+/// Each string starts with its u32 UTF-8 byte length.
+pub const TEXT: u8 = 1
+pub const LINK: u8 = 2
+
+pub struct Item {
+    pub kind: u8,
+    pub text: str,
+    pub href: str,
+}
+
+pub struct Content {
+    pub title: str,
+    pub items: Vec<Item>,
+}
+
+pub fn put_string(mut out: std.bytes.Bytes, value: str, limit: u64) fails { LimitError } {
+    if value.len() > limit || out.len() + 4 + value.len() > CONTENT_MAX { fail .TooLarge }
+    out.push_u32_be(value.len().to_u32())
+    out.push_str(value)
+}
+
+priv fn get_string(data: [u8], mut at: u64, limit: u64) -> str fails { LimitError } {
+    if data.len() - at < 4 { fail .BadLength }
+    let n = be32(data, at).to_u64()
+    at += 4
+    if n > limit || n > data.len() - at { fail .BadLength }
+    let value = std.text.from_utf8_slice(data[at..at + n]) catch { _ => fail .BadFrame }
+    at += n
+    value
+}
+
+/// Do not allocate on the strength of a count or length from the renderer.
+pub fn decode_content(data: [u8]) -> Content fails { LimitError } {
+    if data.len() > CONTENT_MAX { fail .TooLarge }
+    let at: u64 = 0
+    let title = get_string(data, mut at, DOCUMENT_MAX)?
+    if data.len() - at < 4 { fail .BadLength }
+    let count = be32(data, at).to_u64()
+    at += 4
+    if count > ITEMS_MAX { fail .TooLarge }
+    let items: Vec<Item> = Vec.new()
+    for _ in 0..count {
+        if at == data.len() { fail .BadLength }
+        let kind = data[at]
+        if kind != TEXT && kind != LINK { fail .BadFrame }
+        at += 1
+        let text = get_string(data, mut at, DOCUMENT_MAX)?
+        let href = if kind == LINK { get_string(data, mut at, DOCUMENT_MAX + NAME_MAX)? } else { "" }
+        items.push(Item { kind, text, href })
+    }
+    if at != data.len() { fail .BadLength }
+    Content { title, items }
+}

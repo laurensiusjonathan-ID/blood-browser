@@ -10,6 +10,7 @@ sys.path.insert(0, str(ROOT / "tools"))
 
 import baseline_stats as bs  # noqa: E402
 import common  # noqa: E402
+import document_checks  # noqa: E402
 import frame_checks as fc  # noqa: E402
 import platform_report as pr  # noqa: E402
 import png_probe  # noqa: E402
@@ -463,6 +464,11 @@ def make_all_reports(os_name="linux", revision=REV_A, *, smoke_baseline=False, m
         "platform": plat,
         "cases": fill_expected_cases([], os_name, "verify"),
     }
+    document_details = {
+        "symlink_swap": dict(accepted=32, denied=32, swaps=300),
+        "marker_trace": dict(attempts=14),
+        "outbound": dict(errno=1, control_connected=True),
+    }
     ci_steps_rep = {
         "schema": 1,
         "check": "ci_steps",
@@ -479,6 +485,16 @@ def make_all_reports(os_name="linux", revision=REV_A, *, smoke_baseline=False, m
         "png": make_png_report(os_name, revision),
         "ipc": ipc,
         "sandbox": sandbox,
+        "document": {
+            "schema": 1, "check": "document", "platform": plat, "revision": revision, "outcome": "passed",
+            "cases": [
+                dict(id=key, requirement="E01-TEST", expected=value, observed="Linux strace only", outcome="not_applicable")
+                if os_name == "macos" and key in document_checks.TRACE_CASES else
+                dict(id=key, requirement="E01-TEST", expected=value, observed=value, outcome="passed",
+                     **document_details.get(key, {}))
+                for key, value in document_checks.VERDICTS.items()
+            ],
+        },
         "window": window,
         "frame": frame,
         "baseline": make_baseline_report(os_name, revision, smoke=smoke_baseline),

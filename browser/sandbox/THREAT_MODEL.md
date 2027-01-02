@@ -102,3 +102,42 @@ What stays unprotected:
 - `browser.desktop --baseline-probe` polls its renderer's liveness via
   `Channel.check_alive` (non-blocking `waitid`) about every 250 ms and once at
   close, reporting `desktop: renderer_lost` and exiting 1 if the child dies.
+
+## Local document test in E01-S1
+
+The new assets are the selected synthetic document and files outside the
+developer's chosen directory. The name crosses from the CLI into the
+controller. File bytes and the relative name cross into the renderer only
+after the controller has verified confinement. Content comes back across
+an untrusted pipe. Only the requested JSON result goes to stdout. Failures
+produce a fixed code and reports retain verdicts without paths or content.
+
+- The controller validates every component before opening the root once.
+  It accepts a symlink for this trusted root. Each subsequent openat names
+  one component relative to a pinned directory, with NOFOLLOW, CLOEXEC,
+  NONBLOCK and DIRECTORY for intermediate components. The final descriptor
+  must be regular and at most 1 MiB by fstat. The read on that descriptor
+  probes at most one additional byte to detect growth. All descriptors
+  close before spawn. The child receives no grants.
+- Begin, consecutive offset chunks and End share one session, origin,
+  request id and deadline. The 64 KiB payload limit still applies to each
+  request fragment. Only the confined renderer parses HTML and resolves
+  links. No destination triggers another read or network request.
+- The controller caps the single reply before buffering it, then checks
+  UTF-8, field lengths, item count, tags and exact consumption before JSON
+  encoding. The cap accounts for text and destinations plus a relative
+  prefix of up to 1024 bytes per link and binary framing. A compromised
+  renderer can still lie about content within those limits.
+- Hard links and mounts can alias objects from elsewhere. Trust the
+  developer to select and maintain the root and its contents. A user able
+  to rename or replace the root or move a pinned directory can change what
+  lies beneath that pathname. Open descriptors pin objects, without
+  providing a snapshot against concurrent writes. Parser bugs and resource
+  exhaustion inside confinement remain risks. E03 must reassess these
+  assumptions and limits before untrusted input.
+
+Run `python3 tools/document_probe.py` on each OS. It checks refusals,
+symlink replacement, boundary sizes, malformed transfers and a calibrated
+outbound denial. Linux also traces resolved opens, writes during refused
+launch and both processes' network calls. No macOS syscall trace is claimed.
+Desktop document loading and Bloodwright are outside this story.

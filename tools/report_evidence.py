@@ -500,12 +500,26 @@ def _extract_ipc_evidence(ipc):
     }
 
 
+def _document_evidence(report):
+    cases = report["cases"] if report else []
+    fields = ("id", "requirement", "expected", "observed", "outcome", "errno", "control_connected",
+              "attempts", "accepted", "denied", "swaps")
+    return {
+        "available": report is not None,
+        "source": "document.json",
+        "outcome": report["outcome"] if report else None,
+        "summary": {"total": len(cases), "passed": sum(c["outcome"] == "passed" for c in cases)},
+        "decisions": [{k: c[k] for k in fields if k in c} for c in cases],
+    }
+
+
 def extract_access_decisions(valid_reports):
     """E00-REQ-31: expected and observed access decisions from sandbox and IPC."""
     return {
         "requirement": "E00-REQ-31",
         "sandbox": _extract_sandbox_evidence(valid_reports.get("sandbox")),
         "ipc": _extract_ipc_evidence(valid_reports.get("ipc")),
+        "document": _document_evidence(valid_reports.get("document")),
     }
 
 
@@ -541,6 +555,8 @@ def extract_platform_evidence(checks, valid_reports, target_os):
         "access_decisions": {
             "requirement": "E00-REQ-31",
             "sandbox": _run("sandbox", lambda: _extract_sandbox_evidence(valid_reports.get("sandbox")), _unavailable_sandbox),
+            "document": _run("document", lambda: _document_evidence(valid_reports.get("document")),
+                             lambda error=None: _document_evidence(None)),
             "ipc": _run("ipc", lambda: _extract_ipc_evidence(valid_reports.get("ipc")), _unavailable_ipc),
         },
         "baseline": _run(

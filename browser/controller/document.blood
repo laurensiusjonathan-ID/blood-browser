@@ -1,0 +1,98 @@
+/// The root comes from the developer. Only that open may follow symlinks.
+namespace browser.controller
+
+priv fn valid_name(name: str) -> bool {
+    if name.is_empty() || name.len() > browser.ipc.NAME_MAX { return false }
+    let start: u64 = 0
+    for i in 0..=name.len() {
+        if i == name.len() || name.byte(i) == '/' {
+            if i == start || name[start..i] == "." || name[start..i] == ".." { return false }
+            start = i + 1
+        } else if name.byte(i) == 0 || name.byte(i) == '\\' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn open_component(dir: i32, part: str, flags: i32) -> i32
+    needs { ControllerSys }
+    fails { Fault }
+{
+    provide { std.mem.Arena } {
+        let path = std.ffi.CStr.from_str(part) catch { _ => fail .Refused }
+        ControllerSys.openat(dir, path, flags, 0) catch { _ => fail .Refused }
+    }
+}
+
+priv fn read_regular(fd: i32) -> Vec<u8> needs { ControllerSys } fails { Fault } {
+    let st = std.sys.zero_stat()
+    let _ = ControllerSys.fstat(fd, mut st) catch { _ => fail .Io }
+    if (std.sys.stat_mode(st) & 0xf000) != 0x8000 { fail .Refused }
+    let size = std.sys.stat_size(st)
+    if size < 0 || size.to_u64() > browser.ipc.DOCUMENT_MAX { fail .Limit }
+
+    // st_size can change even though the descriptor pins the object.
+    let bytes = std.bytes.Bytes.with_capacity(size.to_u64())
+    let buffer = std.bytes.Bytes.zeroed(16384)
+    loop {
+        let want = std.num.min<u64>(buffer.len(), browser.ipc.DOCUMENT_MAX + 1 - bytes.len())
+        let n = ControllerSys.read(fd, mut buffer.slice_mut(0, want)) catch {
+            std.os.Errno { code } => if code == std.os.EINTR { continue } else { fail .Io },
+        }
+        if n == 0 { return bytes.into_vec() }
+        if n.to_u64() + bytes.len() > browser.ipc.DOCUMENT_MAX { fail .Limit }
+        bytes.push_bytes(buffer.view_of()[0..n.to_u64()])
+    }
+}
+
+/// Validate the entire name before opening even the root. Each openat
+/// sees just one component, so NOFOLLOW covers every step of the walk.
+pub fn read_document(root: str, name: str) -> Vec<u8> needs { ControllerSys } fails { Fault } {
+    if !valid_name(name) { fail .Refused }
+    let flags = std.os.O_RDONLY | std.os.O_CLOEXEC | std.os.O_NONBLOCK
+    let directory = std.os.o_directory()
+    let fd = open_component(std.os.AT_FDCWD, root, flags | directory)?
+    let start: u64 = 0
+    loop {
+        let end = std.bytes.find_byte(name, start, name.len(), '/')
+        let required = if end == name.len() { 0 } else { directory }
+        let next: std.Result<i32, Fault> = try open_component(
+            fd, name[start..end], flags | std.os.o_nofollow() | required,
+        )
+        let _ = ControllerSys.close(fd)
+        let .Ok(opened) = next else { fail .Refused }
+        fd = opened
+        if end == name.len() { break }
+        start = end + 1
+    }
+    defer { let _ = ControllerSys.close(fd) }
+    read_regular(fd)?
+}
+
+/// No renderer exists until the file is closed. Only the verified session
+/// can receive the relative name and bytes. Never forward child diagnostics.
+pub fn document_content(root: str, name: str, program: str) -> browser.ipc.Content
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio, ControllerSys }
+    fails { Fault }
+{
+    let data = read_document(root, name)?
+    let launch = Launch.new()
+    launch.document = true
+    let opened: std.Result<RendererSession, Fault> = try open_renderer(program, RENDERER_LIFETIME_NS, mut launch)
+    let .Ok(session) = move opened else {
+        if launch.bytes_sent != 0 || launch.dispatched != 0 { fail .Framing }
+        if launch.cause == "spawn" { fail .Spawn }
+        fail .Unconfined
+    }
+    let RendererSession { channel, .. } = move session
+    let result: std.Result<Vec<u8>, Fault> = try exchange_document(mut channel, name, data.view_of())
+    let summary = channel.close()
+    match move result {
+        .Err(f) => fail f,
+        .Ok(reply) => {
+            if summary.exit != "code 0" || summary.stderr_bytes != 0 { fail .Closed }
+            browser.ipc.decode_content(reply.view_of()) catch { _ => fail .Descriptor }
+        },
+    }
+}

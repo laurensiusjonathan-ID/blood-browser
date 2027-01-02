@@ -3,5 +3,5 @@ Package {
     name: "browser.controller"
     caps: [.Stdio, .Fs, .Process, .Clock, .Random]
     deps: [Dep { name: "browser.ipc" }]
-    ffi: Ffi { symbols: ["syscall", "fcntl", "proc_pidinfo", "getpid", "kill", "usleep", "waitid", "waitpid", "ptrace", "sandbox_check"] }
+    ffi: Ffi { symbols: ["openat", "fstat", "read", "close", "syscall", "fcntl", "proc_pidinfo", "getpid", "kill", "usleep", "waitid", "waitpid", "ptrace", "sandbox_check"] }
 }
