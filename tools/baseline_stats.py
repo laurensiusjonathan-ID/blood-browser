@@ -701,7 +701,8 @@ def verify_report_stats(report):
 
     groups = report.get("groups") or {}
     if not groups:
-        problems.append("report has no groups")
+        if report.get("baseline_status") == "complete" or report.get("outcome") == "passed":
+            problems.append("report has no groups")
         return problems
 
     all_complete = True

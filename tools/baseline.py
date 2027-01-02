@@ -214,13 +214,20 @@ def _append_cases(cases, groups, modes, os_key, args, is_smoke, host, expected_s
     need = args.runs if is_smoke else bs.MIN_BASELINE_RUNS
     if "desktop" in modes:
         if tcc_untested_reason:
-            for cid, req in (("frame-origin-desktop", "E00-REQ-22, E00-REQ-23"),
-                             ("desktop-startup", "E00-REQ-24"), ("desktop-memory", "E00-REQ-25")):
+            desk_stats = groups.get(f"{os_key}_desktop", {}).get("statistics") or {}
+            for cid, req, skey in (
+                ("frame-origin-desktop", "E00-REQ-22, E00-REQ-23", None),
+                ("desktop-startup", "E00-REQ-24", "startup"),
+                ("desktop-memory", "E00-REQ-25", "memory"),
+            ):
                 if any(c["id"] == cid for c in cases):
                     continue
+                obs = {"untested_reason": tcc_untested_reason}
+                if skey and skey in desk_stats:
+                    obs = {**desk_stats[skey], **obs}
                 cases.append({
                     "id": cid, "requirement": req, "expected": f"{need} valid desktop runs",
-                    "observed": {"untested_reason": tcc_untested_reason}, "outcome": "untested",
+                    "observed": obs, "outcome": "untested",
                 })
         elif f"{os_key}_desktop" in groups:
             st = groups[f"{os_key}_desktop"]["statistics"]["startup"]
@@ -258,11 +265,14 @@ def _append_cases(cases, groups, modes, os_key, args, is_smoke, host, expected_s
         })
     if groups:
         hash_ok, by_mode, hash_problems = bs.check_cross_mode_hashes(groups, expected_sha)
+        hash_out = "passed" if hash_ok else "failed"
+        if not hash_ok and tcc_untested_reason and hash_problems == ["desktop: no valid runs with frame_sha"]:
+            hash_out = "untested"
         cases.append({
             "id": "frame-hash-match", "requirement": "E00-REQ-22, E00-REQ-23",
             "expected": f"identical FNV-1a frame hash {expected_sha} across modes matching reference.json",
             "observed": {"expected_sha": expected_sha, "by_mode": by_mode, "problems": hash_problems},
-            "outcome": "passed" if hash_ok else "failed",
+            "outcome": hash_out,
         })
     if is_smoke:
         cases.append({
@@ -327,11 +337,32 @@ def run_baseline(args):
         w, h = cur_size()
         return fc.fnv1a64(fc.expected_pattern_bytes(w, h))
 
+    def _run_into(kind, target_runs, runner, target_list, on_sample):
+        ret = br.run_series(
+            kind, target_runs, os_key, runner, cur_sha, cur_size, budget,
+            samples=target_list, on_sample=on_sample,
+        )
+        if ret is not target_list and ret:
+            target_list.extend(ret)
+            on_sample()
+        return target_list
+
     try:
         bins = build_binaries(modes, args, cases)
         if bins is not None:
             if "desktop" in modes:
                 conn, save_state = None, {}
+                startup_raw, memory_raw = [], []
+                desktop_key = f"{os_key}_desktop"
+
+                def register_desktop():
+                    if desktop_key not in groups and (startup_raw or memory_raw):
+                        groups[desktop_key] = {
+                            "config": _make_config(host, "desktop", cur_size(), frame_state["scale_milli"], args.settle),
+                            "raw_samples": {"startup": startup_raw, "memory": memory_raw},
+                            "statistics": {},
+                        }
+
                 try:
                     if os_key == "linux":
                         import x11
@@ -340,25 +371,20 @@ def run_baseline(args):
                         conn = x11.X11()
                     # Unmeasured warmup + frame-origin check (Decision 1 & 3): fills private shader cache.
                     cases.append(br.run_frame_origin_desktop(bins, os_key, conn, screens_dir, frame_state, cache_dir))
-                    startup_raw = br.run_series(
-                        "desktop_startup", args.runs, os_key,
+                    _run_into(
+                        "desktop_startup", args.runs,
                         lambda i: br.run_desktop_startup_once(
                             i, bins, os_key, conn, screens_dir, save_state, frame_state, cache_dir
                         ),
-                        cur_sha, cur_size, budget,
+                        startup_raw, register_desktop,
                     )
-                    memory_raw = br.run_series(
-                        "desktop_memory", args.runs, os_key,
+                    _run_into(
+                        "desktop_memory", args.runs,
                         lambda i: br.run_desktop_memory_once(
                             i, bins, os_key, conn, args.settle, screens_dir, save_state, frame_state, cache_dir
                         ),
-                        cur_sha, cur_size, budget,
+                        memory_raw, register_desktop,
                     )
-                    groups[f"{os_key}_desktop"] = {
-                        "config": _make_config(host, "desktop", cur_size(), frame_state["scale_milli"], args.settle),
-                        "raw_samples": {"startup": startup_raw, "memory": memory_raw},
-                        "statistics": {},
-                    }
                 except br.TccBlocked as e:
                     tcc_untested_reason = str(e)
                     tool_untested = True
@@ -385,30 +411,41 @@ def run_baseline(args):
                         "method": "macos_controller_sandbox_check_only",
                         "reasons": ["no_external_audit_on_macos"],
                     }
-                dur_raw = br.run_series(
-                    "png_duration", args.runs, os_key,
+                dur_raw, mem_raw = [], []
+                png_key = f"{os_key}_png"
+
+                def register_png():
+                    if png_key not in groups and (dur_raw or mem_raw):
+                        groups[png_key] = {
+                            "config": _make_config(host, "png", (w, h), frame_state["scale_milli"]),
+                            "raw_samples": {"duration": dur_raw, "memory": mem_raw},
+                            "statistics": {},
+                            "external_audit": png_audit,
+                            "memory_method": png_mem_method,
+                            "floor_peak_rss_bytes": png_floor,
+                        }
+
+                _run_into(
+                    "png_duration", args.runs,
                     lambda i: br.run_png_once(i, bins, w, h, expected_bytes, png_env, png_audit, memory=False),
-                    cur_sha, cur_size, budget,
+                    dur_raw, register_png,
                 )
                 png_mem_method = png_probe.memory_method_name()
                 if png_mem_method is None:
                     tool_untested = True
-                    mem_raw = []
                 else:
                     png_floor = png_probe.measure_floor(png_env)
-                    mem_raw = br.run_series(
-                        "png_memory", args.runs, os_key,
+                    if png_key in groups:
+                        groups[png_key]["memory_method"] = png_mem_method
+                        groups[png_key]["floor_peak_rss_bytes"] = png_floor
+                    _run_into(
+                        "png_memory", args.runs,
                         lambda i: br.run_png_once(i, bins, w, h, expected_bytes, png_env, png_audit, memory=True),
-                        cur_sha, cur_size, budget,
+                        mem_raw, register_png,
                     )
-                groups[f"{os_key}_png"] = {
-                    "config": _make_config(host, "png", (w, h), frame_state["scale_milli"]),
-                    "raw_samples": {"duration": dur_raw, "memory": mem_raw},
-                    "statistics": {},
-                    "external_audit": png_audit,
-                    "memory_method": png_mem_method,
-                    "floor_peak_rss_bytes": png_floor,
-                }
+                if png_key in groups:
+                    groups[png_key]["memory_method"] = png_mem_method
+                    groups[png_key]["floor_peak_rss_bytes"] = png_floor
     except Exception as exc:  # noqa: BLE001
         unexpected_error = f"{type(exc).__name__}: {exc}"
         cases.append({

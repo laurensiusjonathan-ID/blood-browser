@@ -282,6 +282,135 @@ class OverridesAndIntegrityTests(unittest.TestCase):
         self.assertIn("clears its environment", text)
 
 
+class PartialSamplesAndTccTests(unittest.TestCase):
+    @staticmethod
+    def _fake_host(os_key):
+        return {
+            "os": os_key, "os_version": "test", "arch": "x86_64" if os_key == "linux" else "arm64",
+            "cpu": "c", "memory_bytes": 1, "revision": "0" * 40, "git_dirty": False,
+            "pin_valid": True, "pin_version": "0.0.30", "baseline_eligible": True,
+            "device_class": "d", "device_note": "n", "frame_kind": "f", "thresholds": "t",
+        }
+
+    def test_exception_in_desktop_memory_preserves_startup_samples(self):
+        fake_bins = {"renderer": Path("/tmp/r"), "altered": Path("/tmp/a"), "desktop": Path("/tmp/d")}
+        fake_origin = {"id": "frame-origin-desktop", "requirement": "E00-REQ-22", "expected": "ok", "observed": {}, "outcome": "passed"}
+        fake_x11 = SimpleNamespace(X11=lambda: SimpleNamespace(close=lambda: None))
+        with tempfile.TemporaryDirectory(prefix="baseline-exc-desk-") as tmp:
+            with mock.patch.object(common, "os_key", return_value="linux"), \
+                    mock.patch.object(common, "platform_info", return_value={"os": "linux", "arch": "x86_64", "os_version": "6.8"}), \
+                    mock.patch.dict(os.environ, {baseline.XVFB_GUARD: "1"}), \
+                    mock.patch.dict(sys.modules, {"x11": fake_x11}), \
+                    mock.patch.object(baseline.fp, "set_linux_scale"), \
+                    mock.patch.object(bsys, "collect_host_info", return_value=self._fake_host("linux")), \
+                    mock.patch.object(baseline, "build_binaries", return_value=fake_bins), \
+                    mock.patch.object(br, "run_frame_origin_desktop", return_value=fake_origin), \
+                    mock.patch.object(br, "run_desktop_startup_once",
+                                      side_effect=lambda i, *a, **k: tb._valid_sample("desktop_startup", attempt=i)), \
+                    mock.patch.object(br, "run_desktop_memory_once", side_effect=RuntimeError("x11 boom")), \
+                    mock.patch("builtins.print"):
+                code = baseline.run_baseline(SimpleNamespace(
+                    modes="desktop", runs=3, settle=2, out=tmp,
+                    renderer=None, desktop_bin=None, headless_bin=None,
+                ))
+            self.assertEqual(code, 1)
+            raw = json.loads((Path(tmp) / "baseline_raw.json").read_text())
+            rep = json.loads((Path(tmp) / "baseline.json").read_text())
+            self.assertEqual(len(raw["groups"]["linux_desktop"]["raw_samples"]["startup"]), 3)
+            self.assertEqual(len(rep["groups"]["linux_desktop"]["raw_samples"]["startup"]), 3)
+            self.assertEqual(rep["groups"]["linux_desktop"]["status"], "incomplete")
+            self.assertEqual(rep["outcome"], "failed")
+            self.assertEqual(rep["baseline_status"], "failed")
+            self.assertEqual(bs.verify_report_stats(rep), [])
+
+    def test_exception_in_png_memory_preserves_duration_samples(self):
+        fake_bins = {"renderer": Path("/tmp/r"), "altered": Path("/tmp/a"), "headless": Path("/tmp/h")}
+        fake_origin = {"id": "frame-origin-png", "requirement": "E00-REQ-22", "expected": "ok", "observed": {}, "outcome": "passed"}
+
+        def fake_png(i, *a, memory=False, **k):
+            if memory:
+                raise RuntimeError("time boom")
+            return tb._valid_sample("png_duration", attempt=i)
+
+        with tempfile.TemporaryDirectory(prefix="baseline-exc-png-") as tmp:
+            with mock.patch.object(common, "os_key", return_value="linux"), \
+                    mock.patch.object(common, "platform_info", return_value={"os": "linux", "arch": "x86_64", "os_version": "6.8"}), \
+                    mock.patch.object(bsys, "collect_host_info", return_value=self._fake_host("linux")), \
+                    mock.patch.object(baseline, "build_binaries", return_value=fake_bins), \
+                    mock.patch.object(br, "run_frame_origin_png", return_value=fake_origin), \
+                    mock.patch.object(bsys, "audit_png_linux", return_value={"available": True, "verified": True, "reasons": []}), \
+                    mock.patch.object(br, "run_png_once", side_effect=fake_png), \
+                    mock.patch.object(baseline.png_probe, "memory_method_name", return_value="gnu_time_%M"), \
+                    mock.patch.object(baseline.png_probe, "measure_floor", return_value=1024), \
+                    mock.patch("builtins.print"):
+                code = baseline.run_baseline(SimpleNamespace(
+                    modes="png", runs=3, settle=2, out=tmp,
+                    renderer=None, desktop_bin=None, headless_bin=None,
+                ))
+            self.assertEqual(code, 1)
+            raw = json.loads((Path(tmp) / "baseline_raw.json").read_text())
+            rep = json.loads((Path(tmp) / "baseline.json").read_text())
+            self.assertEqual(len(raw["groups"]["linux_png"]["raw_samples"]["duration"]), 3)
+            self.assertEqual(len(rep["groups"]["linux_png"]["raw_samples"]["duration"]), 3)
+            self.assertEqual(rep["groups"]["linux_png"]["status"], "incomplete")
+            self.assertEqual(rep["outcome"], "failed")
+            self.assertEqual(rep["baseline_status"], "failed")
+            self.assertEqual(bs.verify_report_stats(rep), [])
+
+    def test_tcc_denial_before_first_sample_exits_3_with_no_empty_group(self):
+        fake_bins = {"renderer": Path("/tmp/r"), "altered": Path("/tmp/a"), "desktop": Path("/tmp/d")}
+        with tempfile.TemporaryDirectory(prefix="baseline-tcc0-") as tmp:
+            with mock.patch.object(common, "os_key", return_value="macos"), \
+                    mock.patch.object(common, "platform_info", return_value={"os": "darwin", "arch": "arm64", "os_version": "15.0"}), \
+                    mock.patch.object(bsys, "collect_host_info", return_value=self._fake_host("macos")), \
+                    mock.patch.object(baseline, "build_binaries", return_value=fake_bins), \
+                    mock.patch.object(br, "run_frame_origin_desktop", side_effect=br.TccBlocked("tcc_screen_recording: denied")), \
+                    mock.patch("builtins.print"):
+                code = baseline.run_baseline(SimpleNamespace(
+                    modes="desktop", runs=3, settle=2, out=tmp,
+                    renderer=None, desktop_bin=None, headless_bin=None,
+                ))
+            self.assertEqual(code, 3)
+            raw = json.loads((Path(tmp) / "baseline_raw.json").read_text())
+            rep = json.loads((Path(tmp) / "baseline.json").read_text())
+            self.assertEqual(raw["groups"], {})
+            self.assertEqual(rep["groups"], {})
+            self.assertEqual(rep["outcome"], "untested")
+            self.assertEqual(rep["baseline_status"], "incomplete")
+            self.assertEqual(bs.verify_report_stats(rep), [])
+
+    def test_tcc_denial_after_samples_preserves_samples_and_exits_3(self):
+        fake_bins = {"renderer": Path("/tmp/r"), "altered": Path("/tmp/a"), "desktop": Path("/tmp/d")}
+        fake_origin = {"id": "frame-origin-desktop", "requirement": "E00-REQ-22", "expected": "ok", "observed": {}, "outcome": "passed"}
+
+        def startup_then_tcc(i, *a, **k):
+            if i == 2:
+                raise br.TccBlocked("tcc_accessibility: denied")
+            return tb._valid_sample("desktop_startup", os_key="macos", attempt=i)
+
+        with tempfile.TemporaryDirectory(prefix="baseline-tcc2-") as tmp:
+            with mock.patch.object(common, "os_key", return_value="macos"), \
+                    mock.patch.object(common, "platform_info", return_value={"os": "darwin", "arch": "arm64", "os_version": "15.0"}), \
+                    mock.patch.object(bsys, "collect_host_info", return_value=self._fake_host("macos")), \
+                    mock.patch.object(baseline, "build_binaries", return_value=fake_bins), \
+                    mock.patch.object(br, "run_frame_origin_desktop", return_value=fake_origin), \
+                    mock.patch.object(br, "run_desktop_startup_once", side_effect=startup_then_tcc), \
+                    mock.patch("builtins.print"):
+                code = baseline.run_baseline(SimpleNamespace(
+                    modes="desktop", runs=3, settle=2, out=tmp,
+                    renderer=None, desktop_bin=None, headless_bin=None,
+                ))
+            self.assertEqual(code, 3)
+            raw = json.loads((Path(tmp) / "baseline_raw.json").read_text())
+            rep = json.loads((Path(tmp) / "baseline.json").read_text())
+            self.assertEqual(len(raw["groups"]["macos_desktop"]["raw_samples"]["startup"]), 2)
+            self.assertEqual(len(rep["groups"]["macos_desktop"]["raw_samples"]["startup"]), 2)
+            self.assertEqual(rep["groups"]["macos_desktop"]["status"], "incomplete")
+            self.assertEqual(rep["outcome"], "untested")
+            self.assertEqual(rep["baseline_status"], "incomplete")
+            self.assertEqual(bs.verify_report_stats(rep), [])
+
+
 class RealCliAndRendererDeathTests(unittest.TestCase):
     def setUp(self):
         compiler = common.TOOLCHAIN_DIR / common.load_pin()["version"] / "blood"

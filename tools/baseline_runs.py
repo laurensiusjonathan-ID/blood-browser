@@ -533,9 +533,15 @@ def run_png_once(attempt, bins, width, height, expected_bytes, env, external_san
         return sample
 
 
-def run_series(kind, target_runs, os_key, runner, expected_sha_fn, expected_size_fn, budget):
-    """Run sequential attempts, replacing invalid runs at most MAX_REPLACEMENTS total."""
-    samples = []
+def run_series(kind, target_runs, os_key, runner, expected_sha_fn, expected_size_fn, budget,
+               samples=None, on_sample=None):
+    """Run sequential attempts, replacing invalid runs at most MAX_REPLACEMENTS total.
+
+    Appends each finished attempt to `samples` immediately (and calls `on_sample`
+    if provided) so completed samples survive exceptions in later attempts or series.
+    """
+    if samples is None:
+        samples = []
     valid_count = 0
     attempt = 0
     allowed = target_runs
@@ -549,6 +555,8 @@ def run_series(kind, target_runs, os_key, runner, expected_sha_fn, expected_size
         sample["valid"] = ok
         sample["invalid_reasons"] = reasons
         samples.append(sample)
+        if on_sample is not None:
+            on_sample()
         attempt += 1
         if ok:
             valid_count += 1
