@@ -337,7 +337,10 @@ def linux_no_args_opens(conn):
                         "on WM_DELETE_WINDOW and exits 0 with no process left",
             "outcome": "failed"}
     try:
-        app = App([str(BIN_PATH)], {**common.child_env(), "DISPLAY": os.environ["DISPLAY"]})
+        env = {**common.child_env(), "DISPLAY": os.environ["DISPLAY"]}
+        if os.environ.get("XAUTHORITY"):
+            env["XAUTHORITY"] = os.environ["XAUTHORITY"]
+        app = App([str(BIN_PATH)], env)
         try:
             app.wait_event("open")
             wid = x11.wait_for_window(app.proc.pid)
