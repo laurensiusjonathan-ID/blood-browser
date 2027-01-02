@@ -1,14 +1,14 @@
-<!-- Verified 2027-01-01 against 100b56e. -->
+<!-- Verified 2027-01-02 against eb93349. -->
 
 # Blood Browser
 
-A browser written in Blood: one CPU document engine serving a native desktop app and a headless CLI, plus Bloodwright, the automation client for external agents. Targets are Linux x86-64 and macOS 15+ on Apple Silicon. Planning lives in `_bmad-output/`, which is local only; E00 is in progress and holds only synthetic probes.
+A browser written in Blood: one CPU document engine serving a native desktop app and a headless CLI, plus Bloodwright, the automation client for external agents. Targets are Linux x86-64 and macOS 15+ on Apple Silicon. Planning lives in `_bmad-output/`, which is local only. E00 (platform validation) landed a window with a CPU test frame, PNG export, controller-renderer IPC, the renderer sandbox and CI, all on synthetic data. There is no HTML, CSS or network code yet.
 
 ## Policy
 
 - Work on one branch per story and target PRs to `main`; never commit to `main` directly. Search open and closed PRs for duplicates first, and solve one real problem per PR.
 - Keep PRs to 50 changed files or fewer. Split larger work into stacked PRs.
-- Start a story only when the ticket command below lists it under `ready_to_start`. Do not start E01 before E00 closes.
+- Start a story only when the ticket command below lists it under `ready_to_start`. Do not start an epic before the epics in its `after` field close.
 - Use synthetic data only until E03 validates the sandbox. Never load public or untrusted content, and never disable isolation to pass a test or hit a performance target.
 - Never log or commit cookies, tokens, form values, page content, queries or credentials. The repository is public.
 - Do not force-push to retrigger CI or bypass a failed check. Fix the failure, and fix or technically rebut each review finding.
@@ -29,9 +29,16 @@ A browser written in Blood: one CPU document engine serving a native desktop app
 
 ## Running and verifying
 
-- List ready stories: `uv run _bmad/method/scripts/tickets.py --project-root "$PWD" next _bmad-output/initiative-blood-browser/tickets/<epic>`. Use the epic you are working on, now `epic-foundation` (E00). Epic order is in the `after` fields of `_bmad-output/initiative-blood-browser/tickets/tickets.toml`.
+- List ready stories: `uv run _bmad/method/scripts/tickets.py --project-root "$PWD" next _bmad-output/initiative-blood-browser/tickets/<epic>`. Use the epic you are working on. Epic order is in the `after` fields of `_bmad-output/initiative-blood-browser/tickets/tickets.toml`.
 - Blood is pinned to v0.0.30 in `toolchain/blood.json`, verified on Linux x86-64 and macOS 15 arm64. Install it with `python3 tools/toolchain.py install`. Then use the compiler from `python3 tools/toolchain.py path` for `blood check`, `blood lint`, `blood test` and `blood build`.
-- Prove the toolchain with `python3 tools/toolchain.py probe`. Run the Python tests with `python3 -m unittest discover -s tests -v`.
+- On Linux, also run `python3 tools/wgpu.py install`. The system packages are listed in `.github/workflows/foundation.yml`.
+- Build one program with `"$(python3 tools/toolchain.py path)" build browser/headless -o out/headless`. Add `--release` for anything you measure.
+- For `browser/desktop` on Linux, put `BLOOD_CC="$(python3 tools/wgpu.py path)"` in front of the build command. Without it the build succeeds, but the program exits with `window_unavailable`.
+- `--isolated` (headless) and `--baseline-probe` (desktop) start `browser-renderer` from the same folder, so also build `browser/renderer -o out/browser-renderer`.
+- When you change `toolchain/blood.json`, run `python3 tools/toolchain.py probe`.
+- Before every PR, run `python3 tools/verify.py` (Blood check, lint and tests, dependency graph, S2 pattern, PNG, IPC and sandbox) and `python3 -m unittest discover -s tests`.
+- For window or frame changes, also run `python3 tools/window_probe.py` and `python3 tools/frame_probe.py`. For startup, memory or PNG cost, run `python3 tools/baseline.py --runs 30 --settle 30`; `--runs 3 --settle 2` is only a smoke test.
+- `.github/workflows/foundation.yml` runs these checks and the toolchain probe on both OSes and writes one report per OS; `README.md` explains it. PR runs use the smoke baseline; dispatch it with `full_baseline=true` for 30 runs. When you add, rename or remove a probe case, update `tools/expected_cases.json` in the same PR.
 - Blood is pre-alpha and breaks between releases. Check syntax and APIs against the docs for the version in use, not from memory.
 - Get macOS evidence from an Apple Silicon GitHub Actions runner. Report each OS separately as passed, failed or untested; a Linux pass says nothing about macOS.
 
@@ -60,7 +67,7 @@ An agent may open and squash-merge its own PR without human approval. Proof repl
 - **Performance claims**: both numbers from the same command, machine and OS, with isolation on. OKR results need a release build, 30 runs per configuration and a separate report per OS.
 - **Checks you did not run**, with the reason.
 
-Merge only when the proof is complete, every CI check that exists passes, and the review rules below are met. Until CI exists (E00 S9), run the story's `Verify` steps yourself and paste the output. Quote the story's requirements in the PR, because reviewers cannot open `_bmad-output/`.
+Merge only when the proof is complete, every CI check that exists passes, and the review rules below are met. CI does not know the story, so also run its `Verify` steps yourself and paste the output. Quote the story's requirements in the PR, because reviewers cannot open `_bmad-output/`.
 
 These need a human: releases and publishing, signing keys and secrets, force-pushing `main`, deleting user data or other people's branches, reference devices and performance thresholds, the incident owner, and product or UX calls no experiment can settle.
 
