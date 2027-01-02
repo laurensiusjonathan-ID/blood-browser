@@ -354,9 +354,27 @@
         "install_wgpu",
         "probe_tests",
         "probe_toolchain",
+        "shell_probe",
         "unit_tests",
         "verify",
         "window_probe"
+      ],
+      "not_applicable_allowed": []
+    },
+    "shell": {
+      "ids": [
+        "shell_clean_exit_no_process_left",
+        "shell_cli_validation",
+        "shell_dark_theme_and_native_close",
+        "shell_enter_and_escape",
+        "shell_first_char_without_click",
+        "shell_grow_shows_background",
+        "shell_late_old_frame_ignored",
+        "shell_loading_state",
+        "shell_messages_and_typing",
+        "shell_page_pixels_match_frame",
+        "shell_repeated_resize_newest_generation",
+        "shell_toolbar_clipped_magenta"
       ],
       "not_applicable_allowed": []
     },
@@ -719,9 +737,27 @@
         "install_toolchain",
         "probe_tests",
         "probe_toolchain",
+        "shell_probe",
         "unit_tests",
         "verify",
         "window_probe"
+      ],
+      "not_applicable_allowed": []
+    },
+    "shell": {
+      "ids": [
+        "shell_clean_exit_no_process_left",
+        "shell_cli_validation",
+        "shell_dark_theme_and_native_close",
+        "shell_enter_and_escape",
+        "shell_first_char_without_click",
+        "shell_grow_shows_background",
+        "shell_late_old_frame_ignored",
+        "shell_loading_state",
+        "shell_messages_and_typing",
+        "shell_page_pixels_match_frame",
+        "shell_repeated_resize_newest_generation",
+        "shell_toolbar_clipped_magenta"
       ],
       "not_applicable_allowed": []
     },

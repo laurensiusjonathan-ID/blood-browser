@@ -225,3 +225,108 @@ def analyze_page_ink(rgb, stride_px, rect, bg_rgb, threshold=24, convert=None):
         "ink_width_px": (max_x - min_x + 1) if max_x >= min_x else 0,
         "digest": hasher.hexdigest()[:16],
     }
+
+
+SHELL_CASE_IDS = (
+    "shell_clean_exit_no_process_left",
+    "shell_cli_validation",
+    "shell_dark_theme_and_native_close",
+    "shell_enter_and_escape",
+    "shell_first_char_without_click",
+    "shell_grow_shows_background",
+    "shell_late_old_frame_ignored",
+    "shell_loading_state",
+    "shell_messages_and_typing",
+    "shell_page_pixels_match_frame",
+    "shell_repeated_resize_newest_generation",
+    "shell_toolbar_clipped_magenta",
+)
+
+
+def _toolbar_report_ok(toolbar):
+    return (isinstance(toolbar, dict) and toolbar.get("ok") is True
+            and toolbar.get("changed_outside_field") == 0
+            and toolbar.get("forbidden_color_hits") == 0)
+
+
+def consistent(case):
+    """A passed shell case's own numbers must not contradict its verdict.
+
+    Only the fields the probe itself writes are checked (rectangles,
+    mismatched pixel counts, generation numbers, lengths); missing optional
+    detail is not a contradiction, and non-passed cases carry no numbers.
+    """
+    if not isinstance(case, dict) or case.get("outcome") != "passed":
+        return True
+    name = case.get("id")
+    obs = case.get("observed")
+    if name not in SHELL_CASE_IDS or not isinstance(obs, dict):
+        return False
+    if name == "shell_first_char_without_click":
+        limit = obs.get("caret_limit_px")
+        return (obs.get("layout_ok") is True and obs.get("empty_surface_matches") is True
+                and isinstance(obs.get("focus_ring"), dict) and obs["focus_ring"].get("ok") is True
+                and obs.get("first_char_len") == 1 and _count(limit)
+                and _count(obs.get("field_changed_band_px")) and obs["field_changed_band_px"] > limit
+                and _count(obs.get("ink_columns")) and obs["ink_columns"] > limit)
+    if name == "shell_enter_and_escape":
+        return (obs.get("enter_noop") is True and obs.get("revert_empty_len") == 0
+                and obs.get("committed_len") == 12 and obs.get("edited_len") == 13
+                and obs.get("reverted_len") == 12 and obs.get("reverted_pixels_match") is True)
+    if name == "shell_toolbar_clipped_magenta":
+        return (_rect4(obs.get("page_rect"))
+                and obs.get("page_matches_magenta") is True and obs.get("page_mismatches") == 0
+                and _toolbar_report_ok(obs.get("toolbar")))
+    if name == "shell_page_pixels_match_frame":
+        return (obs.get("exact_matches") is True and obs.get("exact_mismatches") == 0
+                and obs.get("sha_matches") is True
+                and obs.get("oversized_clipped_matches") is True and obs.get("oversized_mismatches") == 0
+                and obs.get("toolbar_untouched") is True)
+    if name == "shell_grow_shows_background":
+        return (_count(obs.get("old_gen")) and _count(obs.get("new_gen"))
+                and obs["new_gen"] > obs["old_gen"]
+                and obs.get("old_frame_kept_1to1") is True
+                and obs.get("right_strip_background") is True
+                and obs.get("bottom_strip_background") is True)
+    if name == "shell_late_old_frame_ignored":
+        return (_count(obs.get("stale_gen")) and _count(obs.get("current_gen"))
+                and obs["current_gen"] > obs["stale_gen"]
+                and obs.get("ignored_before_new_frame") == "ignored"
+                and obs.get("ignored_after_new_frame") == "ignored"
+                and obs.get("shown_generation") == obs.get("current_gen")
+                and obs.get("changed_pixels") == 0 and obs.get("changed_frames") == 0
+                and _count(obs.get("frames_watched")) and obs["frames_watched"] >= 2)
+    if name == "shell_repeated_resize_newest_generation":
+        return (_count(obs.get("start_gen")) and _count(obs.get("burst_gen"))
+                and _count(obs.get("final_gen")) and obs["burst_gen"] > obs["start_gen"]
+                and obs["final_gen"] > obs["burst_gen"]
+                and obs.get("intermediate_ignored") == "ignored"
+                and obs.get("final_matches") is True and obs.get("final_mismatches") == 0
+                and _rect4(obs.get("final_page_rect")))
+    if name == "shell_loading_state":
+        ink = obs.get("ink")
+        return (obs.get("status") == "shown" and isinstance(ink, dict)
+                and _count(ink.get("ink_pixels")) and ink["ink_pixels"] > 0
+                and obs.get("toolbar_untouched") is True)
+    if name == "shell_messages_and_typing":
+        codes = obs.get("codes")
+        return (obs.get("all_codes_shown") is True and obs.get("distinct_message_renders") is True
+                and _count(obs.get("wrapped_ink_height_px")) and obs["wrapped_ink_height_px"] > 0
+                and obs.get("wrapped_multiline") is True and obs.get("typing_after_message_ok") is True
+                and _count(obs.get("typed_field_band_px")) and obs["typed_field_band_px"] > 0
+                and isinstance(codes, dict) and set(codes) == set(MESSAGE_CODES)
+                and all(isinstance(v, dict) and v.get("ok") is True for v in codes.values()))
+    if name == "shell_clean_exit_no_process_left":
+        return (obs.get("exit_rc") == 0 and obs.get("close_reasons") == ["closed"]
+                and obs.get("processes_left") == [])
+    if name == "shell_dark_theme_and_native_close":
+        return (obs.get("theme") == "dark" and obs.get("dark_surface_matches") is True
+                and isinstance(obs.get("dark_focus_ring"), dict)
+                and obs["dark_focus_ring"].get("ok") is True
+                and obs.get("exit_rc") == 0 and obs.get("close_reasons") == ["closed"]
+                and obs.get("processes_left") == [])
+    if name == "shell_cli_validation":
+        return bool(obs) and all(
+            isinstance(v, dict) and v.get("exit_rc") == 2 and v.get("usage") is True
+            for v in obs.values())
+    return False

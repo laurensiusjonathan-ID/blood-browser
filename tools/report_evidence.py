@@ -513,6 +513,26 @@ def _document_evidence(report):
     }
 
 
+def _shell_evidence(report):
+    cases = report.get("cases") or [] if report else []
+    if not isinstance(cases, list) or any(not isinstance(c, dict) for c in cases):
+        raise TypeError("shell cases must be a list of objects")
+    fields = ("id", "requirement", "expected", "observed", "outcome")
+    return {
+        "available": report is not None,
+        "source": "shell.json",
+        "outcome": report.get("outcome") if report else None,
+        "summary": {
+            "total": len(cases),
+            "passed": sum(c.get("outcome") == "passed" for c in cases),
+            "failed": sum(c.get("outcome") == "failed" for c in cases),
+            "untested": sum(c.get("outcome") == "untested" for c in cases),
+            "not_applicable": sum(c.get("outcome") == "not_applicable" for c in cases),
+        },
+        "verdicts": [{k: c[k] for k in fields if k in c} for c in cases],
+    }
+
+
 def extract_access_decisions(valid_reports):
     """E00-REQ-31: expected and observed access decisions from sandbox and IPC."""
     return {
@@ -559,6 +579,11 @@ def extract_platform_evidence(checks, valid_reports, target_os):
                              lambda error=None: _document_evidence(None)),
             "ipc": _run("ipc", lambda: _extract_ipc_evidence(valid_reports.get("ipc")), _unavailable_ipc),
         },
+        "shell": _run(
+            "shell",
+            lambda: _shell_evidence(valid_reports.get("shell")),
+            lambda error=None: _shell_evidence(None),
+        ),
         "baseline": _run(
             "baseline",
             lambda: extract_baseline_evidence(checks["baseline"], valid_reports.get("baseline"), target_os),

@@ -97,7 +97,7 @@ class VerifyReportAndCiStepsTests(unittest.TestCase):
         self.assertEqual(by_id["frame_probe"], ("untested", "cancelled"))
         self.assertEqual(by_id["baseline"], ("untested", "missing"))
 
-        # macOS omits the two Linux dependency steps (8 cases total).
+        # macOS omits the two Linux dependency steps (9 cases total).
         mac_steps = {sid: {"outcome": "success", "conclusion": "success"} for sid in ci_steps.REQUIRED_STEP_IDS["macos"]}
         mac_out = self.tmp / "ci_steps_mac.json"
         with mock.patch.object(common, "os_key", return_value="macos"), mock.patch.object(
@@ -105,7 +105,7 @@ class VerifyReportAndCiStepsTests(unittest.TestCase):
         ):
             outcome, cases = ci_steps.write_ci_steps_report(mac_out, "macos", json.dumps(mac_steps))
         self.assertEqual(outcome, "passed")
-        self.assertEqual(len(cases), 8)
+        self.assertEqual(len(cases), 9)
 
     def test_ci_steps_rejects_missing_or_malformed_steps_json(self):
         out_path = self.tmp / "stale_ci_steps.json"

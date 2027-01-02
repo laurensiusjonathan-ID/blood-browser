@@ -13,6 +13,7 @@ import common
 import document_checks
 import report_baseline as rb
 import report_evidence as ev
+import shell_checks
 
 SCHEMA_VERSION = 1
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
@@ -29,6 +30,7 @@ MANDATORY_CHECKS = (
     "document",
     "window",
     "frame",
+    "shell",
     "baseline",
     "ci_steps",
 )
@@ -599,6 +601,15 @@ def _validate_check_inner(check_name, path, target_os, expected_revision, *, exp
                 entry["outcome"] = "failed"
                 entry["reason"] = f"missing or contradictory document evidence in {case['id']}"
                 entry["failed_cases"].append({"id": "document-evidence-contradiction",
+                                              "requirement": case.get("requirement"), "reason": entry["reason"]})
+                return entry, None
+
+    if check_name == "shell" and entry["outcome"] != "failed":
+        for case in cases:
+            if not shell_checks.consistent(case):
+                entry["outcome"] = "failed"
+                entry["reason"] = f"missing or contradictory shell evidence in {case['id']}"
+                entry["failed_cases"].append({"id": "shell-evidence-contradiction",
                                               "requirement": case.get("requirement"), "reason": entry["reason"]})
                 return entry, None
 

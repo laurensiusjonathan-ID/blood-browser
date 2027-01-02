@@ -26,6 +26,7 @@ COMMON_STEP_IDS = (
     "unit_tests",
     "window_probe",
     "frame_probe",
+    "shell_probe",
     "baseline",
 )
 LINUX_EXTRA_STEP_IDS = (

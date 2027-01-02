@@ -59,6 +59,14 @@ class PlatformReportTests(unittest.TestCase):
         self.assertEqual(access["sandbox"]["summary"]["denied_observed"], 2)
         self.assertEqual(len(access["ipc"]["decisions"]), len(table["linux"]["ipc"]["ids"]))
 
+        shell_ev = linux_rep["evidence"]["shell"]
+        self.assertTrue(shell_ev["available"])
+        self.assertEqual(shell_ev["outcome"], "passed")
+        self.assertEqual(shell_ev["summary"], {"total": 12, "passed": 12, "failed": 0,
+                                               "untested": 0, "not_applicable": 0})
+        self.assertEqual(len(shell_ev["verdicts"]), 12)
+        self.assertEqual(len(macos_rep["evidence"]["shell"]["verdicts"]), 12)
+
         base = linux_rep["evidence"]["baseline"]
         self.assertTrue(base["available"])
         self.assertTrue(base["stats_verified"])
@@ -104,6 +112,8 @@ class PlatformReportTests(unittest.TestCase):
         self.assertIn("Desktop memory", md)
         self.assertNotIn("Desktop 30s mem", md)
         self.assertIn("MiB at 2 s", md)
+        self.assertIn("| OS | Native S2 pixels | PNG S2 | Sandbox | IPC | Document | Shell |", md)
+        self.assertIn("12/12", md)
 
     def test_markdown_summary_escapes_hostile_report_text(self):
         reports = make_all_reports("linux", REV_A)
@@ -191,6 +201,43 @@ class PlatformReportTests(unittest.TestCase):
         self.assertEqual(rep["checks"]["frame"]["outcome"], "untested")
         self.assertFalse(rep["checks"]["frame"]["present"])
         self.assertIn("missing", rep["checks"]["frame"]["reason"])
+
+    def test_missing_shell_report_is_untested(self):
+        reports = make_all_reports("linux", REV_A)
+        del reports["shell"]
+        write_report_dir(self.tmp / "linux", reports)
+        rep = pr.build_platform_report("linux", REV_A, self.tmp / "linux")
+        self.assertEqual(rep["outcome"], "untested")
+        self.assertEqual(rep["checks"]["shell"]["outcome"], "untested")
+        self.assertFalse(rep["checks"]["shell"]["present"])
+        self.assertIn("missing", rep["checks"]["shell"]["reason"])
+
+    def test_shell_report_mutations_fail_the_check(self):
+        reports = make_all_reports("linux", REV_A)
+        del reports["shell"]["cases"][3]  # shell_page_pixels_match_frame removed
+        write_report_dir(self.tmp / "shell_removed", reports)
+        rep = pr.build_platform_report("linux", REV_A, self.tmp / "shell_removed")
+        self.assertEqual(rep["checks"]["shell"]["outcome"], "failed")
+        self.assertIn("missing cases: shell_page_pixels_match_frame", rep["checks"]["shell"]["reason"])
+
+        reports = make_all_reports("linux", REV_A)
+        case = reports["shell"]["cases"][4]  # shell_grow_shows_background verdict flipped
+        case["outcome"] = "failed"
+        case["observed"] = {"error": "grab failed"}
+        reports["shell"]["outcome"] = "failed"
+        write_report_dir(self.tmp / "shell_verdict", reports)
+        rep = pr.build_platform_report("linux", REV_A, self.tmp / "shell_verdict")
+        self.assertEqual(rep["checks"]["shell"]["outcome"], "failed")
+        self.assertIn("shell_grow_shows_background", [c["id"] for c in rep["checks"]["shell"]["failed_cases"]])
+
+        reports = make_all_reports("linux", REV_A)
+        reports["shell"]["cases"][3]["observed"]["exact_mismatches"] = 5
+        write_report_dir(self.tmp / "shell_numbers", reports)
+        rep = pr.build_platform_report("linux", REV_A, self.tmp / "shell_numbers")
+        self.assertEqual(rep["checks"]["shell"]["outcome"], "failed")
+        self.assertIn("contradictory shell evidence in shell_page_pixels_match_frame",
+                      rep["checks"]["shell"]["reason"])
+        self.assertEqual(rep["outcome"], "failed")
 
     def test_stale_revision_copied_into_new_job_is_not_accepted(self):
         reports = make_all_reports("linux", REV_A)

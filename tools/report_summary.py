@@ -130,8 +130,8 @@ def render_markdown_summary(combined, mandatory_checks):
         "",
         "## Evidence Summary",
         "",
-        "| OS | Native S2 pixels | PNG S2 | Sandbox | IPC | Document | Startup p95 | Desktop memory | PNG CLI p95 | PNG peak RSS | Baseline |",
-        "|---|---|---|---|---|---|---|---|---|---|---|",
+        "| OS | Native S2 pixels | PNG S2 | Sandbox | IPC | Document | Shell | Startup p95 | Desktop memory | PNG CLI p95 | PNG peak RSS | Baseline |",
+        "|---|---|---|---|---|---|---|---|---|---|---|---|",
     ])
     def _as_dict(obj):
         return obj if isinstance(obj, dict) else {}
@@ -146,6 +146,12 @@ def render_markdown_summary(combined, mandatory_checks):
         doc = _as_dict(_as_dict(ev.get("access_decisions")).get("document"))
         counts = _as_dict(doc.get("summary"))
         doc_str = sanitize_markdown_text(f"{counts.get('passed')}/{counts.get('total')}") if doc.get("available") else "n/a"
+        shell_ev = _as_dict(ev.get("shell"))
+        shell_counts = _as_dict(shell_ev.get("summary"))
+        shell_str = (
+            sanitize_markdown_text(f"{shell_counts.get('passed')}/{shell_counts.get('total')}")
+            if shell_ev.get("available") else "n/a"
+        )
         base = _as_dict(ev.get("baseline"))
         m = _as_dict(base.get("metrics"))
         st = _as_dict(m.get("startup_to_input"))
@@ -169,7 +175,7 @@ def render_markdown_summary(combined, mandatory_checks):
         if st.get("valid_runs") is not None:
             b_status = f"{b_status} ({st['valid_runs']}/{st['attempted_runs']} valid, {st['excluded_runs']} excl)"
         lines.append(
-            f"| {os_name} | {sanitize_markdown_text(px_str)} | {png_str} | {sb_str} | {ipc_str} | {doc_str} | "
+            f"| {os_name} | {sanitize_markdown_text(px_str)} | {png_str} | {sb_str} | {ipc_str} | {doc_str} | {shell_str} | "
             f"{_fmt_ms(st.get('p95_startup_to_input_ms'))} | "
             f"{_fmt_desktop_mem(dm)} | "
             f"{_fmt_ms(pd.get('p95_duration_ms'))} | "

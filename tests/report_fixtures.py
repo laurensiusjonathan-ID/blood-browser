@@ -14,6 +14,8 @@ import document_checks  # noqa: E402
 import frame_checks as fc  # noqa: E402
 import platform_report as pr  # noqa: E402
 import png_probe  # noqa: E402
+import shell_checks  # noqa: E402
+from shell_checks import DARK_ACCENT, DARK_SURFACE, LIGHT_ACCENT, LIGHT_SURFACE  # noqa: E402
 
 REV_A = "a" * 40
 REV_B = "b" * 40
@@ -236,6 +238,101 @@ def make_png_report(os_name="linux", revision=REV_A):
         "platform": platform_for(os_name),
         "cases": cases,
         "configurations": configs,
+    }
+
+
+def make_shell_report(os_name, revision):
+    """A passed shell.json whose per-case numbers satisfy shell_checks.consistent."""
+    focus_ring = {
+        "ok": True, "top_border_rgb": [LIGHT_ACCENT[0], LIGHT_ACCENT[1], LIGHT_ACCENT[2]],
+        "bottom_border_rgb": [LIGHT_ACCENT[0], LIGHT_ACCENT[1], LIGHT_ACCENT[2]],
+        "top_gap_rgb": [LIGHT_SURFACE[0], LIGHT_SURFACE[1], LIGHT_SURFACE[2]],
+        "bottom_gap_rgb": [LIGHT_SURFACE[0], LIGHT_SURFACE[1], LIGHT_SURFACE[2]],
+        "expected_accent": list(LIGHT_ACCENT), "expected_surface": list(LIGHT_SURFACE),
+    }
+    dark_ring = {
+        "ok": True, "top_border_rgb": list(DARK_ACCENT), "bottom_border_rgb": list(DARK_ACCENT),
+        "top_gap_rgb": list(DARK_SURFACE), "bottom_gap_rgb": list(DARK_SURFACE),
+        "expected_accent": list(DARK_ACCENT), "expected_surface": list(DARK_SURFACE),
+    }
+    toolbar = {"ok": True, "changed_outside_field": 0, "sample_outside_changes": [],
+               "changed_inside_field": 0, "field_changed_band_px": 0, "caret_limit_px": 3,
+               "forbidden_color_hits": 0}
+    cases = [
+        {"id": "shell_first_char_without_click", "requirement": "E01-REQ-23",
+         "expected": "empty light shell focused, first typed character without clicking",
+         "observed": {"layout_ok": True, "empty_surface_matches": True, "focus_ring": focus_ring,
+                      "first_char_len": 1, "field_changed_band_px": 8, "ink_columns": 12,
+                      "caret_limit_px": 3},
+         "outcome": "passed"},
+        {"id": "shell_enter_and_escape", "requirement": "E01-REQ-23",
+         "expected": "Enter does nothing and Escape restores the address",
+         "observed": {"enter_noop": True, "revert_empty_len": 0, "committed_len": 12,
+                      "edited_len": 13, "reverted_len": 12, "reverted_pixels_match": True},
+         "outcome": "passed"},
+        {"id": "shell_toolbar_clipped_magenta", "requirement": "E01-REQ-25",
+         "expected": "oversized magenta page paints only the page area",
+         "observed": {"frame_sent_px": [600, 500], "page_rect": [0, 60, 480, 284],
+                      "page_matches_magenta": True, "page_mismatches": 0,
+                      "toolbar": dict(toolbar)},
+         "outcome": "passed"},
+        {"id": "shell_page_pixels_match_frame", "requirement": "E01-REQ-22, E01-REQ-25",
+         "expected": "page pixels equal the sent frame and oversized frames clip",
+         "observed": {"exact_matches": True, "exact_mismatches": 0, "sha_matches": True,
+                      "oversized_clipped_matches": True, "oversized_mismatches": 0,
+                      "toolbar_untouched": True},
+         "outcome": "passed"},
+        {"id": "shell_grow_shows_background", "requirement": "E01-REQ-24",
+         "expected": "growth keeps the old frame and fills new space with background",
+         "observed": {"old_gen": 3, "new_gen": 5, "old_frame_kept_1to1": True,
+                      "right_strip_background": True, "bottom_strip_background": True},
+         "outcome": "passed"},
+        {"id": "shell_late_old_frame_ignored", "requirement": "E01-REQ-24",
+         "expected": "a late old-generation frame is ignored",
+         "observed": {"stale_gen": 3, "current_gen": 5, "ignored_before_new_frame": "ignored",
+                      "ignored_after_new_frame": "ignored", "shown_generation": 5,
+                      "changed_pixels": 0, "frames_watched": 40, "changed_frames": 0},
+         "outcome": "passed"},
+        {"id": "shell_repeated_resize_newest_generation", "requirement": "E01-REQ-24",
+         "expected": "repeated resizing settles on the newest generation",
+         "observed": {"start_gen": 5, "burst_gen": 9, "final_gen": 10,
+                      "intermediate_ignored": "ignored", "final_matches": True,
+                      "final_mismatches": 0, "final_page_rect": [0, 76, 600, 374]},
+         "outcome": "passed"},
+        {"id": "shell_loading_state", "requirement": "E01-REQ-22",
+         "expected": "loading indicator renders inside the page area",
+         "observed": {"status": "shown",
+                      "ink": {"ink_pixels": 180, "ink_height_px": 24, "ink_width_px": 24,
+                              "digest": "0f1e2d3c4b5a6978"},
+                      "toolbar_untouched": True},
+         "outcome": "passed"},
+        {"id": "shell_messages_and_typing", "requirement": "E01-REQ-26, E01-REQ-27",
+         "expected": "all fixed messages render distinctly, wrap, and typing still works",
+         "observed": {"all_codes_shown": True, "distinct_message_renders": True,
+                      "wrapped_ink_height_px": 44, "wrapped_multiline": True,
+                      "typing_after_message_ok": True, "typed_field_band_px": 9,
+                      "codes": {code: {"ok": True, "ink_pixels": 150 + i, "ink_height_px": 20 + i}
+                                for i, code in enumerate(shell_checks.MESSAGE_CODES)}},
+         "outcome": "passed"},
+        {"id": "shell_clean_exit_no_process_left", "requirement": "E01-REQ-27",
+         "expected": "close exits 0 with one close event and no leftover processes",
+         "observed": {"exit_rc": 0, "close_reasons": ["closed"], "processes_left": []},
+         "outcome": "passed"},
+        {"id": "shell_dark_theme_and_native_close", "requirement": "E01-REQ-22",
+         "expected": "dark theme renders and native close exits cleanly",
+         "observed": {"theme": "dark", "dark_surface_matches": True, "dark_focus_ring": dark_ring,
+                      "exit_rc": 0, "close_reasons": ["closed"], "processes_left": []},
+         "outcome": "passed"},
+        {"id": "shell_cli_validation", "requirement": "E01-REQ-22",
+         "expected": "invalid arguments exit 2 with usage on stderr",
+         "observed": {argv: {"exit_rc": 2, "usage": True}
+                      for argv in ("--theme sepia", "--width 0", "--height", "--bogus 1")},
+         "outcome": "passed"},
+    ]
+    return {
+        "schema": 1, "check": "shell", "platform": platform_for(os_name),
+        "revision": revision, "outcome": "passed",
+        "cases": fill_expected_cases(cases, os_name, "shell"),
     }
 
 
@@ -496,6 +593,7 @@ def make_all_reports(os_name="linux", revision=REV_A, *, smoke_baseline=False, m
                 for key, value in document_checks.VERDICTS.items()
             ],
         },
+        "shell": make_shell_report(os_name, revision),
         "window": window,
         "frame": frame,
         "baseline": make_baseline_report(os_name, revision, smoke=smoke_baseline),
