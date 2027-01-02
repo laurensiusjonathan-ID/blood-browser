@@ -19,6 +19,7 @@ import json
 import os
 import queue
 import secrets
+import select
 import signal
 import struct
 import subprocess
@@ -26,6 +27,7 @@ import sys
 import tempfile
 import threading
 import time
+from contextlib import contextmanager, suppress
 from pathlib import Path
 
 import common
@@ -62,6 +64,7 @@ PROGRAMS = (
     ("probe", "browser.controller.probe.main", "ipc-probe"),
 )
 LINE_TIMEOUT_S = 60
+RENDERER_TIMEOUT_S = 20
 
 
 # ---- looking at processes --------------------------------------------------
@@ -83,11 +86,11 @@ def process_table():
     return parse_ps(done.stdout.decode("ascii", "replace"))
 
 
-def descriptors(pid):
+def descriptors(pid, timeout=60):
     if common.os_key() == "linux":
         return sorted(int(name) for name in os.listdir(f"/proc/{pid}/fd"))
     done = subprocess.run(
-        ["lsof", "-a", "-p", str(pid), "-d", "0-65535", "-F", "f"], capture_output=True, timeout=60
+        ["lsof", "-a", "-p", str(pid), "-d", "0-65535", "-F", "f"], capture_output=True, timeout=timeout
     )
     return parse_lsof_fds(done.stdout.decode("ascii", "replace"))
 
@@ -180,13 +183,41 @@ class Probe:
         self.process.stdin.write(b"go\n")
         self.process.stdin.flush()
 
+    def _stop_children(self):
+        # Wait for an actual stop before checking parentage. The controller
+        # cannot reap (and release a pid) between the snapshot and the kills.
+        controller = self.process.pid
+        self.process.send_signal(signal.SIGSTOP)
+        end = time.monotonic() + 2
+        while True:
+            pid, status = os.waitpid(controller, os.WUNTRACED | os.WNOHANG)
+            if pid:
+                if not os.WIFSTOPPED(status):
+                    self.process.returncode = os.waitstatus_to_exitcode(status)
+                    return
+                break
+            if time.monotonic() >= end:
+                raise RuntimeError("controller did not stop for child cleanup")
+            time.sleep(0.01)
+        # Include children still starting up, before their first announcement.
+        for pid, parent, _, _ in process_table():
+            if parent == controller:
+                with suppress(ProcessLookupError):
+                    os.killpg(pid, signal.SIGKILL)  # helpers in the original group
+                with suppress(ProcessLookupError):
+                    os.kill(pid, signal.SIGKILL)  # even if it moved groups
+
     def stop(self):
-        if self.process.poll() is None:
+        try:
+            if self.process.poll() is None:
+                with suppress(ChildProcessError, ProcessLookupError):
+                    self._stop_children()
+        finally:
             self.process.kill()
-        self.process.wait()
-        self.reader.join(timeout=10)
-        self.process.stdin.close()
-        self.process.stdout.close()
+            self.process.wait()
+            self.reader.join(timeout=10)
+            self.process.stdin.close()
+            self.process.stdout.close()
 
 
 # ---- the run ---------------------------------------------------------------
@@ -444,9 +475,18 @@ def orphan_cases(binaries, data_dir, stderr):
     return cases
 
 
-def read_exact(stream, count):
+def remaining(end):
+    seconds = end - time.monotonic()
+    if seconds <= 0:
+        raise TimeoutError("direct renderer exchange timed out")
+    return seconds
+
+
+def read_exact(stream, count, end):
     data = bytearray()
     while len(data) < count:
+        if not select.select([stream], [], [], remaining(end))[0]:
+            raise TimeoutError(f"direct renderer read timed out after {len(data)} of {count} bytes")
         part = stream.read(count - len(data))
         if not part:
             break
@@ -464,8 +504,10 @@ def renderer_cases(renderer, reference, marker, extra_fd):
     ids = (0x1122334455667788, 42, 9)
     cases = []
 
+    @contextmanager
     def start(parent):
-        return subprocess.Popen(
+        end = time.monotonic() + RENDERER_TIMEOUT_S
+        with subprocess.Popen(
             [str(renderer), str(parent)],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
@@ -473,40 +515,46 @@ def renderer_cases(renderer, reference, marker, extra_fd):
             env={"SYNTHETIC_SECRET": marker},
             pass_fds=(extra_fd,),
             bufsize=0,
-        )
+        ) as process:
+            try:
+                yield process, end
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                    process.wait()
 
-    def finish(process, data=b""):
-        try:
-            out, err = process.communicate(data, timeout=20)
-        finally:
-            if process.poll() is None:
-                process.kill()
-                process.wait()
-        return process.returncode, out, err
+    with start(os.getpid()) as (process, end):
+        problems = []
+        if read_exact(process.stdout, HEADER.size, end) != ready:
+            problems.append("the Ready message differs from the layout")
+        held = descriptors(process.pid, timeout=remaining(end))
+        if held != [0, 1, 2]:
+            problems.append(f"the renderer still holds descriptors {held}")
+        # Both requests fit in PIPE_BUF. Even a stalled reader must not block us.
+        os.set_blocking(process.stdin.fileno(), False)
+        def send(data):
+            remaining(end)
+            if process.stdin.write(data) != len(data):
+                raise RuntimeError("direct renderer pipe rejected a short request")
 
-    process = start(os.getpid())
-    problems = []
-    if read_exact(process.stdout, HEADER.size) != ready:
-        problems.append("the Ready message differs from the layout")
-    held = descriptors(process.pid)
-    if held != [0, 1, 2]:
-        problems.append(f"the renderer still holds descriptors {held}")
-    process.stdin.write(message(KIND_REQUEST, OP_PING, *ids, b"abc"))
-    if read_exact(process.stdout, HEADER.size + 3) != message(KIND_REPLY, OP_PING, *ids, b"abc"):
-        problems.append("the ping reply does not echo session, origin and request")
-    process.stdin.write(message(KIND_REQUEST, OP_RENDER, *ids, struct.pack(">III", 1, 5, 3)))
-    frame = frame_desc(5, 3) + expected_pixels(reference, 5, 3)
-    want = message(KIND_REPLY, OP_RENDER, *ids, frame)
-    if read_exact(process.stdout, len(want)) != want:
-        problems.append("the rendered frame differs from the independent reference")
-    status, out, err = finish(process)
+        send(message(KIND_REQUEST, OP_PING, *ids, b"abc"))
+        if read_exact(process.stdout, HEADER.size + 3, end) != message(KIND_REPLY, OP_PING, *ids, b"abc"):
+            problems.append("the ping reply does not echo session, origin and request")
+        send(message(KIND_REQUEST, OP_RENDER, *ids, struct.pack(">III", 1, 5, 3)))
+        frame = frame_desc(5, 3) + expected_pixels(reference, 5, 3)
+        want = message(KIND_REPLY, OP_RENDER, *ids, frame)
+        if read_exact(process.stdout, len(want), end) != want:
+            problems.append("the rendered frame differs from the independent reference")
+        out, err = process.communicate(timeout=remaining(end))
+        status = process.returncode
     if (status, out, err) != (0, b"", b""):
         problems.append(f"end of input: status {status}")
     cases.append(check_case("renderer_direct", "E00-REQ-14", "allowed", "allowed", problems))
 
     def refused(ident, parent, data, status_wanted, code):
-        process = start(parent)
-        status, out, err = finish(process, data)
+        with start(parent) as (process, end):
+            out, err = process.communicate(data, timeout=remaining(end))
+            status = process.returncode
         problems = []
         if status != status_wanted:
             problems.append(f"status {status}, expected {status_wanted}")
