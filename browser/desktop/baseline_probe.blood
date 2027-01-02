@@ -167,7 +167,7 @@ pub fn run_baseline_probe() -> u8
             mut launch,
         )
     let .Ok(session) = move opened else {
-        if launch.cause.is_empty() {
+        if launch.cause.is_empty() || launch.cause == "spawn" {
             std.sys.Stdio.eprintln("desktop: renderer_failed:spawn")
             return 1u8
         }

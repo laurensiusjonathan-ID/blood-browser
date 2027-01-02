@@ -238,6 +238,21 @@ class DepgraphTestCase(unittest.TestCase):
             result.stderr.decode("utf-8", "replace"),
         )
 
+    def test_production_must_not_depend_on_controller_probe(self):
+        root = self.make_workspace(
+            {
+                "browser.headless": (["browser.controller.probe"], "browser.headless.main"),
+                "browser.controller.probe": (["browser.controller"], "browser.controller.probe.main"),
+                "browser.controller": ([], None),
+            }
+        )
+        result = self.run_check(root)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(
+            "depgraph: test_child_dependency: browser.headless -> browser.controller.probe",
+            result.stderr.decode("utf-8", "replace"),
+        )
+
     def test_compiler_failure_exits_2_with_the_status_only(self):
         root = self.make_workspace({"engine": ([], None)}, broken="engine")
         result = self.run_check(root)

@@ -89,7 +89,7 @@ priv fn run_isolated_inner(cfg: IsolatedArgs) -> u8
             mut launch,
         )
     let .Ok(session) = move opened else {
-        if launch.cause.is_empty() {
+        if launch.cause.is_empty() || launch.cause == "spawn" {
             std.sys.Stdio.eprintln("headless: renderer_failed:spawn")
             return 1
         }
