@@ -45,3 +45,12 @@ class SandboxChecks(unittest.TestCase):
         self.assertEqual(probe.occurrence(lines, "openat(grant"), "openat:error=EPERM:when=2")
         self.assertIsNone(probe.occurrence(lines, "prctl("))
         self.assertEqual(probe.stdin_reads(lines), 2)
+
+    def test_network_use_needs_external_calibration(self):
+        for op in ("sendto", "bind", "listen"):
+            control = record(network_effect=op)
+            denied = record(errno.EPERM)
+            self.assertEqual(probe.operation(op, denied, control, True)["outcome"], "passed")
+            self.assertEqual(probe.operation(op, denied, record(), True)["outcome"], "failed")
+            denied["network_effect"] = op
+            self.assertEqual(probe.operation(op, denied, control, True)["outcome"], "failed")

@@ -18,6 +18,12 @@ pub extern service Raw {
     @target(os = "linux", os = "macos")
     fn connect(fd: i32, @ptr address: [u8], len: u32) -> i32 fails { std.os.Errno } = "connect";
     @target(os = "linux", os = "macos")
+    fn sendto(fd: i32, @ptr data: [u8], count: u64, flags: i32, @ptr address: [u8], len: u32) -> i64 fails { std.os.Errno } = "sendto";
+    @target(os = "linux", os = "macos")
+    fn bind(fd: i32, @ptr address: [u8], len: u32) -> i32 fails { std.os.Errno } = "bind";
+    @target(os = "linux", os = "macos")
+    fn listen(fd: i32, backlog: i32) -> i32 fails { std.os.Errno } = "listen";
+    @target(os = "linux", os = "macos")
     fn kill(pid: i32, sig: i32) -> i32 fails { std.os.Errno } = "kill";
     @target(os = "linux", os = "macos")
     fn setpgid(pid: i32, group: i32) -> i32 fails { std.os.Errno } = "setpgid";

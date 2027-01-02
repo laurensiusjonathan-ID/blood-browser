@@ -63,6 +63,12 @@ priv fn helper(op: str) -> i32 needs { Raw } fails { std.os.Errno } {
     if status.value == 0 { 0 } else { -1 }
 }
 
+priv fn loopback(port: u64) -> Vec<u8> {
+    let linux = std.os.target() is .Linux
+    [if linux { 2 } else { 16 }, if linux { 0 } else { 2 },
+        (port / 256).to_u8(), (port % 256).to_u8(), 127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0]
+}
+
 priv fn attempt(a: Vec<str>) -> i32
     needs { Raw, std.mem.Arena, std.sys.Fs, std.sys.Stdio }
     fails { std.os.Errno, std.Malformed }
@@ -104,11 +110,17 @@ priv fn attempt(a: Vec<str>) -> i32
         let fd = Raw.socket(domain, 1, 0)?
         defer { let _ = Raw.close(fd) }
         if op == "connect" {
-            let addr: Vec<u8> = [if linux { 2 } else { 16 }, if linux { 0 } else { 2 },
-                (port / 256).to_u8(), (port % 256).to_u8(), 127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0]
-            return Raw.connect(fd, addr.view_of(), 16)?
+            return Raw.connect(fd, loopback(port).view_of(), 16)?
         }
         return 0
+    }
+    // Only these fixtures receive a socket as fd 0. They exercise the
+    // operation itself even when socket() would already be denied.
+    if op == "bind" { return Raw.bind(0, loopback(0).view_of(), 16)? }
+    if op == "listen" { return Raw.listen(0, 1)? }
+    if op == "sendto" {
+        let n = Raw.sendto(0, [42], 1, 0, loopback(port).view_of(), 16)?
+        return if n == 1 { 0 } else { -1 }
     }
     // SIGCONT is harmless to these already-running fixture processes.
     let sigcont: i32 = if linux { 18 } else { 19 }

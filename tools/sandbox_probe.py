@@ -24,7 +24,7 @@ LANDLOCK = {"read", "list", "old", "marker", "symlink", "passwd", "environ", "pa
 MUTATIONS = {"create", "create_outside", "mkdir", "unlink"}
 OPERATIONS = (
     "read list marker symlink old passwd create create_outside write mkdir unlink stat "
-    "socket_inet socket_inet6 socket_unix connect exec fork ptrace signal_parent signal_peer setpgid setsid"
+    "socket_inet socket_inet6 socket_unix connect sendto bind listen exec fork ptrace signal_parent signal_peer setpgid setsid"
 ).split()
 LINUX = "path environ parent_pipe peer_pipe clone process_vm_readv process_vm_writev set_ptracer".split()
 # Match the actual startup trace to avoid relying on loader syscall counts.
@@ -60,9 +60,10 @@ def operation(op, confined, control, linux):
     required = (0,) if op in ALLOWED else (errno.EACCES, errno.EPERM)
     if linux and op not in ALLOWED:
         required = (errno.EACCES,) if op in LANDLOCK else (errno.EPERM,)
-    ok = (confined["status"] == 0 and code in required and confined["live_peer"]
+    effect = op if op in ("sendto", "bind", "listen") else None
+    ok = (not confined.get("network_effect") and confined["status"] == 0 and code in required and confined["live_peer"]
           and confined.get("stage") != "attach" and not confined["connected"] and confined["clean"] and confined["unchanged"])
-    calibrated = (control["status"] == 0 and control["errno"] == 0 and control["live_peer"]
+    calibrated = (control.get("network_effect") == effect and control["status"] == 0 and control["errno"] == 0 and control["live_peer"]
                   and control["clean"] and control["connected"] == (op == "connect")
                   and control["unchanged"] == (op not in MUTATIONS))
     outcome = "passed" if ok and calibrated else "failed"

@@ -39,17 +39,30 @@ def snapshot(root):
 def run(binary, op, peer, root):
     marker = populate(root)
     before = snapshot(root)
-    with socket.socket() as listener:
+    kind = socket.SOCK_DGRAM if op == "sendto" else socket.SOCK_STREAM
+    with socket.socket(type=kind) as listener, socket.socket(type=kind) as endpoint:
         listener.bind(("127.0.0.1", 0))
-        listener.listen(1)
+        if op != "sendto":
+            listener.listen(1)
+        if op == "listen":
+            endpoint.bind(("127.0.0.1", 0))
+        stdin = endpoint if op in ("sendto", "bind", "listen") else subprocess.DEVNULL
         port = listener.getsockname()[1]
         result = subprocess.run(
             [binary, str(os.getpid()), root / "current", op, str(peer.pid), str(port)],
-            env={}, stdin=subprocess.DEVNULL, capture_output=True, timeout=6,
+            env={}, stdin=stdin, capture_output=True, timeout=6,
         )
-        connected = bool(select.select([listener], [], [], 0)[0])
+        readable = bool(select.select([listener], [], [], 0)[0])
+        connected = readable and op != "sendto"
+        effect = None
+        if op == "sendto" and readable:
+            effect = "sendto" if listener.recv(2) == bytes([42]) else "unexpected_datagram"
+        if op == "bind" and endpoint.getsockname()[1] != 0:
+            effect = "bind"
+        if op == "listen" and endpoint.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN):
+            effect = "listen"
     output = result.stdout + result.stderr
-    record = dict(status=result.returncode, connected=connected, unchanged=before == snapshot(root),
+    record = dict(status=result.returncode, connected=connected, network_effect=effect, unchanged=before == snapshot(root),
                   clean=marker not in output, live_peer=peer.poll() is None, errno=None)
     if not record["clean"]:
         return record

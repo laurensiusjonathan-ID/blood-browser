@@ -10,13 +10,26 @@ namespace browser.sandbox
 const RLIMIT_NOFILE_MAC: i32 = 8
 const ERROR_MAX: u64 = 512
 
-/// Pipes that are already open need no rule. Files, network, exec, fork, Mach lookups,
-/// sysctl and signals to others all fall under the default.
-const PROFILE_BASE: str = "(version 1)\n(deny default)\n(allow signal (target self))\n"
+/// Default denial alone left socket creation, tracing and group changes
+/// available on macOS 15. Use explicit syscall denials as in WebKit's
+/// WebProcess profile. XNU bsd/kern/syscalls.master numbers in order:
+/// socket, socketpair, socket_delegate, ptrace, setpgid, setsid,
+/// fork, vfork, execve, posix_spawn, connect, bind, listen, sendto,
+/// sendmsg, sendmsg_nocancel, connect_nocancel, sendto_nocancel, connectx, sendmsg_x.
+const PROFILE_BASE: str = """
+(version 1)
+(deny default)
+(allow signal (target self))
+(disable-syscall-inference)
+(deny syscall-unix (with no-report)
+    (syscall-number 97 135 450 26 82 147
+                    2 66 59 244 98 104 106 133
+                    28 402 409 413 447 481))
+"""
 const PROFILE_GRANT: str = "(allow file-read* (subpath (param \"GRANT\")))\n(allow file-read-metadata (literal \"/\"))\n"
 
 pub fn mac_profile(granted: bool) -> str {
-    if granted { "$PROFILE_BASE$PROFILE_GRANT" } else { PROFILE_BASE.clone() }
+    if granted { "$PROFILE_BASE\n$PROFILE_GRANT" } else { PROFILE_BASE.clone() }
 }
 
 priv fn seatbelt(grant: Option<str>) needs { SandboxSys, std.mem.Arena } fails { ConfineError } {
