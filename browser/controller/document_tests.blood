@@ -13,3 +13,76 @@ test "a document name has only ordinary nonempty components" {
     long.push("a")
     assert !valid_name(long)
 }
+
+priv service FileAudit {
+    fn configure(step: i32);
+    fn opened() -> i32;
+    fn closed() -> i32;
+    fn total() -> u64;
+}
+
+priv layer FakeControllerSys: DocumentSys, FileAudit {
+    let stop: std.cell.Cell<i32> = std.cell.Cell.new<i32>(0)
+    let opens: std.cell.Cell<i32> = std.cell.Cell.new<i32>(0)
+    let closes: std.cell.Cell<i32> = std.cell.Cell.new<i32>(0)
+    let bytes: std.cell.Cell<u64> = std.cell.Cell.new<u64>(0)
+    fn configure(step: i32) { stop.set(step) }
+    fn opened() -> i32 { opens.get() }
+    fn closed() -> i32 { closes.get() }
+    fn total() -> u64 { bytes.get() }
+    fn openat(dir: i32, _part: str, _flags: i32) -> i32 fails { Fault } {
+        if dir != (if opens.get() == 0 { std.os.AT_FDCWD } else { opens.get() + 2 }) { fail .Io }
+        if stop.get() == opens.get() + 1 { fail .Refused }
+        opens.set(opens.get() + 1)
+        opens.get() + 2
+    }
+    fn stat(fd: i32) -> std.sys.CStat fails { Fault } {
+        if fd != 6 || stop.get() == 5 { fail .Io }
+        if stop.get() == 6 { return std.sys.stat_of(0x4000, 0) }
+        if stop.get() == 7 { return std.sys.stat_of(0x8000, 1048577) }
+        std.sys.stat_of(0x8000, 1)
+    }
+    fn read(fd: i32, mut buf: [u8]) -> i64 fails { std.os.Errno } {
+        if fd != 6 || stop.get() == 8 { fail std.os.Errno { code: 5 } }
+        let limit = if stop.get() == 9 { 1048580u64 } else { 1u64 }
+        let n = std.num.min<u64>(limit - bytes.get(), buf.len())
+        bytes.set(bytes.get() + n)
+        n.to_i64()
+    }
+    fn close(fd: i32) {
+        // Only the next descriptor in acquisition order may close.
+        let n = closes.get()
+        closes.set(if n >= 0 && fd == n + 3 { n + 1 } else { -1 })
+    }
+}
+
+test "document closes every acquired descriptor on success and each failed step" {
+    for step in 0..9i32 {
+        provide { FakeControllerSys } {
+            FileAudit.configure(step)
+            let result: std.Result<Vec<u8>, Fault> = try walk_document("root", "a/b/c")
+            if step == 0 {
+                assert result is .Ok(data) && data.len() == 1
+            } else if step == 7 {
+                assert result is .Err(.Limit)
+            } else if step == 5 || step == 8 {
+                assert result is .Err(.Io)
+            } else {
+                assert result is .Err(.Refused)
+            }
+            let expected = if step >= 1 && step <= 4 { step - 1 } else { 4 }
+            assert FileAudit.opened() == expected
+            assert FileAudit.closed() == expected
+        }
+    }
+}
+
+test "document growth stops after the first excess byte and closes all descriptors" {
+    provide { FakeControllerSys } {
+        FileAudit.configure(9)
+        let result: std.Result<Vec<u8>, Fault> = try walk_document("root", "a/b/c")
+        assert result is .Err(.Limit)
+        assert FileAudit.total() == 1048577
+        assert FileAudit.closed() == 4
+    }
+}

@@ -15,19 +15,39 @@ priv fn valid_name(name: str) -> bool {
     true
 }
 
-priv fn open_component(dir: i32, part: str, flags: i32) -> i32
-    needs { ControllerSys }
-    fails { Fault }
-{
-    provide { std.mem.Arena } {
-        let path = std.ffi.CStr.from_str(part) catch { _ => fail .Refused }
-        ControllerSys.openat(dir, path, flags, 0) catch { _ => fail .Refused }
-    }
+/// Narrow controller syscall surface so tests can drive the same walk and
+/// read loop with deterministic descriptor lifetimes and changing sizes.
+priv service DocumentSys {
+    fn openat(dir: i32, part: str, flags: i32) -> i32 fails { Fault };
+    fn stat(fd: i32) -> std.sys.CStat fails { Fault };
+    fn read(fd: i32, mut buf: [u8]) -> i64 fails { std.os.Errno };
+    fn close(fd: i32);
 }
 
-priv fn read_regular(fd: i32) -> Vec<u8> needs { ControllerSys } fails { Fault } {
-    let st = std.sys.zero_stat()
-    let _ = ControllerSys.fstat(fd, mut st) catch { _ => fail .Io }
+priv layer DocumentSys.Live: DocumentSys needs { ControllerSys } {
+    fn openat(dir: i32, part: str, flags: i32) -> i32 fails { Fault } {
+        provide { std.mem.Arena } {
+            let path = std.ffi.CStr.from_str(part) catch { _ => fail .Refused }
+            ControllerSys.openat(dir, path, flags, 0) catch { _ => fail .Refused }
+        }
+    }
+    fn stat(fd: i32) -> std.sys.CStat fails { Fault } {
+        let st = std.sys.zero_stat()
+        let _ = ControllerSys.fstat(fd, mut st) catch { _ => fail .Io }
+        st
+    }
+    fn read(fd: i32, mut buf: [u8]) -> i64 fails { std.os.Errno } {
+        ControllerSys.read(fd, mut buf)?
+    }
+    fn close(fd: i32) { let _ = ControllerSys.close(fd) }
+}
+
+pub fn read_document(root: str, name: str) -> Vec<u8> needs { ControllerSys } fails { Fault } {
+    provide { DocumentSys.Live } { walk_document(root, name)? }
+}
+
+priv fn read_regular(fd: i32) -> Vec<u8> needs { DocumentSys } fails { Fault } {
+    let st = DocumentSys.stat(fd)?
     if (std.sys.stat_mode(st) & 0xf000) != 0x8000 { fail .Refused }
     let size = std.sys.stat_size(st)
     if size < 0 || size.to_u64() > browser.ipc.DOCUMENT_MAX { fail .Limit }
@@ -37,7 +57,7 @@ priv fn read_regular(fd: i32) -> Vec<u8> needs { ControllerSys } fails { Fault }
     let buffer = std.bytes.Bytes.zeroed(16384)
     loop {
         let want = std.num.min<u64>(buffer.len(), browser.ipc.DOCUMENT_MAX + 1 - bytes.len())
-        let n = ControllerSys.read(fd, mut buffer.slice_mut(0, want)) catch {
+        let n = DocumentSys.read(fd, mut buffer.slice_mut(0, want)) catch {
             std.os.Errno { code } => if code == std.os.EINTR { continue } else { fail .Io },
         }
         if n == 0 { return bytes.into_vec() }
@@ -48,25 +68,25 @@ priv fn read_regular(fd: i32) -> Vec<u8> needs { ControllerSys } fails { Fault }
 
 /// Validate the entire name before opening even the root. Each openat
 /// sees just one component, so NOFOLLOW covers every step of the walk.
-pub fn read_document(root: str, name: str) -> Vec<u8> needs { ControllerSys } fails { Fault } {
+priv fn walk_document(root: str, name: str) -> Vec<u8> needs { DocumentSys } fails { Fault } {
     if !valid_name(name) { fail .Refused }
     let flags = std.os.O_RDONLY | std.os.O_CLOEXEC | std.os.O_NONBLOCK
     let directory = std.os.o_directory()
-    let fd = open_component(std.os.AT_FDCWD, root, flags | directory)?
+    let fd = DocumentSys.openat(std.os.AT_FDCWD, root, flags | directory)?
     let start: u64 = 0
     loop {
         let end = std.bytes.find_byte(name, start, name.len(), '/')
         let required = if end == name.len() { 0 } else { directory }
-        let next: std.Result<i32, Fault> = try open_component(
-            fd, name[start..end], flags | std.os.o_nofollow() | required,
+        let next: std.Result<i32, Fault> = try DocumentSys.openat(
+            fd, name[start..end].clone(), flags | std.os.o_nofollow() | required,
         )
-        let _ = ControllerSys.close(fd)
+        DocumentSys.close(fd)
         let .Ok(opened) = next else { fail .Refused }
         fd = opened
         if end == name.len() { break }
         start = end + 1
     }
-    defer { let _ = ControllerSys.close(fd) }
+    defer { DocumentSys.close(fd) }
     read_regular(fd)?
 }
 
