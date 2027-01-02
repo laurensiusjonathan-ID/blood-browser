@@ -353,7 +353,11 @@ def extract_png_text_segments(data):
             if nul < 0 or nul + 2 > len(body):
                 raise ValueError("malformed iCCP chunk")
             profile_name = body[:nul].decode("latin-1")
+            if body[nul + 1] != 0:
+                raise ValueError("unsupported iCCP compression method")
+            inflated = _decompress_bounded(body[nul + 2 :])
             segments.append(("chunk:iCCP", profile_name))
+            segments.append(("chunk:iCCP", inflated.decode("latin-1")))
         elif ctype == "eXIf":
             segments.append(("chunk:eXIf", body.decode("latin-1")))
         elif ctype not in STANDARD_BINARY_PNG_CHUNKS:

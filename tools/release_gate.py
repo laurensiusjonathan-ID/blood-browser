@@ -106,24 +106,12 @@ def _check_issues(issues_path, *, event=None):
 
 
 def _check_ids_on_entry(os_name, check_name, entry, *, smoke_baseline=False, expected_table=None):
-    """Verify combined-report case_ids, not_applicable_cases and case_counts.total."""
+    """Verify combined-report case_ids and not_applicable_cases against tools/expected_cases.json."""
     if check_name == "toolchain":
         return None
-    counts = entry.get("case_counts") if isinstance(entry.get("case_counts"), dict) else {}
-    case_ids = entry.get("case_ids")
-    total = counts.get("total")
-    if not isinstance(case_ids, list) or type(total) is not int or len(case_ids) != total:
-        return "missing or mismatched case_ids vs case_counts.total"
-    raw_na = entry.get("not_applicable_cases")
-    if raw_na is None:
-        raw_na = []
-    if not isinstance(raw_na, list) or any(not isinstance(x, dict) or not isinstance(x.get("id"), str) for x in raw_na):
-        return "malformed not_applicable_cases"
-    na_ids = [x["id"] for x in raw_na]
-    if counts.get("not_applicable", 0) != len(na_ids):
-        return "mismatched not_applicable count"
+    na_ids = [x["id"] for x in entry["not_applicable_cases"]]
     return pr.expected_case_ids_problem(
-        os_name, check_name, case_ids, na_ids, smoke_baseline=smoke_baseline, expected_table=expected_table
+        os_name, check_name, entry["case_ids"], na_ids, smoke_baseline=smoke_baseline, expected_table=expected_table
     )
 
 
@@ -166,13 +154,25 @@ def _check_one_platform(os_name, plat, expected_revision, allow_smoke_baseline, 
             continue
 
         outcome = c.get("outcome")
-        if outcome == "passed":
-            counts = c.get("case_counts") if isinstance(c.get("case_counts"), dict) else {}
-            bad_counts = (
-                counts.get("failed", 0) != 0
-                or counts.get("untested", 0) != 0
-                or counts.get("other", 0) != 0
+        if outcome not in pr.VALID_REPORT_OUTCOMES:
+            reasons.append(
+                _reason("check_invalid", f"{os_name}/{name}: invalid outcome {outcome!r}", os=os_name, check=name)
             )
+            continue
+
+        counts_err = pr.check_entry_counts_problem(name, c)
+        if counts_err:
+            reasons.append(
+                _reason(
+                    "check_contradictory",
+                    f"{os_name}/{name}: invalid case counts ({counts_err})",
+                    os=os_name,
+                    check=name,
+                )
+            )
+            continue
+
+        if outcome == "passed":
             ids_err = _check_ids_on_entry(os_name, name, c, smoke_baseline=False, expected_table=expected_table)
             c_plat = c.get("platform")
             if (
@@ -180,9 +180,6 @@ def _check_one_platform(os_name, plat, expected_revision, allow_smoke_baseline, 
                 or c.get("revision") != expected_revision
                 or not isinstance(c_plat, dict)
                 or c_plat.get("os") != want_plat_os
-                or c.get("failed_cases")
-                or c.get("untested_cases")
-                or bad_counts
             ):
                 reasons.append(
                     _reason(
@@ -316,10 +313,6 @@ def _check_one_platform(os_name, plat, expected_revision, allow_smoke_baseline, 
             reasons.append(_reason("check_untested", f"{os_name}/{name}: {why}", os=os_name, check=name))
             continue
 
-        reasons.append(
-            _reason("check_invalid", f"{os_name}/{name}: invalid outcome {outcome!r}", os=os_name, check=name)
-        )
-
     if not reasons and plat.get("outcome") != "passed":
         reasons.append(
             _reason(
@@ -365,15 +358,17 @@ def evaluate(
 
     rpath = Path(report_path)
     report = None
+    report_loaded = False
     if not rpath.is_file():
         reasons.append(_reason("report_unreadable", "combined report file is missing"))
     else:
         try:
             report = json.loads(rpath.read_text(encoding="utf-8"))
+            report_loaded = True
         except (OSError, UnicodeDecodeError, ValueError) as exc:
             reasons.append(_reason("report_unreadable", f"combined report is unreadable: {type(exc).__name__}"))
 
-    if report is not None:
+    if report_loaded:
         if not isinstance(report, dict):
             reasons.append(_reason("report_malformed", "combined report root is not a JSON object"))
         elif type(report.get("schema")) is not int or report["schema"] != pr.SCHEMA_VERSION:

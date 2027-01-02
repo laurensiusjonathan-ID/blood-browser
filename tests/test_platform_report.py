@@ -478,6 +478,187 @@ class PlatformReportTests(unittest.TestCase):
         self.assertEqual(res.returncode, 2)
         self.assertFalse(out.exists())
 
+    def test_malformed_nested_samples_and_internal_error_return_failed_not_exception(self):
+        # 1. PNG malformed nested duration_s / peak_rss_bytes / floor / container type
+        for label, mutate in (
+            ("dur_str", lambda p: p["configurations"]["no_display"]["duration_runs"][0].__setitem__("duration_s", "bad")),
+            ("mem_str", lambda p: p["configurations"]["no_display"]["memory_runs"][0].__setitem__("peak_rss_bytes", "bad")),
+            ("floor_str", lambda p: p["configurations"]["no_display"]["stats"].__setitem__("floor_peak_rss_bytes", "bad")),
+            ("cfg_list", lambda p: p.__setitem__("configurations", [])),
+        ):
+            reports = make_all_reports("linux", REV_A)
+            mutate(reports["png"])
+            d = self.tmp / f"bad_png_{label}"
+            write_report_dir(d, reports)
+            rep = pr.build_platform_report("linux", REV_A, d)
+            self.assertEqual(rep["checks"]["png"]["outcome"], "failed", f"png {label} did not fail")
+            self.assertEqual(rep["checks"]["sandbox"]["outcome"], "passed")
+
+        # 2. Baseline malformed nested samples (null sample, bad containers)
+        for label, mutate in (
+            ("null_sample", lambda b: b["groups"]["linux_desktop"]["raw_samples"]["startup"].__setitem__(0, None)),
+            ("groups_list", lambda b: b.__setitem__("groups", [])),
+            ("raw_str", lambda b: b["groups"]["linux_desktop"]["raw_samples"].__setitem__("startup", "bad")),
+            ("req_list", lambda b: b.__setitem__("requested", [])),
+            ("settle_str", lambda b: b["groups"]["linux_desktop"]["config"].__setitem__("settle_s", "30")),
+        ):
+            reports = make_all_reports("linux", REV_A)
+            mutate(reports["baseline"])
+            d = self.tmp / f"bad_base_{label}"
+            write_report_dir(d, reports)
+            rep = pr.build_platform_report("linux", REV_A, d)
+            self.assertEqual(rep["checks"]["baseline"]["outcome"], "failed", f"baseline {label} did not fail")
+            self.assertEqual(rep["checks"]["sandbox"]["outcome"], "passed")
+
+        # 3. Unexpected exception inside one check's validation & evidence -> failed with internal error; others still reported
+        reports = make_all_reports("linux", REV_A)
+        d_exc = self.tmp / "exc_check"
+        write_report_dir(d_exc, reports)
+        import report_evidence as ev
+        import report_summary as rs
+        with mock.patch.object(ev, "extract_frame_evidence", side_effect=RuntimeError("boom")):
+            rep = pr.build_platform_report("linux", REV_A, d_exc)
+        self.assertEqual(rep["outcome"], "failed")
+        self.assertEqual(rep["checks"]["frame"]["outcome"], "failed")
+        self.assertEqual(rep["checks"]["frame"]["reason"], "internal error: RuntimeError")
+        self.assertFalse(rep["evidence"]["pixel_comparisons"]["native_window"]["available"])
+        self.assertEqual(rep["evidence"]["pixel_comparisons"]["native_window"]["error"], "RuntimeError")
+        self.assertEqual(rep["checks"]["sandbox"]["outcome"], "passed")
+        self.assertEqual(rep["checks"]["baseline"]["outcome"], "passed")
+        p_exc = self.tmp / "exc_l.json"
+        p_exc.write_text(json.dumps(rep))
+        comb_exc = pr.combine_platform_reports(REV_A, linux_path=p_exc, platform_jobs_result="success")
+        md_exc = rs.render_markdown_summary(comb_exc, pr.MANDATORY_CHECKS)
+        self.assertIn("internal error: RuntimeError", md_exc)
+
+        # 4. Extraction raises on a check that claimed passed -> check & platform become failed, summary renders
+        with mock.patch.object(ev, "_extract_sandbox_evidence", side_effect=ValueError("bad sandbox")):
+            rep_ev = pr.build_platform_report("linux", REV_A, d_exc)
+        self.assertEqual(rep_ev["outcome"], "failed")
+        self.assertEqual(rep_ev["checks"]["sandbox"]["outcome"], "failed")
+        self.assertEqual(rep_ev["checks"]["sandbox"]["reason"], "internal error: ValueError")
+        self.assertFalse(rep_ev["evidence"]["access_decisions"]["sandbox"]["available"])
+        self.assertEqual(rep_ev["evidence"]["access_decisions"]["sandbox"]["error"], "ValueError")
+        self.assertEqual(rep_ev["checks"]["frame"]["outcome"], "passed")
+        p_ev = self.tmp / "ev_l.json"
+        p_ev.write_text(json.dumps(rep_ev))
+        comb_ev = pr.combine_platform_reports(REV_A, linux_path=p_ev, platform_jobs_result="success")
+        self.assertEqual(comb_ev["platforms"]["linux"]["outcome"], "failed")
+        md_ev = rs.render_markdown_summary(comb_ev, pr.MANDATORY_CHECKS)
+        self.assertIn("internal error: ValueError", md_ev)
+
+        # 5. Non-passed (untested) reports with malformed nested types -> evidence unavailable with error, summary renders
+        r_nonpass = make_all_reports("linux", REV_A)
+        r_nonpass["png"]["cases"][0]["outcome"] = "untested"
+        r_nonpass["png"]["outcome"] = "untested"
+        r_nonpass["png"]["configurations"] = []
+        r_nonpass["frame"]["cases"][0]["outcome"] = "untested"
+        r_nonpass["frame"]["cases"][0]["observed"]["compared_pixels"] = "bad"
+        r_nonpass["frame"]["outcome"] = "untested"
+        d_np = self.tmp / "nonpass_bad"
+        write_report_dir(d_np, r_nonpass)
+        rep_np = pr.build_platform_report("linux", REV_A, d_np)
+        self.assertEqual(rep_np["outcome"], "untested")
+        self.assertEqual(rep_np["checks"]["png"]["outcome"], "untested")
+        self.assertFalse(rep_np["evidence"]["pixel_comparisons"]["png"]["available"])
+        self.assertEqual(rep_np["evidence"]["pixel_comparisons"]["png"]["error"], "TypeError")
+        self.assertEqual(rep_np["checks"]["frame"]["outcome"], "untested")
+        self.assertFalse(rep_np["evidence"]["pixel_comparisons"]["native_window"]["available"])
+        self.assertEqual(rep_np["evidence"]["pixel_comparisons"]["native_window"]["error"], "TypeError")
+        p_np = self.tmp / "np_l.json"
+        p_np.write_text(json.dumps(rep_np))
+        comb_np = pr.combine_platform_reports(REV_A, linux_path=p_np, platform_jobs_result="success")
+        md_np = rs.render_markdown_summary(comb_np, pr.MANDATORY_CHECKS)
+        self.assertIn("| linux | n/a | n/a |", md_np)
+
+    def test_markdown_summary_escapes_links_and_remote_images(self):
+        import report_summary as rs
+        raw = "see [click](https://evil.example) and ![pixel](https://evil.example/a.png) and \\[x\\](u) and \\!\\[y\\](u) ok!"
+        escaped = rs.sanitize_markdown_text(raw)
+        self.assertEqual(
+            escaped,
+            "see \\[click\\](https://evil.example) and \\!\\[pixel\\](https://evil.example/a.png) "
+            "and \\\\\\[x\\\\\\](u) and \\\\!\\\\\\[y\\\\\\](u) ok!",
+        )
+        self.assertNotIn("![pixel](", escaped)
+        self.assertNotIn("[click](", escaped)
+
+        reports = make_all_reports("linux", REV_A)
+        reports["window"]["cases"][0]["outcome"] = "failed"
+        reports["window"]["cases"][0]["observed"] = {"error": "[click](https://evil.example) ![img](https://evil.example/x.png)"}
+        reports["window"]["outcome"] = "failed"
+        write_report_dir(self.tmp / "md_link", reports)
+        rep = pr.build_platform_report("linux", REV_A, self.tmp / "md_link")
+        lp = self.tmp / "md_link.json"
+        lp.write_text(json.dumps(rep))
+        comb = pr.combine_platform_reports(REV_A, linux_path=lp, platform_jobs_result="success")
+        md = rs.render_markdown_summary(comb, pr.MANDATORY_CHECKS)
+        self.assertNotIn("[click](https://evil.example)", md)
+        self.assertNotIn("![img](https://evil.example/x.png)", md)
+        self.assertIn("\\[click\\](https://evil.example)", md)
+        self.assertIn("\\!\\[img\\](https://evil.example/x.png)", md)
+
+    def test_smoke_and_full_baseline_require_both_groups_and_requested_samples(self):
+        import release_gate as rg
+        issues = self.tmp / "empty_issues.json"
+        issues.write_text("[]\n", encoding="utf-8")
+
+        def run_ci_verdict(linux_reports):
+            ldir, mdir = self.tmp / "bs_l", self.tmp / "bs_m"
+            shutil.rmtree(ldir, ignore_errors=True)
+            shutil.rmtree(mdir, ignore_errors=True)
+            write_report_dir(ldir, linux_reports)
+            write_report_dir(mdir, make_all_reports("macos", REV_A, smoke_baseline=True, macos_window_limit=True))
+            lrep = pr.build_platform_report("linux", REV_A, ldir)
+            mrep = pr.build_platform_report("macos", REV_A, mdir)
+            lp, mp, cp = self.tmp / "bs_l.json", self.tmp / "bs_m.json", self.tmp / "bs_c.json"
+            lp.write_text(json.dumps(lrep))
+            mp.write_text(json.dumps(mrep))
+            comb = pr.combine_platform_reports(REV_A, lp, mp, platform_jobs_result="success")
+            cp.write_text(json.dumps(comb))
+            return lrep, rg.evaluate(cp, REV_A, issues, allow_smoke_baseline=True, platform_jobs_result="success")
+
+        # 1. Smoke baseline with groups: {} is NOT a clean smoke run
+        sm_empty = make_all_reports("linux", REV_A, smoke_baseline=True)
+        sm_empty["baseline"]["groups"] = {}
+        lrep, verdict = run_ci_verdict(sm_empty)
+        self.assertFalse(lrep["checks"]["baseline"]["smoke_only"])
+        self.assertTrue(verdict["unexpected_reasons"])
+
+        # 2. Smoke baseline missing linux_png group is NOT a clean smoke run
+        sm_one = make_all_reports("linux", REV_A, smoke_baseline=True)
+        del sm_one["baseline"]["groups"]["linux_png"]
+        lrep, verdict = run_ci_verdict(sm_one)
+        self.assertFalse(lrep["checks"]["baseline"]["smoke_only"])
+        self.assertTrue(verdict["unexpected_reasons"])
+
+        # 3. Smoke baseline with fewer valid samples than requested.runs is NOT a clean smoke run
+        sm_short = make_all_reports("linux", REV_A, smoke_baseline=True)
+        sm_short["baseline"]["requested"]["runs"] = 5
+        lrep, verdict = run_ci_verdict(sm_short)
+        self.assertFalse(lrep["checks"]["baseline"]["smoke_only"])
+        self.assertTrue(verdict["unexpected_reasons"])
+
+        # 3b. macOS smoke baseline missing macos_desktop is NOT a clean smoke run
+        m_one = make_all_reports("macos", REV_A, smoke_baseline=True, macos_window_limit=True)
+        del m_one["baseline"]["groups"]["macos_desktop"]
+        write_report_dir(self.tmp / "m_one", m_one)
+        mrep = pr.build_platform_report("macos", REV_A, self.tmp / "m_one")
+        self.assertFalse(mrep["checks"]["baseline"]["smoke_only"])
+
+        # 4. Full baseline claiming passed with missing group or fewer valid samples than requested.runs fails
+        for label, mutate in (
+            ("empty_groups", lambda b: b.__setitem__("groups", {})),
+            ("missing_png", lambda b: b["groups"].pop("linux_png")),
+            ("short_requested", lambda b: b["requested"].__setitem__("runs", 35)),
+        ):
+            full_bad = make_all_reports("linux", REV_A, smoke_baseline=False)
+            mutate(full_bad["baseline"])
+            d = self.tmp / f"full_bad_{label}"
+            write_report_dir(d, full_bad)
+            rep = pr.build_platform_report("linux", REV_A, d)
+            self.assertEqual(rep["checks"]["baseline"]["outcome"], "failed", f"full {label} did not fail")
+
     def test_runs_under_faked_darwin_arm64_platform(self):
         with mock.patch.object(common, "os_key", return_value="macos"), mock.patch.object(
             common, "platform_info", return_value={"os": "darwin", "arch": "arm64", "os_version": "15.8.3"}

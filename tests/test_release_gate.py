@@ -362,6 +362,7 @@ class ReleaseGateTests(unittest.TestCase):
         f1c = json.loads(json.dumps(full_data))
         f1c["platforms"]["linux"]["checks"]["sandbox"]["not_applicable_cases"] = [{"id": "passwd", "reason": "skipped"}]
         f1c["platforms"]["linux"]["checks"]["sandbox"]["case_counts"]["not_applicable"] = 1
+        f1c["platforms"]["linux"]["checks"]["sandbox"]["case_counts"]["passed"] -= 1
         p1c = self.tmp / "forged_na.json"
         p1c.write_text(json.dumps(f1c))
         r1c = self._run_gate("simulate", "--report", str(p1c), "--revision", REV_A, "--issues", str(issues))
@@ -377,6 +378,7 @@ class ReleaseGateTests(unittest.TestCase):
         f2 = json.loads(json.dumps(pr_data))
         f2["platforms"]["macos"]["checks"]["window"]["case_ids"] = ["req06_no_window_server"]
         f2["platforms"]["macos"]["checks"]["window"]["case_counts"]["total"] = 1
+        f2["platforms"]["macos"]["checks"]["window"]["case_counts"]["passed"] = 0
         p2 = self.tmp / "forged_low_limit.json"
         p2.write_text(json.dumps(f2))
         ci2 = self._run_gate("ci-verdict", "--report", str(p2), "--revision", REV_A, "--issues", str(issues), "--allow-smoke-baseline")
@@ -389,6 +391,7 @@ class ReleaseGateTests(unittest.TestCase):
             i for i in f3["platforms"]["linux"]["checks"]["baseline"]["case_ids"] if i != "desktop-startup"
         ]
         f3["platforms"]["linux"]["checks"]["baseline"]["case_counts"]["total"] = 10
+        f3["platforms"]["linux"]["checks"]["baseline"]["case_counts"]["passed"] -= 1
         p3 = self.tmp / "forged_low_smoke.json"
         p3.write_text(json.dumps(f3))
         ci3 = self._run_gate("ci-verdict", "--report", str(p3), "--revision", REV_A, "--issues", str(issues), "--allow-smoke-baseline")
@@ -513,7 +516,9 @@ class ReleaseGateTests(unittest.TestCase):
         issues = self._write_issues([])
         linux = make_all_reports("linux", REV_A)
         linux["window"]["cases"][0]["outcome"] = "failed"
-        linux["window"]["cases"][0]["observed"] = {"error": "bad\n```\n# Fake Heading\n<img src=x>@team\x07"}
+        linux["window"]["cases"][0]["observed"] = {
+            "error": "bad\n```\n# Fake Heading\n<img src=x>@team [link](https://evil.example) ![img](https://evil.example/p.png)\x07"
+        }
         linux["window"]["outcome"] = "failed"
         comb = self._build_combined(linux, make_all_reports("macos", REV_A))
         res = self._run_gate("simulate", "--report", str(comb), "--revision", REV_A, "--issues", str(issues))
@@ -524,6 +529,115 @@ class ReleaseGateTests(unittest.TestCase):
         self.assertNotIn("<img", res.stdout)
         self.assertNotIn("\x07", res.stdout)
         self.assertIn("\\@team", res.stdout)
+        self.assertNotIn("[link](https://evil.example)", res.stdout)
+        self.assertNotIn("![img](https://evil.example/p.png)", res.stdout)
+        self.assertIn("\\[link\\](https://evil.example)", res.stdout)
+        self.assertIn("\\!\\[img\\](https://evil.example/p.png)", res.stdout)
+
+    def test_non_object_combined_reports_are_malformed(self):
+        issues = self._write_issues([])
+        for name, raw in (
+            ("null.json", "null\n"),
+            ("list.json", "[]\n"),
+            ("num.json", "42\n"),
+            ("str.json", '"passed"\n'),
+            ("bool.json", "true\n"),
+        ):
+            p = self.tmp / name
+            p.write_text(raw, encoding="utf-8")
+            verdict = rg.evaluate(p, REV_A, issues, platform_jobs_result="success")
+            self.assertFalse(verdict["allowed"], f"{name} unexpectedly allowed")
+            self.assertTrue(
+                any(r["kind"] == "report_malformed" for r in verdict["blocking_reasons"]),
+                f"{name}: expected report_malformed, got {verdict['blocking_reasons']}",
+            )
+            res = self._run_gate("simulate", "--report", str(p), "--revision", REV_A, "--issues", str(issues))
+            self.assertEqual(res.returncode, 1)
+
+    def test_invalid_case_counts_rejected_by_loader_and_gate(self):
+        issues = self._write_issues([])
+        ldir, mdir = self.tmp / "cnt_l", self.tmp / "cnt_m"
+        write_report_dir(ldir, make_all_reports("linux", REV_A))
+        write_report_dir(mdir, make_all_reports("macos", REV_A))
+        lrep = pr.build_platform_report("linux", REV_A, ldir)
+        mrep = pr.build_platform_report("macos", REV_A, mdir)
+        mp = self.tmp / "cnt_m.json"
+        mp.write_text(json.dumps(mrep))
+
+        # Baseline valid combined report (toolchain without cases stays allowed).
+        lp_ok = self.tmp / "cnt_l_ok.json"
+        lp_ok.write_text(json.dumps(lrep))
+        comb_ok = pr.combine_platform_reports(REV_A, lp_ok, mp, platform_jobs_result="success")
+        cp_ok = self.tmp / "cnt_comb_ok.json"
+        cp_ok.write_text(json.dumps(comb_ok))
+        self.assertTrue(rg.evaluate(cp_ok, REV_A, issues, platform_jobs_result="success")["allowed"])
+
+        def mutate_bad_bool(c):
+            c["case_counts"]["passed"] = True
+
+        def mutate_negative(c):
+            c["case_counts"]["failed"] = -1
+            c["case_counts"]["passed"] += 1
+
+        def mutate_bad_sum(c):
+            c["case_counts"]["passed"] -= 1
+
+        def mutate_zero_passed(c):
+            n = c["case_counts"]["total"]
+            c["case_counts"]["passed"] = 0
+            c["case_counts"]["not_applicable"] = n
+            c["not_applicable_cases"] = [{"id": cid, "reason": "na"} for cid in c["case_ids"]]
+
+        def mutate_unlisted_na(c):
+            c["case_counts"]["passed"] -= 1
+            c["case_counts"]["not_applicable"] = 1
+            c["not_applicable_cases"] = [{"id": "phantom_id", "reason": "na"}]
+
+        def mutate_case_ids_mismatch(c):
+            c["case_ids"] = c["case_ids"][:-1]
+
+        def mutate_untested_mismatch(c):
+            c["outcome"] = "untested"
+            c["case_counts"]["passed"] -= 1
+            c["case_counts"]["untested"] = 1
+            c["untested_cases"] = []
+
+        def mutate_failed_mismatch(c):
+            c["outcome"] = "failed"
+            c["case_counts"]["passed"] -= 1
+            c["case_counts"]["failed"] = 1
+            c["failed_cases"] = []
+
+        for label, mut in (
+            ("bool", mutate_bad_bool),
+            ("negative", mutate_negative),
+            ("sum", mutate_bad_sum),
+            ("zero_passed", mutate_zero_passed),
+            ("unlisted_na", mutate_unlisted_na),
+            ("case_ids_len", mutate_case_ids_mismatch),
+            ("untested_mismatch", mutate_untested_mismatch),
+            ("failed_mismatch", mutate_failed_mismatch),
+        ):
+            # 1. Platform-report loader (combine) rejects it
+            bad_l = json.loads(json.dumps(lrep))
+            mut(bad_l["checks"]["sandbox"])
+            lp = self.tmp / f"cnt_{label}_l.json"
+            lp.write_text(json.dumps(bad_l))
+            comb_loader = pr.combine_platform_reports(REV_A, lp, mp, platform_jobs_result="success")
+            self.assertEqual(comb_loader["platforms"]["linux"]["outcome"], "failed", f"loader missed {label}")
+            self.assertIn("invalid case counts", comb_loader["platforms"]["linux"]["reason"])
+
+            # 2. Gate rejects the forged combined report directly
+            forged_comb = json.loads(json.dumps(comb_ok))
+            mut(forged_comb["platforms"]["linux"]["checks"]["sandbox"])
+            cp = self.tmp / f"cnt_{label}_comb.json"
+            cp.write_text(json.dumps(forged_comb))
+            verdict = rg.evaluate(cp, REV_A, issues, platform_jobs_result="success")
+            self.assertFalse(verdict["allowed"], f"gate missed {label}")
+            self.assertTrue(
+                any(r["kind"] == "check_contradictory" for r in verdict["blocking_reasons"]),
+                f"gate {label}: {verdict['blocking_reasons']}",
+            )
 
     def test_runs_under_faked_darwin_arm64_platform(self):
         with mock.patch.object(common, "os_key", return_value="macos"), mock.patch.object(

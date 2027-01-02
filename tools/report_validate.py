@@ -155,6 +155,88 @@ def valid_sha(value):
     return isinstance(value, str) and bool(SHA_RE.fullmatch(value))
 
 
+COUNT_FIELDS = ("total", "passed", "failed", "untested", "not_applicable", "other")
+COUNT_PARTS = ("passed", "failed", "untested", "not_applicable", "other")
+
+
+def _nonneg_int(value):
+    return type(value) is int and value >= 0
+
+
+def _extract_case_list_ids(items, label):
+    if not isinstance(items, list):
+        return None, f"{label} must be a list"
+    ids = []
+    for item in items:
+        if not isinstance(item, dict) or not isinstance(item.get("id"), str) or not item["id"].strip():
+            return None, f"{label} contains malformed case entry"
+        ids.append(item["id"])
+    return ids, None
+
+
+def check_entry_counts_problem(check_name, entry):
+    """Validate case_counts, case_ids and listed cases on one check entry."""
+    counts = entry.get("case_counts")
+    if not isinstance(counts, dict):
+        return "missing or malformed case_counts"
+    for key in COUNT_FIELDS:
+        if key not in counts or not _nonneg_int(counts[key]):
+            return f"case_counts.{key} must be a non-negative integer"
+
+    total = counts["total"]
+    part_sum = sum(counts[k] for k in COUNT_PARTS)
+    if part_sum != total:
+        return f"case_counts sum ({part_sum}) != total ({total})"
+
+    case_ids = entry.get("case_ids")
+    if not isinstance(case_ids, list) or any(not isinstance(i, str) or not i.strip() for i in case_ids):
+        return "missing or malformed case_ids"
+    if len(case_ids) != total:
+        return f"case_ids length ({len(case_ids)}) != case_counts.total ({total})"
+
+    failed_ids, err = _extract_case_list_ids(entry.get("failed_cases"), "failed_cases")
+    if err:
+        return err
+    untested_ids, err = _extract_case_list_ids(entry.get("untested_cases"), "untested_cases")
+    if err:
+        return err
+    na_ids, err = _extract_case_list_ids(entry.get("not_applicable_cases"), "not_applicable_cases")
+    if err:
+        return err
+
+    outcome = entry.get("outcome")
+    toolchain_no_cases = check_name == "toolchain" and total == 0 and not case_ids
+    if len(untested_ids) != counts["untested"]:
+        return f"untested_cases length ({len(untested_ids)}) != case_counts.untested ({counts['untested']})"
+    if len(na_ids) != counts["not_applicable"]:
+        return f"not_applicable_cases length ({len(na_ids)}) != case_counts.not_applicable ({counts['not_applicable']})"
+
+    case_id_set = set(case_ids)
+    if any(cid not in case_id_set for cid in untested_ids):
+        return "untested_cases contains id not in case_ids"
+    if any(cid not in case_id_set for cid in na_ids):
+        return "not_applicable_cases contains id not in case_ids"
+
+    if outcome == "failed":
+        if not toolchain_no_cases:
+            in_cases_failed = [cid for cid in failed_ids if cid in case_id_set]
+            expected_failed = counts["failed"] + counts["other"]
+            if len(in_cases_failed) != expected_failed:
+                return f"failed_cases matching case_ids ({len(in_cases_failed)}) != case_counts.failed + other ({expected_failed})"
+    else:
+        if counts["failed"] != 0 or counts["other"] != 0 or failed_ids:
+            return f"outcome {outcome!r} cannot have failed/other cases"
+        if set(untested_ids) & set(na_ids):
+            return "untested_cases and not_applicable_cases overlap"
+
+    if outcome == "passed":
+        if counts["untested"] != 0 or untested_ids:
+            return "passed check cannot have untested cases"
+        if not toolchain_no_cases and counts["passed"] < 1:
+            return "passed check must have at least one passed case"
+    return None
+
+
 def _case_reason(case):
     obs = case.get("observed")
     if isinstance(obs, dict):
@@ -300,6 +382,24 @@ def _check_baseline_internal_consistency(data, target_os, expected_revision):
 
 def validate_check(check_name, path, target_os, expected_revision, *, expected_table=None):
     """Validate one mandatory check report. Returns (entry_dict, valid_report_or_None)."""
+    try:
+        return _validate_check_inner(
+            check_name, path, target_os, expected_revision, expected_table=expected_table
+        )
+    except ExpectedCasesError:
+        raise
+    except Exception as exc:
+        msg = f"internal error: {type(exc).__name__}"
+        entry = _base_entry(check_name, Path(path).is_file(), "failed", msg)
+        entry["failed_cases"].append({
+            "id": f"{check_name}-internal-error",
+            "requirement": None,
+            "reason": msg,
+        })
+        return entry, None
+
+
+def _validate_check_inner(check_name, path, target_os, expected_revision, *, expected_table=None):
     path = Path(path)
     if not path.is_file():
         return _base_entry(check_name, False, "untested", "missing report file"), None
@@ -567,9 +667,24 @@ def validate_check(check_name, path, target_os, expected_revision, *, expected_t
             return entry, None
 
     if check_name == "baseline":
+        struct_probs = ev.validate_baseline_structure(data, target_os)
+        if struct_probs:
+            entry["stats_verified"] = False
+            entry["stats_problems"] = struct_probs
+            entry["outcome"] = "failed"
+            entry["reason"] = "baseline structure invalid: " + "; ".join(struct_probs[:3])
+            entry["failed_cases"].append({
+                "id": "baseline-stats-integrity",
+                "requirement": "E00-REQ-22, E00-REQ-23",
+                "reason": "; ".join(struct_probs[:3]),
+            })
+            return entry, None
+
         stat_probs = bs.verify_report_stats(data) + _check_baseline_internal_consistency(
             data, target_os, expected_revision
         )
+        if entry["outcome"] == "passed" or data.get("baseline_status") == "complete":
+            stat_probs += ev.check_baseline_groups_complete(data, target_os, require_full=True)
         stat_probs = list(dict.fromkeys(stat_probs))
         entry["stats_verified"] = not stat_probs
         if stat_probs:
@@ -594,16 +709,25 @@ def validate_check(check_name, path, target_os, expected_revision, *, expected_t
 
         req = data.get("requested") or {}
         untested_ids = [c["id"] for c in entry["untested_cases"]]
+        smoke_group_probs = ev.check_baseline_groups_complete(data, target_os, require_full=False)
         is_clean_smoke = (
             entry["outcome"] == "untested"
             and req.get("smoke_mode") is True
-            and untested_ids == ["baseline-sample-requirement"]
+            and untested_ids == [SMOKE_CASE_ID]
             and not req.get("overrides")
             and req.get("both_modes") is True
+            and not smoke_group_probs
         )
         entry["smoke_only"] = is_clean_smoke
         if is_clean_smoke:
             entry["reason"] = "smoke run, not a baseline"
+        elif (
+            entry["outcome"] == "untested"
+            and req.get("smoke_mode") is True
+            and untested_ids == [SMOKE_CASE_ID]
+            and smoke_group_probs
+        ):
+            entry["reason"] = "incomplete smoke baseline: " + "; ".join(smoke_group_probs[:3])
 
     if entry["outcome"] == "untested" and not entry["reason"]:
         if entry["untested_cases"]:

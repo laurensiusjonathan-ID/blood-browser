@@ -37,6 +37,7 @@ from report_validate import (  # noqa: E402, F401
     VALID_CASE_OUTCOMES,
     VALID_OS,
     VALID_REPORT_OUTCOMES,
+    check_entry_counts_problem,
     compute_platform_outcome,
     expected_case_ids_problem,
     is_known_limit,
@@ -71,12 +72,8 @@ def build_platform_report(target_os, expected_revision, in_dir, baseline_path=No
             if detected_platform is None and isinstance(entry.get("platform"), dict):
                 detected_platform = entry["platform"]
 
+    evidence = ev.extract_platform_evidence(checks, valid_reports, target_os)
     outcome = compute_platform_outcome(checks)
-    evidence = {
-        "pixel_comparisons": ev.extract_pixel_comparisons(valid_reports),
-        "access_decisions": ev.extract_access_decisions(valid_reports),
-        "baseline": ev.extract_baseline_evidence(checks["baseline"], valid_reports.get("baseline"), target_os),
-    }
 
     return {
         "schema": SCHEMA_VERSION,
@@ -157,19 +154,15 @@ def _load_and_verify_platform_report(os_name, path, expected_revision, expected_
         c = checks[name]
         if c.get("outcome") not in VALID_REPORT_OUTCOMES:
             return fail(f"check {name} has invalid outcome {c.get('outcome')!r}")
+        counts_err = check_entry_counts_problem(name, c)
+        if counts_err:
+            return fail(f"check {name} has invalid case counts: {counts_err}")
         if c.get("outcome") == "passed":
             if c.get("revision") != expected_revision:
                 return fail(f"check {name} claims passed on wrong revision")
-            counts = c.get("case_counts") if isinstance(c.get("case_counts"), dict) else {}
-            case_ids = c.get("case_ids")
-            na_ids = [
-                na.get("id") for na in (c.get("not_applicable_cases") or [])
-                if isinstance(na, dict) and isinstance(na.get("id"), str)
-            ]
-            if name != "toolchain" and (not isinstance(case_ids, list) or len(case_ids) != counts.get("total")):
-                return fail(f"check {name} claims passed with mismatched case_ids and case_counts.total")
+            na_ids = [na["id"] for na in c["not_applicable_cases"]]
             ids_err = expected_case_ids_problem(
-                os_name, name, case_ids, na_ids, smoke_baseline=False, expected_table=expected_table
+                os_name, name, c["case_ids"], na_ids, smoke_baseline=False, expected_table=expected_table
             )
             if ids_err:
                 return fail(f"check {name} claims passed with {ids_err}")

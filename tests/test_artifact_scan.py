@@ -266,6 +266,40 @@ class ArtifactScanTests(unittest.TestCase):
         self.assertNotIn(tok, res2.stderr)
         self.assertNotIn("value-long-enough", res2.stderr)
 
+    def test_iccp_profile_body_scanned_and_bad_compression_or_oversize_rejected(self):
+        # 1. Secret hidden in compressed iCCP profile body
+        p_body = self.tmp / "iccp_body.png"
+        p_body.write_bytes(_make_png([
+            _png_chunk("iCCP", b"ICC Profile\x00\x00" + zlib.compress(b"ICC\x00/home/alice/secret.icc"))
+        ]))
+        _, f_body = asc.scan_paths([p_body], env={}, include_hostname=False)
+        self.assertTrue(any(f["location"] == "chunk:iCCP" and f["rule"] == "home_path" for f in f_body), f_body)
+
+        # 2. JSON credential hidden in compressed iCCP profile body
+        p_json = self.tmp / "iccp_json.png"
+        p_json.write_bytes(_make_png([
+            _png_chunk("iCCP", b"ICC Profile\x00\x00" + zlib.compress(b'{"Authorization": "Bearer secretvalue123"}'))
+        ]))
+        _, f_json = asc.scan_paths([p_json], env={}, include_hostname=False)
+        self.assertTrue(any(f["location"] == "chunk:iCCP" and f["rule"] == "credential_key" for f in f_json), f_json)
+
+        # 3. Unsupported iCCP compression method -> corrupt PNG
+        p_cm = self.tmp / "iccp_bad_cm.png"
+        p_cm.write_bytes(_make_png([
+            _png_chunk("iCCP", b"ICC Profile\x00\x01" + zlib.compress(b"ICC-DATA"))
+        ]))
+        _, f_cm = asc.scan_paths([p_cm], env={}, include_hostname=False)
+        self.assertTrue(any(f["rule"] == "png_corrupt" and "iCCP" in f["detail"] for f in f_cm), f_cm)
+
+        # 4. Decompressed iCCP exceeding size limit -> corrupt PNG
+        p_big = self.tmp / "iccp_big.png"
+        p_big.write_bytes(_make_png([
+            _png_chunk("iCCP", b"ICC Profile\x00\x00" + zlib.compress(b"A" * 2048))
+        ]))
+        with mock.patch.object(asc, "MAX_DECOMPRESSED_BYTES", 1024):
+            _, f_big = asc.scan_paths([p_big], env={}, include_hostname=False)
+        self.assertTrue(any(f["rule"] == "png_corrupt" and "safety limit" in f["detail"] for f in f_big), f_big)
+
     def test_runs_under_faked_darwin_arm64_platform(self):
         (self.tmp / "ok.json").write_text('{"ok": true}\n', encoding="utf-8")
         with mock.patch.object(common, "os_key", return_value="macos"), mock.patch.object(
