@@ -267,51 +267,77 @@ class ReleaseGateTests(unittest.TestCase):
 
     def test_forged_combined_report_fields_are_rejected(self):
         issues = self._write_issues([])
-        comb_path = self._build_combined(
+
+        # Control 1: full baseline + macOS known window limit passes ci-verdict.
+        comb_kl = self._build_combined(
             make_all_reports("linux", REV_A, smoke_baseline=False),
             make_all_reports("macos", REV_A, smoke_baseline=False, macos_window_limit=True),
         )
-        base_data = json.loads(comb_path.read_text())
+        ctrl1 = self._run_gate("ci-verdict", "--report", str(comb_kl), "--revision", REV_A, "--issues", str(issues))
+        self.assertEqual(ctrl1.returncode, 0, ctrl1.stderr)
 
-        # 1. Forged known_limit=True on a non-known-limit untested case must fail ci-verdict.
-        forged_kl = json.loads(json.dumps(base_data))
-        forged_kl["platforms"]["macos"]["checks"]["window"]["untested_cases"].append({
+        # 1. Forged known_limit=True on a non-known-limit untested case (valid counts/outcomes) must fail ci-verdict.
+        forged_kl = json.loads(comb_kl.read_text())
+        mwin = forged_kl["platforms"]["macos"]["checks"]["window"]
+        mwin["untested_cases"].append({
             "id": "window_open",
             "requirement": "E00-REQ-05",
             "reason": "forged",
             "known_limit": True,
         })
+        mwin["case_counts"]["untested"] += 1
+        mwin["case_counts"]["passed"] -= 1
         p1 = self.tmp / "forged_kl.json"
         p1.write_text(json.dumps(forged_kl))
-        res1 = self._run_gate("ci-verdict", "--report", str(p1), "--revision", REV_A, "--issues", str(issues), "--allow-smoke-baseline")
+        res1 = self._run_gate("ci-verdict", "--report", str(p1), "--revision", REV_A, "--issues", str(issues))
         self.assertEqual(res1.returncode, 1)
+        self.assertIn("UNEXPECTED_REFUSAL [check_untested]: macos/window/window_open", res1.stderr)
+        self.assertNotIn("invalid case counts", res1.stderr)
 
-        # 2. Forged baseline outcome=passed without stats_verified=True must block simulate.
-        forged_stat = json.loads(json.dumps(base_data))
-        forged_stat["platforms"]["macos"]["checks"]["window"]["outcome"] = "passed"
-        forged_stat["platforms"]["macos"]["checks"]["window"]["untested_cases"] = []
-        forged_stat["platforms"]["macos"]["checks"]["window"]["case_counts"]["untested"] = 0
-        forged_stat["platforms"]["macos"]["outcome"] = "passed"
-        forged_stat["outcome"] = "passed"
-        forged_stat["platforms"]["linux"]["checks"]["baseline"]["stats_verified"] = False
-        p2 = self.tmp / "forged_stat.json"
-        p2.write_text(json.dumps(forged_stat))
-        res2 = self._run_gate("simulate", "--report", str(p2), "--revision", REV_A, "--issues", str(issues))
-        self.assertEqual(res2.returncode, 1)
-        self.assertIn("check_contradictory", res2.stdout)
+        # Control 2: all-green report passes simulate.
+        comb_green = self._build_combined(
+            make_all_reports("linux", REV_A, smoke_baseline=False),
+            make_all_reports("macos", REV_A, smoke_baseline=False, macos_window_limit=False),
+        )
+        ctrl2 = self._run_gate("simulate", "--report", str(comb_green), "--revision", REV_A, "--issues", str(issues))
+        self.assertEqual(ctrl2.returncode, 0, ctrl2.stdout)
 
-        # 3. Forged smoke_only=True with stats_verified=False must fail ci-verdict.
-        forged_smoke = json.loads(json.dumps(base_data))
-        forged_smoke["platforms"]["linux"]["checks"]["baseline"]["outcome"] = "untested"
-        forged_smoke["platforms"]["linux"]["checks"]["baseline"]["smoke_only"] = True
+        # 2. Forged baseline or png outcome=passed with ONLY stats_verified=False must block simulate on that guard.
+        green_data = json.loads(comb_green.read_text())
+        for chk in ("baseline", "png"):
+            forged_stat = json.loads(json.dumps(green_data))
+            forged_stat["platforms"]["linux"]["checks"][chk]["stats_verified"] = False
+            p2 = self.tmp / f"forged_stat_{chk}.json"
+            p2.write_text(json.dumps(forged_stat))
+            res2 = self._run_gate("simulate", "--report", str(p2), "--revision", REV_A, "--issues", str(issues))
+            self.assertEqual(res2.returncode, 1)
+            self.assertEqual(
+                res2.stdout.strip(),
+                f"BLOCKED [check_contradictory]: linux/{chk}: claims passed without verified statistics",
+            )
+
+        # Control 3: clean smoke baseline + macOS known window limit passes ci-verdict --allow-smoke-baseline.
+        comb_smoke = self._build_combined(
+            make_all_reports("linux", REV_A, smoke_baseline=True),
+            make_all_reports("macos", REV_A, smoke_baseline=True, macos_window_limit=True),
+        )
+        ctrl3 = self._run_gate(
+            "ci-verdict", "--report", str(comb_smoke), "--revision", REV_A, "--issues", str(issues), "--allow-smoke-baseline"
+        )
+        self.assertEqual(ctrl3.returncode, 0, ctrl3.stderr)
+
+        # 3. Forged smoke_only=True with ONLY stats_verified=False must fail ci-verdict as unexpected untested.
+        forged_smoke = json.loads(comb_smoke.read_text())
         forged_smoke["platforms"]["linux"]["checks"]["baseline"]["stats_verified"] = False
-        forged_smoke["platforms"]["linux"]["checks"]["baseline"]["untested_cases"] = [
-            {"id": "baseline-sample-requirement", "reason": "smoke"}
-        ]
         p3 = self.tmp / "forged_smoke.json"
         p3.write_text(json.dumps(forged_smoke))
-        res3 = self._run_gate("ci-verdict", "--report", str(p3), "--revision", REV_A, "--issues", str(issues), "--allow-smoke-baseline")
+        res3 = self._run_gate(
+            "ci-verdict", "--report", str(p3), "--revision", REV_A, "--issues", str(issues), "--allow-smoke-baseline"
+        )
         self.assertEqual(res3.returncode, 1)
+        self.assertIn("UNEXPECTED_REFUSAL [check_untested]: linux/baseline/baseline-sample-requirement", res3.stderr)
+        self.assertNotIn("invalid case counts", res3.stderr)
+        self.assertNotIn("outcome_mismatch", res3.stderr)
 
     def test_truncated_smoke_baseline_and_macos_window_refused_by_ci_verdict(self):
         issues = self._write_issues([])
