@@ -228,6 +228,7 @@ class OverridesAndIntegrityTests(unittest.TestCase):
         }
         with tempfile.TemporaryDirectory(prefix="baseline-ovr-") as tmp:
             with mock.patch.object(common, "os_key", return_value="linux"), \
+                    mock.patch.object(common, "platform_info", return_value={"os": "linux", "arch": "x86_64", "os_version": "6.8"}), \
                     mock.patch.object(bsys, "collect_host_info", return_value=fake_host), \
                     mock.patch.object(baseline, "build_binaries", return_value=fake_bins), \
                     mock.patch.object(br, "run_frame_origin_png", return_value=fake_origin), \
