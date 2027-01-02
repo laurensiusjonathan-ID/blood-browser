@@ -1,4 +1,5 @@
-/// Desktop client: dumps the engine pattern as text or opens the probe window (E00-S3).
+/// Desktop client: dumps the engine pattern as text or opens a probe window
+/// (E00-S3, E00-S4).
 namespace browser.desktop
 
 /// Renders a frame as "WxH\nr0c0 r0c1\nr1c0 r1c1\n" from Frame.pixel alone.
@@ -22,8 +23,9 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError
         std.sys.Stdio.write_out(dump(f).view_of())?
         return 0
     }
-    if !a.is_empty() && !(a.len() == 1 && a[0] == "--window-probe") {
-        std.sys.Stdio.eprintln("usage: browser.desktop [--dump-pattern | --window-probe]")
+    // Exactly one argument: the probe mode. Anything else is refused.
+    if !(a.len() == 1 && (a[0] == "--window-probe" || a[0] == "--frame-probe")) {
+        std.sys.Stdio.eprintln("usage: browser.desktop [--dump-pattern | --window-probe | --frame-probe]")
         return 2
     }
     provide {
@@ -32,6 +34,16 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError
         std.sys.SystemStdio
         std.sys.SystemProcess
     } {
-        run_window_probe()
+        if a[0] == "--frame-probe" {
+            run_frame_probe() catch {
+                engine.FrameError.Empty | engine.FrameError.TooLarge
+                | engine.FrameError.BadStride | engine.FrameError.ShortBuffer => {
+                    std.sys.Stdio.eprintln("desktop: frame_probe_internal_error")
+                    3u8
+                }
+            }
+        } else {
+            run_window_probe()
+        }
     }
 }

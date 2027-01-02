@@ -1,0 +1,613 @@
+/// The --frame-probe desktop mode: the S3 window plus the engine image area
+/// (E00-S4, E00-REQ-07/08/09).
+///
+/// The window shows the empty Address field and one image area filled by the
+/// presenter with the shared CPU frame. Stdin lines drive it, and only in
+/// this mode: `pixel x y rrggbbaa`, `sample alpha black|white`,
+/// `bad short|stride|huge`, `hold`, `release`, `quit`. Each action prints one
+/// JSON event line fp_on stdout with the frame id, the image area's device
+/// rectangle, the scale, upload and resize times and the pool counters.
+/// Nothing about pages or typed content is ever printed.
+namespace browser.desktop
+
+priv const PROBE_W_PT: f32 = 480.0
+priv const PROBE_H_PT: f32 = 360.0
+priv const MIN_PAGE_PX: u64 = 16u64
+priv const GAP_PT: f32 = 12.0
+
+/// What the image area holds. The pattern is the scaled reference with the
+/// probe's pixel overrides; the alpha samples are the composited alpha frame.
+@derive(Eq, Copy) priv enum Content { Pattern, AlphaBlack, AlphaWhite }
+
+@derive(Copy, Eq) priv enum BadKind { Short, Stride, Huge }
+
+@derive(Copy) priv struct Override { pub x: u32, pub y: u32, pub color: u32 }
+
+/// Only what `fp_draw` reads; everything else lives in the run loop.
+priv struct ProbeState {
+    pub text: str = ""
+    pub titlebar_pt: f32 = 0.0
+    pub page_w_pt: f32 = 0.0
+    pub page_h_pt: f32 = 0.0
+    pub img: ui.ImageId = ui.ImageId.none()
+    pub content: Content = .Pattern
+    pub overrides: Vec<Override> = Vec.new()
+    pub scale: f32 = 1.0
+}
+
+@derive(Copy, Eq) priv enum FpMsgKind { TextChanged, Quit }
+
+priv struct FpMsg {
+    pub kind: FpMsgKind
+    pub text: str = ""
+}
+
+priv fn fp_on_field_change(move next: str) -> FpMsg {
+    FpMsg { kind: FpMsgKind.TextChanged, text: move next }
+}
+
+priv fn fp_on(mut s: ProbeState, move msg: FpMsg, move cmds: ui.Cmds<FpMsg>) -> ui.Cmds<FpMsg> {
+    match msg.kind {
+        .TextChanged => { s.text = move msg.text }
+        .Quit => { cmds.quit() }
+    }
+    move cmds
+}
+
+priv fn fp_draw(s: ProbeState, mut v: ui.View<FpMsg>) {
+    let root_st = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(25u8, 25u8, 28u8, 1.0))
+        pad: ui.Insets { top: PAD_PT + s.titlebar_pt, left: PAD_PT, right: PAD_PT, bottom: PAD_PT }
+        radius: 0.0
+    })
+    let field_st = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(38u8, 38u8, 43u8, 1.0))
+        color: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 1.0))
+        radius: 9.0
+    })
+    let img_st = v.style(ui.Style { radius: 0.0 })
+    v.col("root", ui.Box { h: .Fill, gap: 0.0, style: root_st }) { mut v =>
+        v.key(ui.KeyIn.Escape, ui.Mods {}, FpMsg { kind: FpMsgKind.Quit })
+        v.field("url", "Address", s.text,
+            ui.FieldSpec {
+                w: ui.Sizing.Fill
+                h: ui.Sizing.Fixed { pt: FIELD_H_PT }
+                style: field_st
+            },
+            fp_on_field_change)
+        v.spacer("gap", ui.Sizing.Fixed { pt: 0.0 }, ui.Sizing.Fixed { pt: GAP_PT })
+        v.image_styled("page", ui.Size { w: s.page_w_pt, h: s.page_h_pt }, s.img, img_st)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Frame construction
+
+/// The reference pattern scaled to the device rectangle, with the probe's
+/// pixel overrides applied fp_on top.
+priv fn make_frame(s: ProbeState, w: u64, h: u64) -> engine.Frame fails { engine.FrameError } {
+    match s.content {
+        .Pattern => {
+            let f = engine.pattern_scaled(w.to_u32(), h.to_u32())?
+            apply_overrides(move f, s.overrides)
+        }
+        .AlphaBlack => scale_frame(engine.composite(engine.alpha_sample()?, 0x000000FFu32)?, w, h)?
+        .AlphaWhite => scale_frame(engine.composite(engine.alpha_sample()?, 0xFFFFFFFFu32)?, w, h)?
+    }
+}
+
+priv fn apply_overrides(move f: engine.Frame, overrides: Vec<Override>) -> engine.Frame {
+    for i in 0..overrides.len() {
+        let o = overrides.get(i) catch {
+            std.NotFound { .. } => Override { x: 0u32, y: 0u32, color: 0u32 }
+        }
+        put_pixel(mut f, o.x, o.y, o.color)
+    }
+    return f
+}
+
+priv fn put_pixel(mut f: engine.Frame, x: u32, y: u32, color: u32) {
+    if x >= f.width || y >= f.height { return }
+    let rgba: Vec<u8> = Vec.new()
+    rgba.push(((color >> 24) & 0xFFu32).to_u8())
+    rgba.push(((color >> 16) & 0xFFu32).to_u8())
+    rgba.push(((color >> 8) & 0xFFu32).to_u8())
+    rgba.push((color & 0xFFu32).to_u8())
+    let at = y.to_u64() * f.stride + x.to_u64() * 4
+    f.pixels.copy_from_slice(at, rgba.view_of(), 0u64, 4u64)
+}
+
+/// Nearest-neighbour upscale of an opaque frame: each output pixel takes the
+/// source pixel under its centre, so source x is `(2x + 1) / width`.
+priv fn scale_frame(src: engine.Frame, w: u64, h: u64) -> engine.Frame fails { engine.FrameError } {
+    let pixels: Vec<u8> = Vec.with_capacity<u8>(w * h * 4)
+    for y in 0..h {
+        let sy = (2u64 * y + 1u64) / h
+        for x in 0..w {
+            let sx = (2u64 * x + 1u64) / w
+            let at = sy * src.stride + sx * 4
+            pixels.push(src.pixels[at])
+            pixels.push(src.pixels[at + 1u64])
+            pixels.push(src.pixels[at + 2u64])
+            pixels.push(src.pixels[at + 3u64])
+        }
+    }
+    return engine.Frame.new(w.to_u32(), h.to_u32(), w * 4, move pixels)?
+}
+
+/// Frames the probe deliberately presents broken, to be rejected before any
+/// upload (E00-REQ-08). Built as raw literals, bypassing Frame.new fp_on purpose.
+priv fn bad_frame(kind: BadKind) -> engine.Frame {
+    match kind {
+        .Short => engine.Frame { width: 16u32, height: 16u32, stride: 64u64, pixels: fake_opaque(16u64, 1u64) }
+        .Stride => engine.Frame { width: 16u32, height: 2u32, stride: 60u64, pixels: fake_opaque(16u64, 2u64) }
+        .Huge => engine.Frame {
+            width: engine.MAX_SIDE + 1u32
+            height: 2u32
+            stride: 80000u64
+            pixels: fake_opaque(16u64, 2u64)
+        }
+    }
+}
+
+priv fn fake_opaque(w: u64, h: u64) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity<u8>(w * h * 4)
+    for _ in 0..(w * h) {
+        v.push(0u8)
+        v.push(0u8)
+        v.push(0u8)
+        v.push(255u8)
+    }
+    return v
+}
+
+// ---------------------------------------------------------------------------
+// Stdin commands
+
+@derive(Copy) priv enum Command {
+    Pixel { x: u64, y: u64, color: u32 }
+    SampleBlack
+    SampleWhite
+    BadShort
+    BadStride
+    BadHuge
+    Hold
+    Release
+    Quit
+    Ignore
+}
+
+priv fn parse_command(line: str) -> Command {
+    let raw = std.text.splitn(line, " ", 8)
+    let toks: Vec<str> = Vec.new()
+    for i in 0..raw.len() {
+        let t = std.text.trim(raw[i])
+        if !t.is_empty() { toks.push(t) }
+    }
+    if toks.len() == 0u64 { return .Ignore }
+    let head = toks[0]
+    if head == "pixel" && toks.len() >= 4u64 {
+        return .Pixel {
+            x: std.num.parse_u64(toks[1]) ?? 0u64
+            y: std.num.parse_u64(toks[2]) ?? 0u64
+            color: parse_rgba(toks[3])
+        }
+    }
+    if head == "sample" && toks.len() >= 3u64 && toks[1] == "alpha" {
+        if toks[2] == "black" { return .SampleBlack }
+        if toks[2] == "white" { return .SampleWhite }
+    }
+    if head == "bad" && toks.len() >= 2u64 {
+        if toks[1] == "short" { return .BadShort }
+        if toks[1] == "stride" { return .BadStride }
+        if toks[1] == "huge" { return .BadHuge }
+    }
+    if head == "hold" { return .Hold }
+    if head == "release" { return .Release }
+    if head == "quit" { return .Quit }
+    return .Ignore
+}
+
+/// `rrggbbaa` as 0xRRGGBBAA; anything unparsable becomes opaque white.
+priv fn parse_rgba(s: str) -> u32 {
+    let v: Vec<u8> = Vec.new()
+    let n = v.push_hex_decoded(s) catch { std.Malformed { .. } => 0u64 }
+    if n != 4u64 { return 0xFFFFFFFFu32 }
+    let r = v.byte(0u64).to_u32()
+    let g = v.byte(1u64).to_u32()
+    let b = v.byte(2u64).to_u32()
+    let a = v.byte(3u64).to_u32()
+    return (r << 24) | (g << 16) | (b << 8) | a
+}
+
+priv fn reason_str(r: RejectReason) -> str {
+    match r {
+        .None => "none"
+        .Empty => "empty"
+        .TooLarge => "too_large"
+        .BadStride => "bad_stride"
+        .ShortBuffer => "short_buffer"
+        .NotOpaque => "not_opaque"
+        .UploadFailed => "upload_failed"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Events
+
+
+
+
+priv fn dev(v: f32, scale: f32) -> i64 {
+    (v * scale + 0.5).to_i64()
+}
+
+
+/// The image area's device rectangle as reported in every event.
+priv fn rect_json(s: ProbeState, w: ui.Scene<FpMsg>, page_id: ui.Id) -> str {
+    let r = w.rect_of(page_id) ?? ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+    return "[${dev(r.x, s.scale)},${dev(r.y, s.scale)},${dev(r.w, s.scale)},${dev(r.h, s.scale)}]"
+}
+
+priv fn counters_json(p: Presenter) -> str {
+    return "{\"copies\":${p.copies},\"live_bytes\":${p.live_bytes},\"peak_bytes\":${p.peak_bytes},\"allocations\":${p.allocations},\"reuses\":${p.reuses},\"buffers\":${p.pool.len()}}"
+}
+
+/// [frame_id, fnv1a64] of every buffer the consumer still holds.
+priv fn held_json(p: Presenter) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("[")
+    let first = true
+    for i in 0..p.pool.len() {
+        if p.pool[i].state is PoolState.InUse {
+            if !first { out.push_str(",") }
+            first = false
+            out.push_str("[${p.pool[i].frame_id},${fnv1a64(p.pool[i].bytes.view_of())}]")
+        }
+    }
+    out.push_str("]")
+    return out.into_str_lossy()
+}
+
+priv fn current_frame_json(p: Presenter) -> str {
+    if p.current_idx == POOL_NONE { return "\"frame_id\":0,\"frame_sha\":0" }
+    let id = p.pool[p.current_idx].frame_id
+    let sha = fnv1a64(p.pool[p.current_idx].bytes.view_of())
+    return "\"frame_id\":$id,\"frame_sha\":$sha"
+}
+
+priv struct FpEvent {
+    pub event: str
+    pub action: str
+    pub reason: str
+    pub rect: str
+    pub frame: str
+    pub counters: str
+    pub held: str
+    pub scale_milli: u64
+    pub upload_us: u64
+    pub resize_us: u64
+    pub t_ms: u64
+}
+
+/// False when stdout did not take the event line; the caller then fails.
+priv fn emit_event(e: FpEvent) -> bool needs { std.sys.Stdio } {
+    return emit_line("{\"event\":\"${e.event}\",\"action\":\"${e.action}\",\"reason\":\"${e.reason}\",\"t_ms\":${e.t_ms},\"rect\":${e.rect},\"scale_milli\":${e.scale_milli},${e.frame},\"upload_us\":${e.upload_us},\"resize_us\":${e.resize_us},\"counters\":${e.counters},\"held\":${e.held}}")
+}
+
+// ---------------------------------------------------------------------------
+// Run loop
+
+priv fn parse_args() -> (u64, u64, u64) needs { std.sys.Env } {
+    let args = std.os.args()
+    let w: u64 = PROBE_W_PT.to_u64()
+    let h: u64 = PROBE_H_PT.to_u64()
+    let ui_scale_milli: u64 = 0u64
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--width" && i + 1u64 < args.len() {
+            w = std.num.parse_u64(args[i + 1u64]) ?? PROBE_W_PT.to_u64()
+            i += 2u64
+        } else if a == "--height" && i + 1u64 < args.len() {
+            h = std.num.parse_u64(args[i + 1u64]) ?? PROBE_H_PT.to_u64()
+            i += 2u64
+        } else if a == "--ui-scale" && i + 1u64 < args.len() {
+            ui_scale_milli = std.num.parse_u64(args[i + 1u64]) ?? 0u64
+            i += 2u64
+        } else {
+            i += 1u64
+        }
+    }
+    return (w, h, ui_scale_milli)
+}
+
+/// The image area in points, floored so pt * scale stays fp_on whole device
+/// pixels at scale 1 and 2.
+priv fn page_pt(vw_pt: f32, vh_pt: f32, titlebar_pt: f32) -> (f32, f32) {
+    let w_pt = if vw_pt - PAD_PT * 2.0 > 1.0 { (vw_pt - PAD_PT * 2.0).to_u64().to_f32() } else { 1.0 }
+    let reserved = PAD_PT * 2.0 + titlebar_pt + FIELD_H_PT + GAP_PT
+    let h_pt = if vh_pt - reserved > 1.0 { (vh_pt - reserved).to_u64().to_f32() } else { 1.0 }
+    return (w_pt, h_pt)
+}
+
+priv fn page_px(page_w_pt: f32, page_h_pt: f32, scale: f32) -> (u64, u64) {
+    let w = dev(page_w_pt, scale).to_u64()
+    let h = dev(page_h_pt, scale).to_u64()
+    return (if w < MIN_PAGE_PX { MIN_PAGE_PX } else { w }, if h < MIN_PAGE_PX { MIN_PAGE_PX } else { h })
+}
+
+/// Builds the frame for the current content and hands it to the presenter.
+/// Returns the upload time in microseconds.
+priv fn present_content(mut p: Presenter, mut sh: ui.Window, s: ProbeState, w: u64, h: u64) -> u64 needs { ui.WindowHost, std.sys.Stdio } fails { engine.FrameError } {
+    let f = make_frame(s, w, h)?
+    let t0 = std.perf.now_ns()
+    let r = Presenter.present(mut p, mut sh, f)
+    let t1 = std.perf.now_ns()
+    if r is PresentResult.Rejected {
+        std.sys.Stdio.eprintln("desktop: frame_rejected:${reason_str(p.reason)}")
+    }
+    return (t1 - t0) / 1000u64
+}
+
+/// Presents a deliberately broken frame; always reports the rejection.
+priv fn present_bad(mut p: Presenter, mut sh: ui.Window, kind: BadKind) -> u64 needs { ui.WindowHost, std.sys.Stdio } {
+    let f = bad_frame(kind)
+    let t0 = std.perf.now_ns()
+    let r = Presenter.present(mut p, mut sh, f)
+    let t1 = std.perf.now_ns()
+    if r is PresentResult.Rejected {
+        std.sys.Stdio.eprintln("desktop: frame_rejected:${reason_str(p.reason)}")
+    }
+    return (t1 - t0) / 1000u64
+}
+
+pub fn run_frame_probe() -> u8 needs { ui.WindowHost, std.sys.Stdio, std.sys.Env, std.sys.Process } fails { engine.FrameError } {
+    let (init_w, init_h, ui_scale_arg) = parse_args()
+    let output_ok = true
+    // A display or reader that goes away during a write must end in an error, not in a silent kill.
+    std.sys.Process.ignore_sigpipe()
+    let start_ns = std.perf.now_ns()
+
+    let sh = ui.Window.open(init_w.to_f32(), init_h.to_f32(), "Blood Browser", .Dark, ui.SurfaceMode.Standard {})
+    if !sh.is_open() {
+        std.sys.Stdio.eprintln("desktop: window_unavailable")
+        return 2u8
+    }
+    if ui_scale_arg > 0u64 {
+        let _ = sh.set_ui_scale(ui_scale_arg)
+    }
+    let (_, _, scale) = effective_display_scale(sh)
+    // On macOS the backing size is available immediately; Linux wgpu windows
+    // report nothing here, so vw_pt/vh_pt come from the native resize events.
+    let px = sh.pixel_size()
+    let vw_pt = px.w.to_f32() / scale
+    let vh_pt = px.h.to_f32() / scale
+
+    let titlebar_pt = sh.titlebar_insets().top
+    let (page_w_pt, page_h_pt) = page_pt(
+        if vw_pt > 0.0 { vw_pt } else { init_w.to_f32() },
+        if vh_pt > 0.0 { vh_pt } else { init_h.to_f32() },
+        titlebar_pt,
+    )
+    let s = ProbeState {
+        titlebar_pt: titlebar_pt
+        page_w_pt: page_w_pt
+        page_h_pt: page_h_pt
+        scale: scale
+    }
+    let p = Presenter.new()
+    let w = ui.Scene.open<FpMsg>(64u64, init_w.to_f32(), init_h.to_f32())
+    let text_sys = ui.OutlineText { advance: 8.5 }
+    let field_id = ui.key("root").child("url")
+    let page_id = ui.key("root").child("page")
+
+    // The initial content frame goes through the presenter before the first
+    // UI step, so the very first fp_draw already shows it.
+    let (pw, ph) = page_px(s.page_w_pt, s.page_h_pt, s.scale)
+    present_content(mut p, mut sh, s, pw, ph) catch {
+        engine.FrameError.Empty | engine.FrameError.TooLarge
+        | engine.FrameError.BadStride | engine.FrameError.ShortBuffer => {
+            std.sys.Stdio.eprintln("desktop: frame_probe_internal_error")
+            0u64
+        }
+    }
+    s.img = p.img
+    let kind0 = w.step_with(s, mut sh, text_sys, fp_draw)
+    if !(kind0 is ui.engine.FrameKind.Idle) {
+        let _ = sh.present(mut w, kind0, w.wants_frame())
+    }
+    w.input_with(mut s, ui.Input.Focus { id: field_id }, fp_draw, fp_on)
+    let kind1 = w.step_with(s, mut sh, text_sys, fp_draw)
+    if !(kind1 is ui.engine.FrameKind.Idle) {
+        let _ = sh.present(mut w, kind1, w.wants_frame())
+    }
+
+    let cap_ui_scale = if sh.has_cap(ui.CAP_UI_SCALE) { "true" } else { "false" }
+    output_ok = output_ok && emit_event(FpEvent {
+        event: "open"
+        action: "open"
+        reason: ""
+        rect: rect_json(s, w, page_id)
+        frame: current_frame_json(p)
+        counters: counters_json(p)
+        held: held_json(p)
+        scale_milli: to_milli(s.scale)
+        upload_us: 0u64
+        resize_us: 0u64
+        t_ms: elapsed_ms(std.perf.now_ns(), start_ns)
+    })
+    std.sys.Stdio.eprintln("desktop: frame_probe_open cap_ui_scale=$cap_ui_scale")
+
+    let reader = std.io.StdinLineReader.new(std.io.Options { max_line_bytes: 4096u64, buffer_bytes: 0u64 })
+    let ev: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(
+        16u64,
+        ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 },
+    )
+    let vw_pt = vw_pt
+    let vh_pt = vh_pt
+    let resize_us = 0u64
+    let running = true
+    while running {
+        let line_opt = reader.next_line() catch {
+            std.sys.IoError { .. } => { std.sys.Stdio.eprintln("desktop: stdin_read_failed"); .None }
+            std.Malformed { .. } => { std.sys.Stdio.eprintln("desktop: stdin_not_utf8"); .None }
+            std.io.TooLong { .. } => { std.sys.Stdio.eprintln("desktop: stdin_line_too_long"); .None }
+        }
+        let line = match line_opt {
+            .Some(l) => l
+            .None => break
+        }
+        let cmd = parse_command(line)
+        if cmd is Command.Quit {
+            break
+        }
+        if cmd is Command.Ignore {
+            continue
+        }
+
+        // Drain what piled up while blocked fp_on stdin, resizes first.
+        let n = {
+            let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev, 0u64, 16u64)
+            sh.poll_window(0u64, mut into, mut w, text_sys)
+        }
+        for i in 0..n {
+            let cur = ev.get(i)
+            if cur.kind == ui.engine.EV_QUIT {
+                running = false
+            }
+            if cur.kind == ui.engine.EV_RESIZE {
+                let rw = cur.a.to_f32() / 16.0
+                let rh = cur.b.to_f32() / 16.0
+                if rw > 0.0 && rh > 0.0 && (rw != vw_pt || rh != vh_pt) {
+                    vw_pt = rw
+                    vh_pt = rh
+                    let (_, _, s2) = effective_display_scale(sh)
+                    s.scale = s2
+                    let (w_pt, h_pt) = page_pt(vw_pt, vh_pt, s.titlebar_pt)
+                    s.page_w_pt = w_pt
+                    s.page_h_pt = h_pt
+                    let (npw, nph) = page_px(w_pt, h_pt, s.scale)
+                    let t0 = std.perf.now_ns()
+                    present_content(mut p, mut sh, s, npw, nph) catch {
+                        engine.FrameError.Empty | engine.FrameError.TooLarge
+                        | engine.FrameError.BadStride | engine.FrameError.ShortBuffer => 0u64
+                    }
+                    s.img = p.img
+                    // Mutating the state outside on() needs an invalidate, or
+                    // the scene re-presents the old layout and rect_of lags.
+                    w.invalidate()
+                    let kind = w.step_with(s, mut sh, text_sys, fp_draw)
+                    if !(kind is ui.engine.FrameKind.Idle) {
+                        let _ = sh.present(mut w, kind, w.wants_frame())
+                    }
+                    let t1 = std.perf.now_ns()
+                    resize_us = (t1 - t0) / 1000u64
+                }
+            }
+            let alive = sh.route_event_with(cur, mut w, mut s, fp_draw, fp_on)
+            if !alive {
+                running = false
+            }
+        }
+        if !running { break }
+
+        let action = ""
+        let event = ""
+        let reason = ""
+        let upload_us = 0u64
+        match cmd {
+            .Pixel { x: px_x, y: px_y, color: px_color } => {
+                s.content = .Pattern
+                s.overrides.push(Override { x: px_x.to_u32(), y: px_y.to_u32(), color: px_color })
+                let (cpw, cph) = page_px(s.page_w_pt, s.page_h_pt, s.scale)
+                upload_us = present_content(mut p, mut sh, s, cpw, cph)?
+                action = "pixel"
+                event = "present"
+            }
+            .SampleBlack => {
+                s.content = .AlphaBlack
+                let (cpw, cph) = page_px(s.page_w_pt, s.page_h_pt, s.scale)
+                upload_us = present_content(mut p, mut sh, s, cpw, cph)?
+                action = "sample"
+                event = "present"
+            }
+            .SampleWhite => {
+                s.content = .AlphaWhite
+                let (cpw, cph) = page_px(s.page_w_pt, s.page_h_pt, s.scale)
+                upload_us = present_content(mut p, mut sh, s, cpw, cph)?
+                action = "sample"
+                event = "present"
+            }
+            .BadShort => {
+                upload_us = present_bad(mut p, mut sh, .Short)
+                action = "bad"
+                event = if p.reason is RejectReason.None { "present" } else { "rejected" }
+                reason = reason_str(p.reason)
+            }
+            .BadStride => {
+                upload_us = present_bad(mut p, mut sh, .Stride)
+                action = "bad"
+                event = if p.reason is RejectReason.None { "present" } else { "rejected" }
+                reason = reason_str(p.reason)
+            }
+            .BadHuge => {
+                upload_us = present_bad(mut p, mut sh, .Huge)
+                action = "bad"
+                event = if p.reason is RejectReason.None { "present" } else { "rejected" }
+                reason = reason_str(p.reason)
+            }
+            .Hold => {
+                let _ = Presenter.hold(mut p)
+                action = "hold"
+                event = "held"
+            }
+            .Release => {
+                let _ = Presenter.release_held(mut p)
+                action = "release"
+                event = "released"
+            }
+            .Quit => {}
+            .Ignore => {}
+        }
+        // replace_image hands back a fresh slot id, so bind it and redraw
+        // before the event reports the frame as shown.
+        if event == "present" {
+            s.img = p.img
+            w.invalidate()
+            let kind = w.step_with(s, mut sh, text_sys, fp_draw)
+            if !(kind is ui.engine.FrameKind.Idle) {
+                let _ = sh.present(mut w, kind, w.wants_frame())
+            }
+        }
+        output_ok = output_ok && emit_event(FpEvent {
+            event: event
+            action: action
+            reason: reason
+            rect: rect_json(s, w, page_id)
+            frame: current_frame_json(p)
+            counters: counters_json(p)
+            held: held_json(p)
+            scale_milli: to_milli(s.scale)
+            upload_us: upload_us
+            resize_us: resize_us
+            t_ms: elapsed_ms(std.perf.now_ns(), start_ns)
+        })
+    }
+
+    sh.close()
+    output_ok = output_ok && emit_event(FpEvent {
+        event: "close"
+        action: "quit"
+        reason: ""
+        rect: "[0,0,0,0]"
+        frame: current_frame_json(p)
+        counters: counters_json(p)
+        held: held_json(p)
+        scale_milli: to_milli(s.scale)
+        upload_us: 0u64
+        resize_us: 0u64
+        t_ms: elapsed_ms(std.perf.now_ns(), start_ns)
+    })
+    if output_ok { 0u8 } else { 1u8 }
+}

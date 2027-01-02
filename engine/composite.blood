@@ -1,0 +1,35 @@
+/// Source-over compositing of straight-alpha sRGB frames (E00-S4, E00-REQ-09).
+///
+/// The GPU blends in linear space, so alpha is resolved here, on the CPU: per
+/// channel `out = (s*a + b*(255-a) + 127) / 255` with integer division, and the
+/// result is opaque (alpha 255). The independent reference lives in
+/// `tests/fixtures/pattern/composite.json`, hand written, never generated from
+/// this code.
+namespace engine
+
+/// Composites `f` over the opaque `background` (0xRRGGBBAA). The result is
+/// tightly packed (stride `width * 4`) and keeps `f`'s dimensions.
+pub fn composite(f: Frame, background: u32) -> Frame fails { FrameError } {
+    let br = (background >> 24) & 0xFFu32
+    let bg = (background >> 16) & 0xFFu32
+    let bb = (background >> 8) & 0xFFu32
+    let pixels: Vec<u8> = Vec.with_capacity<u8>(f.width.to_u64() * f.height.to_u64() * 4)
+    for y in 0..f.height.to_u64() {
+        let row = y * f.stride
+        for x in 0..f.width.to_u64() {
+            let o = row + x * 4
+            let a = f.pixels[o + 3]
+            pixels.push(composite_channel(f.pixels[o], br, a))
+            pixels.push(composite_channel(f.pixels[o + 1], bg, a))
+            pixels.push(composite_channel(f.pixels[o + 2], bb, a))
+            pixels.push(255)
+        }
+    }
+    Frame.new(f.width, f.height, f.width.to_u64() * 4, move pixels)?
+}
+
+/// `(s*a + b*(255-a) + 127) / 255`, rounding half up, in sRGB bytes.
+priv fn composite_channel(s: u8, b: u32, a: u8) -> u8 {
+    let sum = s.to_u32() * a.to_u32() + b * (255u32 - a.to_u32()) + 127u32
+    (sum / 255u32).to_u8()
+}

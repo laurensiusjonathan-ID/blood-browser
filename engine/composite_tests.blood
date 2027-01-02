@@ -1,0 +1,66 @@
+/// Tests for engine.composite (E00-S4). Expected colors are written by hand
+/// from the arithmetic in tests/fixtures/pattern/composite.json.
+namespace engine
+
+test "composite over black matches the hand worked arithmetic" {
+    let f = composite(alpha_sample(), 0x000000FFu32)?
+    assert f.width == 2
+    assert f.height == 2
+    assert f.stride == 8
+    assert Frame.pixel(f, 0, 0) == 0x000000FFu32
+    assert Frame.pixel(f, 1, 0) == 0x000100FFu32
+    assert Frame.pixel(f, 0, 1) == 0x000080FFu32
+    assert Frame.pixel(f, 1, 1) == 0xFFFFFFFFu32
+}
+
+test "composite over white rounds half up per channel" {
+    let f = composite(alpha_sample(), 0xFFFFFFFFu32)?
+    assert f.stride == 8
+    assert Frame.pixel(f, 0, 0) == 0xFFFFFFFFu32
+    assert Frame.pixel(f, 1, 0) == 0xFEFFFEFFu32
+    assert Frame.pixel(f, 0, 1) == 0x7F7FFFFFu32
+    assert Frame.pixel(f, 1, 1) == 0xFFFFFFFFu32
+}
+
+test "composite output is opaque everywhere" {
+    let f = composite(alpha_sample(), 0x000000FFu32)?
+    for y in 0..f.height.to_u64() {
+        for x in 0..f.width.to_u64() {
+            assert Frame.pixel(f, x.to_u32(), y.to_u32()) & 0xFFu32 == 0xFFu32
+        }
+    }
+}
+
+test "composite of an opaque frame keeps its colors" {
+    let p = pattern()?
+    let f = composite(p, 0x000000FFu32)?
+    assert Frame.pixel(f, 0, 0) == 0xFF0000FFu32
+    assert Frame.pixel(f, 1, 0) == 0x00FF00FFu32
+    assert Frame.pixel(f, 0, 1) == 0x0000FFFFu32
+    assert Frame.pixel(f, 1, 1) == 0xFFFFFFFFu32
+    let w = composite(p, 0xFFFFFFFFu32)?
+    assert Frame.pixel(w, 0, 0) == 0xFF0000FFu32
+    assert Frame.pixel(w, 1, 1) == 0xFFFFFFFFu32
+}
+
+test "composite reads a padded stride and writes a tight one" {
+    // Row: red opaque, green opaque, then four padding bytes nothing may read.
+    let pixels: Vec<u8> = Vec.new()
+    pixels.push(255)
+    pixels.push(0)
+    pixels.push(0)
+    pixels.push(255)
+    pixels.push(0)
+    pixels.push(255)
+    pixels.push(0)
+    pixels.push(255)
+    pixels.push(170)
+    pixels.push(187)
+    pixels.push(204)
+    pixels.push(221)
+    let f = composite(Frame.new(2, 1, 12, move pixels)?, 0x000000FFu32)?
+    assert f.stride == 8
+    assert f.pixels.len() == 8
+    assert Frame.pixel(f, 0, 0) == 0xFF0000FFu32
+    assert Frame.pixel(f, 1, 0) == 0x00FF00FFu32
+}
