@@ -218,6 +218,12 @@ def expected_cases(reference, files, linux=True):
         "cancel_render": case(
             r17, ["controller:render:cancelled", ping_ok], ["", hello], discarded=1
         ),
+        "cancel_full": case(
+            r17, ["controller:ping:cancelled"] * 8 + [ping_ok], [""] * 8 + [hello], discarded=8
+        ),
+        "cancel_busy": case(
+            r17, ["controller:ping:busy"], [""] * 9, exit="", bound_ms=1500
+        ),
         "request_state": case(
             r17,
             ["controller:ping:busy", ping_ok, "controller:ready:limit", ping_ok],
