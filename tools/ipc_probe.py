@@ -9,7 +9,7 @@ harness can look at the processes itself: environment, descriptors, parentage,
 survivors. The expected decisions, and the renderer's bytes and pixels, are
 written here without using any Blood code.
 
-Synthetic data only. Nothing here shows isolation: there is no sandbox before S7.
+Synthetic data only. See sandbox_probe.py for the independent isolation checks.
 
 Exit codes: 0 every case passed or is marked untested, 1 otherwise.
 """
@@ -206,7 +206,7 @@ def build(compiler):
     return binaries
 
 
-def inspect_child(pid, controller, allowlist, marker, mac_env_visible):
+def inspect_child(pid, controller, allowlist, marker, mac_env_visible, escaped=False):
     """Independent view of a live child: parentage, descriptors, environment."""
     problems, untested = [], []
     row = next((r for r in process_table() if r[0] == pid), None)
@@ -214,8 +214,8 @@ def inspect_child(pid, controller, allowlist, marker, mac_env_visible):
         return [f"child {pid} is not running"], untested
     if row[1] != controller:
         problems.append("the child is not the controller's child")
-    if row[2] != pid:
-        problems.append("the child does not lead its own process group")
+    if row[2] != (controller if escaped else pid):
+        problems.append("the child is in the wrong process group")
     held = descriptors(pid)
     if held != [0, 1, 2]:
         problems.append(f"the child holds descriptors {held}")
@@ -277,7 +277,8 @@ def run_cases(binaries, data_dir, expected, marker, extra_fd, stderr):
                 if line["event"] == "child":
                     children.add(line["pid"])
                     found, skipped = inspect_child(
-                        line["pid"], pid, want.get("env", []), marker, mac_env_visible
+                        line["pid"], pid, want.get("env", []), marker, mac_env_visible,
+                        name in ("escape_hang", "escape_close", "stopped_hang"),
                     )
                     problems += found
                     untested += skipped
@@ -374,6 +375,18 @@ def untested_case(ident, requirement, reason):
 def orphan(binaries, data_dir, program, mode, hold_stdin, stderr):
     """SIGKILL the controller and report whether its child outlived it."""
     argv = [binaries["probe"], "hold", binaries[program], data_dir] + ([mode] if mode else [])
+    if mode == "plain":
+        # Standalone negative control. Channel.open now refuses an unprotected
+        # child, so orphan a pipe reader with a disposable Python parent.
+        argv = [sys.executable, "-c", """
+import json, subprocess, sys
+child = subprocess.Popen(["/bin/cat"], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+child.stdin.write(b"hello")
+child.stdin.flush()
+print(json.dumps(dict(event="child", case="control", pid=child.pid,
+                      replies=[child.stdout.read(5).hex()])), flush=True)
+sys.stdin.readline()
+"""]
     probe = Probe(argv, common.child_env(), (), stderr)
     writer = None
     child = None
@@ -460,7 +473,6 @@ def renderer_cases(renderer, reference, marker, extra_fd):
     The controller is not involved, so the renderer's own startup hygiene and
     its codec are checked on their own.
     """
-    ready = message(KIND_READY, 0, 0, 0, 0)
     ids = (0x1122334455667788, 42, 9)
     cases = []
 
@@ -486,7 +498,11 @@ def renderer_cases(renderer, reference, marker, extra_fd):
 
     process = start(os.getpid())
     problems = []
-    if read_exact(process.stdout, HEADER.size) != ready:
+    ready = read_exact(process.stdout, HEADER.size + 12)
+    os_id, layers, abi = struct.unpack(">III", ready[HEADER.size:])
+    linux = common.os_key() == "linux"
+    expected = struct.pack(">III", 1, 31, max(1, abi)) if linux else struct.pack(">III", 2, 41, 0)
+    if ready != message(KIND_READY, 0, 0, 0, 0, expected):
         problems.append("the Ready message differs from the layout")
     held = descriptors(process.pid)
     if held != [0, 1, 2]:
@@ -517,7 +533,7 @@ def renderer_cases(renderer, reference, marker, extra_fd):
         observed = "denied" if status != 0 else "allowed"
         cases.append(check_case(ident, "E00-REQ-15", "denied", observed, problems))
 
-    harden, protocol = b"BBR-HARDEN", b"BBR-PROTOCOL"
+    harden, protocol = b"renderer: confine_failed:parent", b"BBR-PROTOCOL"
     refused("renderer_wrong_parent", os.getpid() + 1, b"", 3, harden)
     refused("renderer_bad_magic", os.getpid(), message(1, 1, *ids, magic=b"XXXX"), 4, protocol)
     refused("renderer_oversized", os.getpid(), message(1, 1, *ids, length=65537), 4, protocol)
@@ -592,7 +608,7 @@ def run_check(out_path):
         for problem in entry.get("problems", []):
             print(f"ipc: {entry['id']}: {problem}", file=sys.stderr)
     outcome = "failed" if failed else "passed"
-    common.write_report(out_path, "ipc", outcome, cases, sandbox="none (S7): synthetic data only")
+    common.write_report(out_path, "ipc", outcome, cases, sandbox="required (S7): synthetic data only")
     counts = {k: sum(c["outcome"] == k for c in cases) for k in ("passed", "failed", "untested")}
     print(f"ipc: {counts['passed']} passed, {counts['failed']} failed, {counts['untested']} untested")
     return 1 if failed else 0
