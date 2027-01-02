@@ -344,8 +344,33 @@ def make_all_reports(os_name="linux", revision=REV_A, *, smoke_baseline=False, m
             },
             "outcome": "passed",
         },
-        {"id": "window_reopen", "requirement": "E00-REQ-05, E00-REQ-06", "expected": "ok", "observed": {"redrawn": True}, "outcome": "passed"},
-        {"id": "typed_characters_differ", "requirement": "E00-REQ-05", "expected": "differ", "observed": {"differ": True}, "outcome": "passed"},
+        {
+            "id": "window_reopen",
+            "requirement": "E00-REQ-05, E00-REQ-06",
+            "expected": "ok",
+            "observed": {
+                "field_changed_pixels": 225,
+                "field_changed_column_band_px": 14,
+                "typed_ink_columns": 14,
+                "resized_ink_columns": 14,
+                "redrawn": True,
+                "negative_control": {"caret_only": True},
+            },
+            "outcome": "passed",
+        },
+        {
+            "id": "typed_characters_differ",
+            "requirement": "E00-REQ-05",
+            "expected": "differ",
+            "observed": {
+                "different": True,
+                "open_width": 6,
+                "open_height": 7,
+                "reopen_width": 12,
+                "reopen_height": 9,
+            },
+            "outcome": "passed",
+        },
     ]
     if os_name == "macos" and macos_window_limit:
         window_cases.append({

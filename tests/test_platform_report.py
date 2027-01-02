@@ -590,7 +590,7 @@ class PlatformReportTests(unittest.TestCase):
         md_ev = rs.render_markdown_summary(comb_ev, pr.MANDATORY_CHECKS)
         self.assertIn("internal error: ValueError", md_ev)
 
-        # 5. Non-passed (untested) reports with malformed nested types -> evidence unavailable with error, summary renders
+        # 5. Untested reports with malformed nested types -> turn failed, evidence unavailable with error, summary renders
         r_nonpass = make_all_reports("linux", REV_A)
         r_nonpass["png"]["cases"][0]["outcome"] = "untested"
         r_nonpass["png"]["outcome"] = "untested"
@@ -601,11 +601,13 @@ class PlatformReportTests(unittest.TestCase):
         d_np = self.tmp / "nonpass_bad"
         write_report_dir(d_np, r_nonpass)
         rep_np = pr.build_platform_report("linux", REV_A, d_np)
-        self.assertEqual(rep_np["outcome"], "untested")
-        self.assertEqual(rep_np["checks"]["png"]["outcome"], "untested")
+        self.assertEqual(rep_np["outcome"], "failed")
+        self.assertEqual(rep_np["checks"]["png"]["outcome"], "failed")
+        self.assertEqual(rep_np["checks"]["png"]["reason"], "internal error: TypeError")
         self.assertFalse(rep_np["evidence"]["pixel_comparisons"]["png"]["available"])
         self.assertEqual(rep_np["evidence"]["pixel_comparisons"]["png"]["error"], "TypeError")
-        self.assertEqual(rep_np["checks"]["frame"]["outcome"], "untested")
+        self.assertEqual(rep_np["checks"]["frame"]["outcome"], "failed")
+        self.assertEqual(rep_np["checks"]["frame"]["reason"], "internal error: TypeError")
         self.assertFalse(rep_np["evidence"]["pixel_comparisons"]["native_window"]["available"])
         self.assertEqual(rep_np["evidence"]["pixel_comparisons"]["native_window"]["error"], "TypeError")
         p_np = self.tmp / "np_l.json"
@@ -613,6 +615,58 @@ class PlatformReportTests(unittest.TestCase):
         comb_np = pr.combine_platform_reports(REV_A, linux_path=p_np, platform_jobs_result="success")
         md_np = rs.render_markdown_summary(comb_np, pr.MANDATORY_CHECKS)
         self.assertIn("| linux | n/a | n/a |", md_np)
+
+        # 6. Already-failed report with broken evidence keeps its original failure reason
+        r_failed = make_all_reports("linux", REV_A)
+        r_failed["png"]["cases"][0]["outcome"] = "failed"
+        r_failed["png"]["cases"][0]["observed"] = {"error": "original probe failure"}
+        r_failed["png"]["outcome"] = "failed"
+        r_failed["png"]["configurations"] = []
+        d_f = self.tmp / "failed_broken_ev"
+        write_report_dir(d_f, r_failed)
+        rep_f = pr.build_platform_report("linux", REV_A, d_f)
+        self.assertEqual(rep_f["checks"]["png"]["outcome"], "failed")
+        self.assertIn("original probe failure", rep_f["checks"]["png"]["reason"])
+        self.assertFalse(rep_f["evidence"]["pixel_comparisons"]["png"]["available"])
+        self.assertEqual(rep_f["evidence"]["pixel_comparisons"]["png"]["error"], "TypeError")
+
+    def test_broken_window_evidence_fails_untested_macos_and_requires_real_fields(self):
+        import release_gate as rg
+        issues = self.tmp / "b_issues.json"
+        issues.write_text("[]\n", encoding="utf-8")
+        ldir = self.tmp / "b_linux"
+        write_report_dir(ldir, make_all_reports("linux", REV_A, smoke_baseline=True))
+        lrep = pr.build_platform_report("linux", REV_A, ldir)
+        lp = self.tmp / "b_linux.json"
+        lp.write_text(json.dumps(lrep))
+
+        cases = (
+            ("bad_type", lambda w: w["cases"][0].__setitem__("observed", 5), "TypeError"),
+            ("empty_open", lambda w: w["cases"][0].__setitem__("observed", {}), "ValueError"),
+            ("empty_reopen", lambda w: w["cases"][1].__setitem__("observed", {}), "ValueError"),
+            ("empty_diff", lambda w: w["cases"][2].__setitem__("observed", {}), "ValueError"),
+            ("false_diff", lambda w: w["cases"][2]["observed"].__setitem__("different", False), "ValueError"),
+        )
+        for label, mutate, want_err in cases:
+            m_reports = make_all_reports("macos", REV_A, smoke_baseline=True, macos_window_limit=True)
+            mutate(m_reports["window"])
+            mdir = self.tmp / f"b_mac_{label}"
+            write_report_dir(mdir, m_reports)
+            mrep = pr.build_platform_report("macos", REV_A, mdir)
+            self.assertEqual(mrep["outcome"], "failed", f"{label} should fail platform")
+            self.assertEqual(mrep["checks"]["window"]["outcome"], "failed", f"{label} should fail window")
+            self.assertEqual(mrep["checks"]["window"]["reason"], f"internal error: {want_err}")
+            self.assertFalse(mrep["evidence"]["pixel_comparisons"]["window_probe"]["available"])
+            self.assertEqual(mrep["evidence"]["pixel_comparisons"]["window_probe"]["error"], want_err)
+
+            mp = self.tmp / f"b_mac_{label}.json"
+            cp = self.tmp / f"b_comb_{label}.json"
+            mp.write_text(json.dumps(mrep))
+            comb = pr.combine_platform_reports(REV_A, lp, mp, platform_jobs_result="success")
+            cp.write_text(json.dumps(comb))
+            verdict = rg.evaluate(cp, REV_A, issues, allow_smoke_baseline=True, platform_jobs_result="success")
+            self.assertTrue(verdict["unexpected_reasons"], f"{label} should turn ci-verdict red")
+            self.assertTrue(any(r["kind"] == "check_failed" and r.get("check") == "window" for r in verdict["unexpected_reasons"]))
 
     def test_markdown_summary_escapes_links_and_remote_images(self):
         import report_summary as rs

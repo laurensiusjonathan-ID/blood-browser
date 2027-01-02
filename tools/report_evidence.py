@@ -27,6 +27,10 @@ def _is_nonneg_int(value):
     return type(value) is int and value >= 0
 
 
+def _is_pos_int(value):
+    return type(value) is int and value > 0
+
+
 def _is_nonneg_num(value):
     return type(value) in (int, float) and math.isfinite(value) and value >= 0
 
@@ -288,36 +292,70 @@ def _extract_window_evidence(report):
         return _unavailable_window()
     rows = []
     wanted = {"window_open", "window_reopen", "typed_characters_differ"}
+    open_int_keys = (
+        "field_changed_pixels",
+        "field_changed_column_band_px",
+        "typed_ink_columns",
+        "resized_ink_columns",
+    )
+    diff_int_keys = ("open_width", "open_height", "reopen_width", "reopen_height")
     for c in report.get("cases") or []:
         if not isinstance(c, dict):
             raise TypeError("window case must be an object")
         cid = c.get("id")
         if cid not in wanted:
             continue
-        obs = c.get("observed")
-        if obs is None:
+        passed = c.get("outcome") == "passed"
+        raw_obs = c.get("observed")
+        if passed:
+            if not isinstance(raw_obs, dict):
+                raise TypeError(f"{cid}: observed must be an object")
+            obs = raw_obs
+        elif raw_obs is None or isinstance(raw_obs, str):
             obs = {}
-        elif not isinstance(obs, dict):
-            if isinstance(obs, str):
-                obs = {}
-            else:
-                raise TypeError("window observed must be an object or string")
-        neg = obs.get("negative_control")
-        if neg is None:
-            neg = {}
-        elif not isinstance(neg, dict):
-            raise TypeError("window negative_control must be an object")
-        rows.append({
-            "id": cid,
-            "requirement": c.get("requirement"),
-            "outcome": c.get("outcome"),
-            "field_changed_pixels": obs.get("field_changed_pixels"),
-            "field_changed_column_band_px": obs.get("field_changed_column_band_px"),
-            "typed_ink_columns": obs.get("typed_ink_columns"),
-            "resized_ink_columns": obs.get("resized_ink_columns"),
-            "redrawn": obs.get("redrawn"),
-            "negative_control_caret_only": neg.get("caret_only"),
-        })
+        elif isinstance(raw_obs, dict):
+            obs = raw_obs
+        else:
+            raise TypeError(f"{cid}: observed must be an object or string")
+
+        if cid in ("window_open", "window_reopen"):
+            neg = obs.get("negative_control")
+            if neg is None:
+                neg = {}
+            elif not isinstance(neg, dict):
+                raise TypeError(f"{cid}: negative_control must be an object")
+            if passed:
+                if (
+                    any(not _is_pos_int(obs.get(k)) for k in open_int_keys)
+                    or obs.get("redrawn") is not True
+                    or neg.get("caret_only") is not True
+                ):
+                    raise ValueError(f"{cid}: missing or invalid window evidence fields")
+            rows.append({
+                "id": cid,
+                "requirement": c.get("requirement"),
+                "outcome": c.get("outcome"),
+                "field_changed_pixels": obs.get("field_changed_pixels"),
+                "field_changed_column_band_px": obs.get("field_changed_column_band_px"),
+                "typed_ink_columns": obs.get("typed_ink_columns"),
+                "resized_ink_columns": obs.get("resized_ink_columns"),
+                "redrawn": obs.get("redrawn"),
+                "negative_control_caret_only": neg.get("caret_only"),
+            })
+        else:
+            if passed:
+                if obs.get("different") is not True or any(not _is_pos_int(obs.get(k)) for k in diff_int_keys):
+                    raise ValueError(f"{cid}: missing or invalid typed_characters_differ evidence fields")
+            rows.append({
+                "id": cid,
+                "requirement": c.get("requirement"),
+                "outcome": c.get("outcome"),
+                "different": obs.get("different"),
+                "open_width": obs.get("open_width"),
+                "open_height": obs.get("open_height"),
+                "reopen_width": obs.get("reopen_width"),
+                "reopen_height": obs.get("reopen_height"),
+            })
     return {"available": True, "source": "window.json", "outcome": report.get("outcome"), "cases": rows}
 
 
@@ -469,10 +507,12 @@ def extract_platform_evidence(checks, valid_reports, target_os):
         except Exception as exc:
             err_name = type(exc).__name__
             chk = checks.get(check_name)
-            if isinstance(chk, dict) and chk.get("outcome") == "passed":
+            if isinstance(chk, dict) and chk.get("outcome") != "failed":
                 msg = f"internal error: {err_name}"
                 chk["outcome"] = "failed"
                 chk["reason"] = msg
+                if "smoke_only" in chk:
+                    chk["smoke_only"] = False
                 chk["failed_cases"].append({
                     "id": f"{check_name}-internal-error",
                     "requirement": None,
