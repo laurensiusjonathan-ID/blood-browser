@@ -496,6 +496,112 @@ class PngAuditAvailabilityTests(unittest.TestCase):
             self.assertEqual(by_id["frame-hash-match"]["outcome"], "failed")
 
 
+class CpuSnapshotValidationTests(unittest.TestCase):
+    STAT_LINE = "100 (app) S 1 100 100 0 -1 0 0 0 0 0 50 25 10 5 20 0 1 0 0"
+
+    def test_snapshot_tree_cpu_empty_query_failure_unreadable_live_and_gone_process(self):
+        # Empty process list -> None on both OSes.
+        for os_key in ("linux", "macos"):
+            with mock.patch.object(bsys, "discover_run_pids", return_value=([], set())):
+                val, _ = bsys.snapshot_tree_cpu(100, None, os_key)
+                self.assertIsNone(val, f"{os_key} empty pid list must return None")
+
+        # macOS ps query failure or unparseable output -> None.
+        for ret in ((1, ""), (-1, ""), (0, "100 garbage\n")):
+            with mock.patch.object(bsys, "discover_run_pids", return_value=([100], set())), \
+                    mock.patch.object(bsys, "_run_text", return_value=ret):
+                val, _ = bsys.snapshot_tree_cpu(100, None, "macos")
+                self.assertIsNone(val, f"macos ps {ret!r} must return None")
+
+        # Live process unreadable -> None (Linux & macOS).
+        with mock.patch.object(bsys, "discover_run_pids", return_value=([100, 200], {200})), \
+                mock.patch.object(bsys, "_read_text", side_effect=lambda p: self.STAT_LINE if "/100/" in p else None), \
+                mock.patch.object(bsys, "_pid_alive", return_value=True):
+            val, _ = bsys.snapshot_tree_cpu(100, None, "linux")
+            self.assertIsNone(val)
+
+        with mock.patch.object(bsys, "discover_run_pids", return_value=([100, 200], {200})), \
+                mock.patch.object(bsys, "_run_text", return_value=(0, "100 0:01.00\n")), \
+                mock.patch.object(bsys, "_pid_alive", return_value=True):
+            val, _ = bsys.snapshot_tree_cpu(100, None, "macos")
+            self.assertIsNone(val)
+
+        # Process that has just ended and is gone -> NOT an error (Linux & macOS).
+        with mock.patch.object(bsys, "discover_run_pids", return_value=([100, 200], {200})), \
+                mock.patch.object(bsys, "_read_text", side_effect=lambda p: self.STAT_LINE if "/100/" in p else None), \
+                mock.patch.object(bsys, "_pid_alive", side_effect=lambda pid: pid == 100):
+            val, _ = bsys.snapshot_tree_cpu(100, None, "linux")
+            self.assertIsNotNone(val)
+            self.assertGreater(val, 0.0)
+
+        with mock.patch.object(bsys, "discover_run_pids", return_value=([100, 200], {200})), \
+                mock.patch.object(bsys, "_run_text", return_value=(0, "100 0:01.50\n")), \
+                mock.patch.object(bsys, "_pid_alive", side_effect=lambda pid: pid == 100):
+            val, _ = bsys.snapshot_tree_cpu(100, None, "macos")
+            self.assertAlmostEqual(val, 1.5)
+
+    def test_memory_run_marks_missing_or_negative_cpu_delta_invalid(self):
+        for label, seq in (
+            ("cpu0_none", [(None, "m"), (0.5, "m")]),
+            ("cpu1_none", [(0.5, "m"), (None, "m")]),
+            ("negative_delta", [(1.5, "m"), (0.0, "m")]),
+        ):
+            with self.subTest(case=label):
+                it = iter(seq)
+                with mock.patch.object(bsys, "snapshot_tree_cpu", side_effect=lambda *a, **k: next(it)):
+                    # Reuse _mock_desktop_run but keep our snapshot_tree_cpu mock active by patching inside.
+                    ready = {
+                        "event": "ready", "t_ms": 1, "ready_us": 1000, "sandbox_us": 10, "window_us": 900,
+                        "render_us": 40, "present_us": 45, "w": 480, "h": 360, "width": W, "height": H,
+                        "rect": [16, 60, 448, 284], "field_pt": [16, 16, 448, 32], "scale_milli": 1000,
+                        "titlebar_milli": 0, "focused": True, "frame_sha": EXPECTED_SHA,
+                        "sandbox": "verified", "sandbox_os": 1, "sandbox_layers": 31, "sandbox_abi": 4,
+                        "renderer_pid": 4321,
+                    }
+
+                    class FakeApp:
+                        def __init__(self, argv, env):
+                            self.proc = SimpleNamespace(pid=999_999, poll=lambda: None)
+                            self.mark = "m"
+                            self.lines = []
+                            self.err_lines = []
+
+                        def next_event(self, name, timeout=15.0, predicate=None):
+                            return dict(ready) if name == "ready" else None
+
+                        def finish(self, timeout=10.0, typed=""):
+                            return 0, True, True
+
+                        def kill(self):
+                            pass
+
+                    fake_x11 = SimpleNamespace(wait_for_window=lambda pid, timeout=10.0: 77)
+                    fake_conn = SimpleNamespace(move_window=lambda *a: None, send_wm_delete=lambda *a: None)
+                    bins = {"desktop": Path("/tmp/fake-desktop"), "renderer": Path("/tmp/fake-renderer")}
+                    mem_res = {
+                        "memory_method": "linux_proc_smaps_rollup_pss_sum",
+                        "combined_memory_bytes": 100_000, "combined_pss_bytes": 100_000, "combined_rss_bytes": 120_000,
+                        "process_count": 2, "all_processes_measured": True, "renderer_in_memory_sum": True, "processes": [],
+                    }
+                    with mock.patch.object(br, "BaselineApp", FakeApp), \
+                            mock.patch.dict(sys.modules, {"x11": fake_x11}), \
+                            mock.patch.object(br, "_grab_and_compare_desktop", return_value=(True, 0, True, "none")), \
+                            mock.patch.object(bsys, "verify_desktop_renderer_external",
+                                              return_value={"verified": True, "child_of_desktop": True, "reasons": []}), \
+                            mock.patch.object(bsys, "discover_run_pids", return_value=([], set())), \
+                            mock.patch.object(bsys, "live_processes_of", return_value=[]), \
+                            mock.patch.object(bsys, "measure_tree_memory", return_value=mem_res):
+                        sample = br.run_desktop_memory_once(
+                            0, bins, "linux", fake_conn, 0.01, ROOT / "out", {},
+                            {"size": None, "scale_milli": 1000, "titlebar_milli": 0},
+                        )
+                self.assertIsNone(sample["idle_cpu_s"])
+                self.assertIsNone(sample["idle_cpu_pct"])
+                ok, reasons = bs.validate_sample(sample, "desktop_memory", "linux", EXPECTED_SHA, (W, H))
+                self.assertFalse(ok)
+                self.assertIn("missing_idle_cpu", reasons)
+
+
 class RealCliAndRendererDeathTests(unittest.TestCase):
     def setUp(self):
         compiler = common.TOOLCHAIN_DIR / common.load_pin()["version"] / "blood"

@@ -337,34 +337,63 @@ def measure_tree_memory(desktop_pid, renderer_pid, mark, os_key):
     }
 
 
+def _pid_alive(pid):
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
 def snapshot_tree_cpu(desktop_pid, mark, os_key):
-    """Total CPU seconds across all processes of the run (including reaped children on Linux)."""
+    """Total CPU seconds across all processes of the run, or None when unmeasurable."""
+    method = "linux_proc_stat_utime_stime_sum" if os_key == "linux" else "macos_ps_cputime_sum"
     all_pids, _ = discover_run_pids(desktop_pid, mark, os_key)
+    if not all_pids:
+        return None, method
     if os_key == "linux":
         clk = os.sysconf("SC_CLK_TCK")
         total = 0.0
+        measured = 0
         for pid in all_pids:
             text = _read_text(f"/proc/{pid}/stat")
-            parsed = bs.parse_proc_stat_fields(text or "", clk)
-            if not parsed:
+            if text is None:
+                if _pid_alive(pid):
+                    return None, method
                 continue
+            parsed = bs.parse_proc_stat_fields(text, clk)
+            if not parsed:
+                return None, method
             _, _, _, utime, stime, cutime, cstime = parsed
             total += utime + stime + (cutime + cstime if pid == desktop_pid else 0.0)
-        return total, "linux_proc_stat_utime_stime_sum"
+            measured += 1
+        return (total if measured > 0 else None), method
 
-    if not all_pids:
-        return 0.0, "macos_ps_cputime_sum"
     pid_arg = ",".join(str(p) for p in all_pids)
     rc, out = _run_text(["ps", "-p", pid_arg, "-o", "pid=,time="])
+    if rc != 0:
+        return None, method
     total = 0.0
-    if rc == 0:
-        for line in out.splitlines():
-            parts = line.split()
-            if len(parts) >= 2:
-                val = bs.parse_macos_ps_time(parts[1])
-                if val is not None:
-                    total += val
-    return total, "macos_ps_cputime_sum"
+    seen = set()
+    for line in out.splitlines():
+        if not line.strip():
+            continue
+        parts = line.split()
+        if len(parts) < 2 or not parts[0].isdigit():
+            return None, method
+        val = bs.parse_macos_ps_time(parts[1])
+        if val is None:
+            return None, method
+        seen.add(int(parts[0]))
+        total += val
+    if not seen:
+        return None, method
+    for pid in all_pids:
+        if pid not in seen and _pid_alive(pid):
+            return None, method
+    return total, method
 
 
 def audit_png_linux(headless_bin, renderer_bin, width, height, expected_bytes, expected_sha, env):

@@ -395,7 +395,13 @@ def run_desktop_memory_once(attempt, bins, os_key, conn, settle_s, screens_dir, 
         sample["external_sandbox"] = ext2 if ext1.get("verified") else ext1
         mem = bsys.measure_tree_memory(app.proc.pid, ready["renderer_pid"], app.mark, os_key)
         interval = max(0.0, t1 - t0)
-        cpu_delta = max(0.0, cpu1 - cpu0)
+        if cpu0 is None or cpu1 is None or cpu1 < cpu0:
+            idle_cpu_s = None
+            idle_cpu_pct = None
+        else:
+            cpu_delta = cpu1 - cpu0
+            idle_cpu_s = round(cpu_delta, 4)
+            idle_cpu_pct = round(100.0 * cpu_delta / interval, 3) if interval > 0 else None
         sample.update(
             memory_method=mem["memory_method"],
             combined_memory_bytes=mem["combined_memory_bytes"],
@@ -407,8 +413,8 @@ def run_desktop_memory_once(attempt, bins, os_key, conn, settle_s, screens_dir, 
             processes=mem["processes"],
             cpu_method=cpu_method,
             idle_interval_s=round(interval, 3),
-            idle_cpu_s=round(cpu_delta, 4),
-            idle_cpu_pct=round(100.0 * cpu_delta / interval, 3) if interval > 0 else None,
+            idle_cpu_s=idle_cpu_s,
+            idle_cpu_pct=idle_cpu_pct,
         )
 
         if os_key == "linux" and wid is not None:
