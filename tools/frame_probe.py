@@ -58,6 +58,8 @@ RESIZES = {1: [(600, 440), (560, 420), (520, 400)],
 # A size nothing else uses, so with the buffer held the next frame cannot
 # find a free buffer of the same size and must allocate another one.
 HELD_RESIZE = {1: (540, 410), 2: (980, 720)}
+# The size for the resize that must redraw without any command.
+NOCMD_RESIZE = {1: (580, 430), 2: (940, 690)}
 OPEN_W_DEV = {1: 480, 2: 960}
 OPEN_H_DEV = {1: 360, 2: 720}
 LIBRARY_PREFIXES = ("ui ", "libEGL warning: ", "Vulkan ", "vk_")
@@ -133,6 +135,21 @@ def expected_for(state, rect):
     return fc.expected_alpha_bytes(w, h, state["content"] == "alpha_white")
 
 
+def grab_until_match(conn, box, expected, tol, convert, deadline_s=2.0):
+    """Grab until the rectangle matches or 2 s pass; the app may still be
+    drawing the frame that an event already reported."""
+    end = time.monotonic() + deadline_s
+    tries = 0
+    while True:
+        width, height = conn.size()
+        data = conn.grab(width, height)
+        tries += 1
+        result = fc.compare_rect(data, width, box, expected, tol=tol, convert=convert)
+        if result["matches"] or time.monotonic() >= end:
+            return data, result, tries
+        time.sleep(0.05)
+
+
 def wait_alive(app, note):
     if app.proc.poll() is not None:
         raise RuntimeError(f"app exited early ({app.proc.returncode}) after {note}")
@@ -168,12 +185,14 @@ def wake_until(app, cur, want_rect, timeout=6.0, tries=6):
 # One scenario at one scale
 
 
-def run_scenario(app, conn, tag, screens_dir, scale_milli, tol=0, convert=None):
+def run_scenario(app, conn, tag, screens_dir, scale_milli, tol=0, convert=None,
+                 open_w_pt=480, open_h_pt=360):
     """open -> pixel -> 3 resizes -> alpha -> bad -> hold/release -> 50 resizes -> quit."""
     cases = []
     events = []
     state = {"content": "pattern", "overrides": []}
     scale = scale_milli / 1000
+    titlebar_pt = 0.0
     cur = Cursor()
 
     def grab():
@@ -188,11 +207,12 @@ def run_scenario(app, conn, tag, screens_dir, scale_milli, tol=0, convert=None):
     def compare_case(case_id, requirement, expected_text, ev, note):
         rect = ev["rect"]
         box = (rect[0], rect[1], rect[0] + rect[2], rect[1] + rect[3])
-        width, height = conn.size()
-        data = grab()
-        path = save(case_id, data, width, height)
         expected = expected_for(state, rect)
-        result = fc.compare_rect(data, width, box, expected, tol=tol, convert=convert)
+        # Right after an event the screen may still show the old frame: retry
+        # the grab until it matches, for at most 2 s (E00-S4 review).
+        data, result, tries = grab_until_match(conn, box, expected, tol, convert)
+        width, height = conn.size()
+        path = save(case_id, data, width, height)
         want_sha = fc.fnv1a64(expected)
         sha_ok = ev.get("frame_sha") == want_sha
         cases.append({
@@ -206,12 +226,13 @@ def run_scenario(app, conn, tag, screens_dir, scale_milli, tol=0, convert=None):
                 "expected_sha": want_sha,
                 "sha_matches": sha_ok,
                 "compared_pixels": result["total"],
-                "mismatched_pixels": len(result["bad"]),
+                "mismatched_pixels": result["bad_count"],
                 "sample_mismatches": result["bad"][:fc.MAX_REPORTED],
                 "max_diff": result["max_diff"],
                 "corners": result["corners"],
                 "reference_corners": fc.corner_case(expected, rect[2]),
                 "tolerance": tol,
+                "grabs": tries,
                 "note": note,
                 "screen": os.path.relpath(path, common.ROOT),
             },
@@ -220,6 +241,7 @@ def run_scenario(app, conn, tag, screens_dir, scale_milli, tol=0, convert=None):
         return data, result, cases[-1]
 
     def screen_unchanged(case_id, requirement, expected_text, before, rect, ev):
+        time.sleep(0.3)  # a late drawing of a rejected frame must be caught
         width, height = conn.size()
         data = grab()
         path = save(case_id, data, width, height)
@@ -256,8 +278,14 @@ def run_scenario(app, conn, tag, screens_dir, scale_milli, tol=0, convert=None):
         return cases, events
     events.append(open_ev)
     rect = open_ev["rect"]
+    titlebar_pt = open_ev.get("titlebar_milli", 0) / 1000.0 * scale
     scale_ok = open_ev["scale_milli"] == scale_milli
     aligned = all(isinstance(v, int) and v >= 0 for v in rect)
+    # The opening rectangle is computed here, not trusted from the event: a
+    # tiny or shifted image must fail.
+    want_rect = fc.expected_page_rect(open_w_pt, open_h_pt, scale_milli,
+                                      open_ev.get("titlebar_milli", 0))
+    rect_as_expected = rect == want_rect
     try:
         data, result, case = compare_case(
             "open_pattern", "E00-REQ-07, E00-REQ-09",
@@ -267,8 +295,10 @@ def run_scenario(app, conn, tag, screens_dir, scale_milli, tol=0, convert=None):
             open_ev, f"scale_milli_ok={scale_ok} rect_whole_device_px={aligned}")
         case["observed"]["scale_milli_ok"] = scale_ok
         case["observed"]["rect_whole_device_px"] = aligned
-        case["outcome"] = ("passed" if case["outcome"] == "passed" and scale_ok and aligned
-                           else "failed")
+        case["observed"]["expected_rect"] = want_rect
+        case["observed"]["rect_as_expected"] = rect_as_expected
+        case["outcome"] = ("passed" if case["outcome"] == "passed" and scale_ok
+                           and aligned and rect_as_expected else "failed")
 
         # One pixel changes; exactly that pixel may differ.
         before = data
@@ -307,6 +337,34 @@ def run_scenario(app, conn, tag, screens_dir, scale_milli, tol=0, convert=None):
     except Exception as e:  # noqa: BLE001
         fail_case("sequence", "E00-REQ-07, E00-REQ-09", e)
         return cases, events
+
+    # A resize must redraw without any command; the screen alone decides.
+    try:
+        w_dev, h_dev = NOCMD_RESIZE[int(round(scale))]
+        conn.resize(w_dev, h_dev)
+        want = (rect[0], rect[1], w_dev - int(32 * scale), h_dev - int((76 + titlebar_pt) * scale))
+        expected = fc.expected_pattern_bytes(want[2], want[3], state["overrides"])
+        box = (want[0], want[1], want[0] + want[2], want[1] + want[3])
+        data, result, tries = grab_until_match(conn, box, expected, tol, convert)
+        path = save("resize_no_command", data, conn.size()[0], conn.size()[1])
+        cases.append({
+            "id": f"{tag}_resize_no_command", "requirement": "E00-REQ-07",
+            "expected": f"a resize to {w_dev}x{h_dev} device pixels redraws the complete "
+                        "pattern with the override at the new rectangle without any command",
+            "observed": {
+                "expected_rect": list(want),
+                "compared_pixels": result["total"],
+                "mismatched_pixels": result["bad_count"],
+                "sample_mismatches": result["bad"][:fc.MAX_REPORTED],
+                "max_diff": result["max_diff"],
+                "grabs": tries,
+                "screen": os.path.relpath(path, common.ROOT),
+            },
+            "outcome": "passed" if result["matches"] else "failed",
+        })
+        rect = list(want)
+    except Exception as e:  # noqa: BLE001
+        fail_case("resize_no_command", "E00-REQ-07", e)
 
     # Alpha composition over black and white (E00-REQ-09).
     for over in ("black", "white"):

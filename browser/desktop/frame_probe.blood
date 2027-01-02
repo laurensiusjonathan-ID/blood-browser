@@ -285,6 +285,7 @@ priv struct FpEvent {
     pub counters: str
     pub held: str
     pub scale_milli: u64
+    pub titlebar_milli: u64
     pub upload_us: u64
     pub resize_us: u64
     pub t_ms: u64
@@ -292,11 +293,31 @@ priv struct FpEvent {
 
 /// False when stdout did not take the event line; the caller then fails.
 priv fn emit_event(e: FpEvent) -> bool needs { std.sys.Stdio } {
-    return emit_line("{\"event\":\"${e.event}\",\"action\":\"${e.action}\",\"reason\":\"${e.reason}\",\"t_ms\":${e.t_ms},\"rect\":${e.rect},\"scale_milli\":${e.scale_milli},${e.frame},\"upload_us\":${e.upload_us},\"resize_us\":${e.resize_us},\"counters\":${e.counters},\"held\":${e.held}}")
+    return emit_line("{\"event\":\"${e.event}\",\"action\":\"${e.action}\",\"reason\":\"${e.reason}\",\"t_ms\":${e.t_ms},\"rect\":${e.rect},\"scale_milli\":${e.scale_milli},\"titlebar_milli\":${e.titlebar_milli},${e.frame},\"upload_us\":${e.upload_us},\"resize_us\":${e.resize_us},\"counters\":${e.counters},\"held\":${e.held}}")
 }
 
 // ---------------------------------------------------------------------------
 // Run loop
+
+priv const MAX_LINE_BYTES: u64 = 4096u64
+
+/// Whether descriptor 0 has input ready right now (libc poll, EINTR retried),
+/// the same shape as readable(fd, ms) in the compiler's dev cases.
+priv fn stdin_ready() -> bool needs { std.os.Libc } {
+    loop {
+        let rc: i32 = std.os.term_poll(0i32, std.os.POLLIN, 0i32)
+        if rc >= 0i32 { return rc > 0i32 }
+        if rc != -std.os.EINTR { return false }
+    }
+}
+
+/// First index of `b` in `v`, or std.u64.MAX.
+priv fn index_of_byte(v: Vec<u8>, b: u8) -> u64 {
+    for i in 0..v.len() {
+        if v[i] == b { return i }
+    }
+    return std.u64.MAX
+}
 
 /// One decimal option value; anything unparsable or overflowing is refused.
 priv fn u64_arg(s: str) -> bool {
@@ -384,7 +405,7 @@ priv fn present_bad(mut p: Presenter, mut sh: ui.Window, kind: BadKind) -> u64 n
     return (t1 - t0) / 1000u64
 }
 
-pub fn run_frame_probe() -> u8 needs { ui.WindowHost, std.sys.Stdio, std.sys.Env, std.sys.Process } fails { engine.FrameError } {
+pub fn run_frame_probe() -> u8 needs { ui.WindowHost, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc } {
     let (init_w, init_h, ui_scale_arg) = parse_args()
     let output_ok = true
     // A display or reader that goes away during a write must end in an error, not in a silent kill.
@@ -455,13 +476,18 @@ pub fn run_frame_probe() -> u8 needs { ui.WindowHost, std.sys.Stdio, std.sys.Env
         counters: counters_json(p)
         held: held_json(p)
         scale_milli: to_milli(s.scale)
+        titlebar_milli: to_milli(s.titlebar_pt)
         upload_us: 0u64
         resize_us: 0u64
         t_ms: elapsed_ms(std.perf.now_ns(), start_ns)
     })
     std.sys.Stdio.eprintln("desktop: frame_probe_open cap_ui_scale=$cap_ui_scale")
 
-    let reader = std.io.StdinLineReader.new(std.io.Options { max_line_bytes: 4096u64, buffer_bytes: 0u64 })
+    // Stdin is read only when it is readable right now; between commands the
+    // loop pumps window events, so resizes redraw and a close click lands
+    // without any command (E00-S4 review). Bytes that arrive together are
+    // buffered, so a second line on one read is handled without waiting.
+    let stdin_fd = std.os.from_raw(0i32)
     let ev: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(
         16u64,
         ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 },
@@ -469,29 +495,45 @@ pub fn run_frame_probe() -> u8 needs { ui.WindowHost, std.sys.Stdio, std.sys.Env
     let vw_pt = vw_pt
     let vh_pt = vh_pt
     let resize_us = 0u64
+    let pending: Vec<u8> = Vec.new()
+    let chunk: buf<u8> = std.buf.filled<u8>(MAX_LINE_BYTES, 0u8)
+    let had_display = sh.window_display().is_some()
+    let close_reason = "closed"
+    let input_ok = true
+    let eof = false
     let running = true
     while running {
-        let line_opt = reader.next_line() catch {
-            std.sys.IoError { .. } => { std.sys.Stdio.eprintln("desktop: stdin_read_failed"); .None }
-            std.Malformed { .. } => { std.sys.Stdio.eprintln("desktop: stdin_not_utf8"); .None }
-            std.io.TooLong { .. } => { std.sys.Stdio.eprintln("desktop: stdin_line_too_long"); .None }
-        }
-        let line = match line_opt {
-            .Some(l) => l
-            .None => break
-        }
-        let cmd = parse_command(line)
-        if cmd is Command.Quit {
-            break
-        }
-        if cmd is Command.Ignore {
-            continue
+        // One command per iteration when a line is buffered or stdin is
+        // readable right now; otherwise pump the window for 16 ms.
+        let had_line = index_of_byte(pending, 10u8) != std.u64.MAX
+        if !had_line && !eof && stdin_ready() {
+            let n = 0u64
+            {
+                let dst: [u8] = std.buf.slice_u8_mut(mut chunk, 0u64, MAX_LINE_BYTES)
+                n = std.os.read(stdin_fd, mut dst) catch {
+                    std.os.Errno { .. } => {
+                        std.sys.Stdio.eprintln("desktop: stdin_read_failed")
+                        input_ok = false
+                        running = false
+                        0u64
+                    }
+                }
+                for i in 0..n { pending.push(dst[i]) }
+            }
+            if n == 0u64 && running {
+                eof = true
+            }
+            if running && pending.len() > MAX_LINE_BYTES && index_of_byte(pending, 10u8) == std.u64.MAX {
+                std.sys.Stdio.eprintln("desktop: stdin_line_too_long")
+                input_ok = false
+                running = false
+            }
+            had_line = index_of_byte(pending, 10u8) != std.u64.MAX
         }
 
-        // Drain what piled up while blocked fp_on stdin, resizes first.
         let n = {
             let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev, 0u64, 16u64)
-            sh.poll_window(0u64, mut into, mut w, text_sys)
+            sh.poll_window(if had_line { 0u64 } else { 16u64 }, mut into, mut w, text_sys)
         }
         for i in 0..n {
             let cur = ev.get(i)
@@ -529,107 +571,158 @@ pub fn run_frame_probe() -> u8 needs { ui.WindowHost, std.sys.Stdio, std.sys.Env
             }
             let alive = sh.route_event_with(cur, mut w, mut s, fp_draw, fp_on)
             if !alive {
+                close_reason = "closed"
                 running = false
             }
         }
         if !running { break }
+        if !had_line {
+            if eof {
+                break
+            }
+            continue
+        }
+
+        // Extract the first buffered line; later lines stay buffered.
+        let nl = index_of_byte(pending, 10u8)
+        let line_bytes: Vec<u8> = Vec.zeroed_u8(nl)
+        line_bytes.copy_from_slice(0u64, pending.view_of(), 0u64, nl)
+        pending.consume(nl + 1u64)
+        let line = line_bytes.into_str() catch {
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("desktop: stdin_not_utf8")
+                input_ok = false
+                running = false
+                ""
+            }
+        }
+        if !running { break }
+
+        let cmd = parse_command(line)
+        if cmd is Command.Quit {
+            running = false
+        }
 
         let action = ""
         let event = ""
         let reason = ""
         let upload_us = 0u64
-        match cmd {
-            .Pixel { x: px_x, y: px_y, color: px_color } => {
-                s.content = .Pattern
-                s.overrides.push(Override { x: px_x.to_u32(), y: px_y.to_u32(), color: px_color })
-                let (cpw, cph) = page_px(s.page_w_pt, s.page_h_pt, s.scale)
-                upload_us = present_content(mut p, mut sh, s, cpw, cph)?
-                action = "pixel"
-                event = "present"
+        if running && !(cmd is Command.Ignore) {
+            match cmd {
+                .Pixel { x: px_x, y: px_y, color: px_color } => {
+                    s.content = .Pattern
+                    s.overrides.push(Override { x: px_x.to_u32(), y: px_y.to_u32(), color: px_color })
+                    let (cpw, cph) = page_px(s.page_w_pt, s.page_h_pt, s.scale)
+                    upload_us = present_content(mut p, mut sh, s, cpw, cph) catch {
+                        engine.FrameError.Empty | engine.FrameError.TooLarge
+                        | engine.FrameError.BadStride | engine.FrameError.ShortBuffer => 0u64
+                    }
+                    action = "pixel"
+                    event = "present"
+                }
+                .SampleBlack => {
+                    s.content = .AlphaBlack
+                    let (cpw, cph) = page_px(s.page_w_pt, s.page_h_pt, s.scale)
+                    upload_us = present_content(mut p, mut sh, s, cpw, cph) catch {
+                        engine.FrameError.Empty | engine.FrameError.TooLarge
+                        | engine.FrameError.BadStride | engine.FrameError.ShortBuffer => 0u64
+                    }
+                    action = "sample"
+                    event = "present"
+                }
+                .SampleWhite => {
+                    s.content = .AlphaWhite
+                    let (cpw, cph) = page_px(s.page_w_pt, s.page_h_pt, s.scale)
+                    upload_us = present_content(mut p, mut sh, s, cpw, cph) catch {
+                        engine.FrameError.Empty | engine.FrameError.TooLarge
+                        | engine.FrameError.BadStride | engine.FrameError.ShortBuffer => 0u64
+                    }
+                    action = "sample"
+                    event = "present"
+                }
+                .BadShort => {
+                    upload_us = present_bad(mut p, mut sh, .Short)
+                    action = "bad"
+                    event = if p.reason is RejectReason.None { "present" } else { "rejected" }
+                    reason = reason_str(p.reason)
+                }
+                .BadStride => {
+                    upload_us = present_bad(mut p, mut sh, .Stride)
+                    action = "bad"
+                    event = if p.reason is RejectReason.None { "present" } else { "rejected" }
+                    reason = reason_str(p.reason)
+                }
+                .BadHuge => {
+                    upload_us = present_bad(mut p, mut sh, .Huge)
+                    action = "bad"
+                    event = if p.reason is RejectReason.None { "present" } else { "rejected" }
+                    reason = reason_str(p.reason)
+                }
+                .Hold => {
+                    let _ = Presenter.hold(mut p)
+                    action = "hold"
+                    event = "held"
+                }
+                .Release => {
+                    let _ = Presenter.release_held(mut p)
+                    action = "release"
+                    event = "released"
+                }
+                .Quit => {}
+                .Ignore => {}
             }
-            .SampleBlack => {
-                s.content = .AlphaBlack
-                let (cpw, cph) = page_px(s.page_w_pt, s.page_h_pt, s.scale)
-                upload_us = present_content(mut p, mut sh, s, cpw, cph)?
-                action = "sample"
-                event = "present"
+            // replace_image hands back a fresh slot id, so bind it and redraw
+            // before the event reports the frame as shown.
+            if event == "present" {
+                s.img = p.img
+                w.invalidate()
+                let kind = w.step_with(s, mut sh, text_sys, fp_draw)
+                if !(kind is ui.engine.FrameKind.Idle) {
+                    let _ = sh.present(mut w, kind, w.wants_frame())
+                }
             }
-            .SampleWhite => {
-                s.content = .AlphaWhite
-                let (cpw, cph) = page_px(s.page_w_pt, s.page_h_pt, s.scale)
-                upload_us = present_content(mut p, mut sh, s, cpw, cph)?
-                action = "sample"
-                event = "present"
-            }
-            .BadShort => {
-                upload_us = present_bad(mut p, mut sh, .Short)
-                action = "bad"
-                event = if p.reason is RejectReason.None { "present" } else { "rejected" }
-                reason = reason_str(p.reason)
-            }
-            .BadStride => {
-                upload_us = present_bad(mut p, mut sh, .Stride)
-                action = "bad"
-                event = if p.reason is RejectReason.None { "present" } else { "rejected" }
-                reason = reason_str(p.reason)
-            }
-            .BadHuge => {
-                upload_us = present_bad(mut p, mut sh, .Huge)
-                action = "bad"
-                event = if p.reason is RejectReason.None { "present" } else { "rejected" }
-                reason = reason_str(p.reason)
-            }
-            .Hold => {
-                let _ = Presenter.hold(mut p)
-                action = "hold"
-                event = "held"
-            }
-            .Release => {
-                let _ = Presenter.release_held(mut p)
-                action = "release"
-                event = "released"
-            }
-            .Quit => {}
-            .Ignore => {}
+            output_ok = output_ok && emit_event(FpEvent {
+                event: event
+                action: action
+                reason: reason
+                rect: rect_json(s, w, page_id)
+                frame: current_frame_json(p)
+                counters: counters_json(p)
+                held: held_json(p)
+                scale_milli: to_milli(s.scale)
+                titlebar_milli: to_milli(s.titlebar_pt)
+                upload_us: upload_us
+                resize_us: resize_us
+                t_ms: elapsed_ms(std.perf.now_ns(), start_ns)
+            })
         }
-        // replace_image hands back a fresh slot id, so bind it and redraw
-        // before the event reports the frame as shown.
-        if event == "present" {
-            s.img = p.img
-            w.invalidate()
-            let kind = w.step_with(s, mut sh, text_sys, fp_draw)
-            if !(kind is ui.engine.FrameKind.Idle) {
-                let _ = sh.present(mut w, kind, w.wants_frame())
-            }
-        }
-        output_ok = output_ok && emit_event(FpEvent {
-            event: event
-            action: action
-            reason: reason
-            rect: rect_json(s, w, page_id)
-            frame: current_frame_json(p)
-            counters: counters_json(p)
-            held: held_json(p)
-            scale_milli: to_milli(s.scale)
-            upload_us: upload_us
-            resize_us: resize_us
-            t_ms: elapsed_ms(std.perf.now_ns(), start_ns)
-        })
     }
-
+    let _ = std.os.into_raw(stdin_fd)
+    // A dead shell can end the loop through EV_QUIT or through a dead
+    // route; the display state decides, as in window.blood.
+    let lost_display = std.os.linux() && had_display && sh.window_display().is_none()
+    if lost_display {
+        close_reason = "display_lost"
+    }
     sh.close()
     output_ok = output_ok && emit_event(FpEvent {
         event: "close"
         action: "quit"
-        reason: ""
+        reason: close_reason.clone()
         rect: "[0,0,0,0]"
         frame: current_frame_json(p)
         counters: counters_json(p)
         held: held_json(p)
         scale_milli: to_milli(s.scale)
+        titlebar_milli: to_milli(s.titlebar_pt)
         upload_us: 0u64
         resize_us: 0u64
         t_ms: elapsed_ms(std.perf.now_ns(), start_ns)
     })
+    if lost_display {
+        std.sys.Stdio.eprintln("desktop: display_lost")
+        return 1u8
+    }
+    if !input_ok { return 1u8 }
     if output_ok { 0u8 } else { 1u8 }
 }

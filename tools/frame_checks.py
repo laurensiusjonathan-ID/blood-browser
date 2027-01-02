@@ -189,10 +189,10 @@ def p3_to_srgb(r, g, b):
     return tuple(out)
 
 
-def has_p3_profile(png_bytes):
-    """Whether the PNG carries a Display P3 ICC profile (screencapture does)."""
+def png_profile_name(png_bytes):
+    """The embedded ICC profile name of a PNG, lowercased; "none" without one."""
     if png_bytes[:8] != b"\x89PNG\r\n\x1a\n":
-        return False
+        return "none"
     pos = 8
     while pos + 8 <= len(png_bytes):
         length = int.from_bytes(png_bytes[pos:pos + 4], "big")
@@ -200,12 +200,10 @@ def has_p3_profile(png_bytes):
         body = png_bytes[pos + 8:pos + 8 + length]
         pos += 12 + length
         if tag == b"iCCP":
-            name = body.split(b"\x00", 1)[0].lower()
-            if b"p3" in name or b"display-p3" in name:
-                return True
+            return body.split(b"\x00", 1)[0].decode("latin1").strip().lower()
         if tag == b"IEND":
             break
-    return False
+    return "none"
 
 
 def compare_rect(grab, stride_px, rect, expected_rgba, tol=0, convert=None):
@@ -218,6 +216,7 @@ def compare_rect(grab, stride_px, rect, expected_rgba, tol=0, convert=None):
     x0, y0, x1, y1 = rect
     w = x1 - x0
     total = w * (y1 - y0)
+    bad_count = 0
     bad = []
     max_diff = 0
     for y in range(y0, y1):
@@ -229,15 +228,27 @@ def compare_rect(grab, stride_px, rect, expected_rgba, tol=0, convert=None):
             d = max(abs(r - expected_rgba[o]), abs(g - expected_rgba[o + 1]),
                     abs(b - expected_rgba[o + 2]), 255 - expected_rgba[o + 3])
             max_diff = max(max_diff, d)
-            if d > tol and len(bad) < MAX_REPORTED:
-                bad.append({"x": x, "y": y, "expected": list(expected_rgba[o:o + 3]),
-                            "observed": [r, g, b]})
+            if d > tol:
+                bad_count += 1
+                if len(bad) < MAX_REPORTED:
+                    bad.append({"x": x, "y": y, "expected": list(expected_rgba[o:o + 3]),
+                                "observed": [r, g, b]})
     corners = {}
     for name, cx, cy in (("tl", x0, y0), ("tr", x1 - 1, y0), ("bl", x0, y1 - 1), ("br", x1 - 1, y1 - 1)):
         c = pixel_at(grab, stride_px, cx, cy)
         corners[name] = list(convert(*c) if convert else c)
-    return {"total": total, "bad": bad, "max_diff": max_diff, "corners": corners,
-            "matches": not bad and max_diff <= tol}
+    return {"total": total, "bad_count": bad_count, "bad": bad, "max_diff": max_diff,
+            "corners": corners, "matches": not bad_count and max_diff <= tol}
+
+
+def expected_page_rect(w_pt, h_pt, scale_milli, titlebar_milli=0):
+    """The image area's device rectangle the probe computes itself: pad 16 pt,
+    field 32 pt and gap 12 pt above it, plus the title bar inset in points."""
+    scale = scale_milli / 1000.0
+    top_pt = 16 + 32 + 12 + titlebar_milli / 1000.0
+    reserved_pt = 76 + titlebar_milli / 1000.0
+    return [round(16 * scale), round(top_pt * scale),
+            round(w_pt * scale - 32 * scale), round(h_pt * scale - reserved_pt * scale)]
 
 
 def corner_case(expected_rgba, w):
@@ -282,6 +293,7 @@ FRAME_EVENT_KEYS = {
     "t_ms": _count,
     "rect": _rect,
     "scale_milli": _count,
+    "titlebar_milli": _count,
     "frame_id": _count,
     "frame_sha": _count,
     "upload_us": _count,
