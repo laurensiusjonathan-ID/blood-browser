@@ -110,8 +110,10 @@ priv fn attempt(a: Vec<str>) -> i32
         }
         return 0
     }
-    if op == "signal_parent" { return Raw.kill(parent, 0)? }
-    if op == "signal_peer" { return Raw.kill(peer, 0)? }
+    // SIGCONT is harmless to these already-running fixture processes.
+    let sigcont: i32 = if linux { 18 } else { 19 }
+    if op == "signal_parent" { return Raw.kill(parent, sigcont)? }
+    if op == "signal_peer" { return Raw.kill(peer, sigcont)? }
     if op == "setpgid" { return Raw.setpgid(0, 0)? }
     if op == "setsid" { let _ = Raw.setsid()?; return 0 }
     if op == "fork" || op == "clone" || op == "helper_attach" { return helper(op)? }

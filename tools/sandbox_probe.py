@@ -66,7 +66,7 @@ def operation(op, confined, control, linux):
                   and control["clean"] and control["connected"] == (op == "connect")
                   and control["unchanged"] == (op not in MUTATIONS))
     outcome = "passed" if ok and calibrated else "failed"
-    if ok and not calibrated and control["clean"] and op not in ("marker", "socket_inet"):
+    if ok and not calibrated and control["clean"] and control["errno"] != 0 and op not in ("marker", "socket_inet"):
         outcome = "untested"
     return case(op, want, observed, mechanism, code, outcome=outcome, confined=confined, control=control)
 
