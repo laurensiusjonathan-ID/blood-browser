@@ -1,0 +1,43 @@
+namespace browser.ipc
+
+fn linux_claim() -> Confined { Confined { os: 1, layers: 31, abi: 4 } }
+
+test "a ready payload is twelve big-endian bytes" {
+    let wire = encode_ready(Confined { os: 1, layers: 31, abi: 260 })
+    let want: Vec<u8> = [0, 0, 0, 1, 0, 0, 0, 31, 0, 0, 1, 4]
+    assert wire.view_of().to_vec() == want
+    assert try { decode_ready(wire.view_of())? } catch { _ => Confined { os: 0, layers: 0, abi: 0 } }
+        == Confined { os: 1, layers: 31, abi: 260 }
+}
+
+test "a ready payload of any other length is refused" {
+    for n in [0u64, 11, 13, 40] {
+        let bytes: Vec<u8> = Vec.filled(n, 1)
+        let got: std.Result<Confined, LimitError> = try decode_ready(bytes.view_of())
+        assert got is .Err(.BadLength)
+    }
+}
+
+test "the complete claim of each system is accepted there only" {
+    assert ready_matches(linux_claim(), OS_LINUX)
+    assert !ready_matches(linux_claim(), OS_MACOS)
+    let mac = Confined { os: 2, layers: 41, abi: 0 }
+    assert ready_matches(mac, OS_MACOS)
+    assert !ready_matches(mac, OS_LINUX)
+}
+
+test "a missing layer, an unknown layer or no Landlock is refused" {
+    for bit in [1u32, 2, 4, 8, 16, 32, 64] {
+        let c = linux_claim()
+        c.layers = c.layers ^ bit
+        assert !ready_matches(c, OS_LINUX)
+    }
+    let c = linux_claim()
+    c.abi = 0
+    assert !ready_matches(c, OS_LINUX)
+}
+
+test "no claim is enough on an unknown system" {
+    assert !ready_matches(Confined { os: 3, layers: 0, abi: 0 }, 3)
+    assert !ready_matches(Confined { os: 0, layers: 0, abi: 0 }, 0)
+}

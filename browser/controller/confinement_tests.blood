@@ -1,0 +1,43 @@
+namespace browser.controller
+
+fn view(status: str) -> std.Result<KernelView, ViewError> { try parse_status(status) }
+
+const CONFINED: str = "Name:\tx\nThreads:\t1\nNoNewPrivs:\t1\nSeccomp:\t2\nSeccomp_filters:\t1\n"
+
+test "a confined child's status is read" {
+    assert view(CONFINED) is .Ok(seen) && seen == KernelView { no_new_privs: 1, seccomp: 2 }
+}
+
+test "an unconfined child's status is read as such" {
+    assert view("NoNewPrivs:\t0\nSeccomp:\t0\nSeccomp_filters:\t0\n") is .Ok(seen)
+        && seen == KernelView { no_new_privs: 0, seccomp: 0 }
+}
+
+test "a status without the fields is refused" {
+    assert view("") is .Err(.Missing)
+    assert view("NoNewPrivs:\t1\n") is .Err(.Missing)
+    assert view("Seccomp:\t2\n") is .Err(.Missing)
+    // `Seccomp_filters` is another field.
+    assert view("NoNewPrivs:\t1\nSeccomp_filters:\t2\n") is .Err(.Missing)
+}
+
+test "a repeated or unreadable field is refused" {
+    assert view("${CONFINED}Seccomp:\t2\n") is .Err(.Repeated)
+    assert view("NoNewPrivs:\t1\nSeccomp:\t\n") is .Err(.BadNumber)
+    assert view("NoNewPrivs:\tyes\nSeccomp:\t2\n") is .Err(.BadNumber)
+    assert view("NoNewPrivs:\t-1\nSeccomp:\t2\n") is .Err(.BadNumber)
+}
+
+test "a field counts only at the start of its line" {
+    assert view("Name:\tSeccomp:\t2\nNoNewPrivs:\t1\n") is .Err(.Missing)
+}
+
+test "only the three pipes may be open" {
+    assert only_stdio(["0", "1", "2"])
+    assert only_stdio(["2", "0", "1"])
+    assert !only_stdio([])
+    assert !only_stdio(["0", "1"])
+    assert !only_stdio(["0", "1", "2", "3"])
+    assert !only_stdio(["0", "1", "3"])
+    assert !only_stdio(["0", "0", "1"])
+}

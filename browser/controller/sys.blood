@@ -22,6 +22,14 @@ pub extern service ControllerSys {
     fn ptrace(request: i32, pid: i32, addr: u64, data: i32) -> i32 = "ptrace";
     @target(os = "macos")
     fn getdtablesize() -> i32 = "getdtablesize";
+    /// Private API. Without an operation: 1 when `pid` is sandboxed at all.
+    @target(os = "macos")
+    fn sandbox_check_any(pid: i32, operation: u64, kind: i32) -> i32 = "sandbox_check";
+    @target(os = "macos")
+    fn sandbox_check_op(pid: i32, operation: std.ffi.CStr, kind: i32) -> i32 = "sandbox_check";
+    /// The path is variadic, which matters on arm64.
+    @target(os = "macos")
+    fn sandbox_check_path(pid: i32, operation: std.ffi.CStr, kind: i32, ...path: std.ffi.CStr) -> i32 = "sandbox_check";
 }
 
 const SYS_CLOSE_RANGE: i64 = 436

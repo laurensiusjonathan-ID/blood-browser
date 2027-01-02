@@ -1,0 +1,65 @@
+/// macOS: a Seatbelt profile that denies by default (E00-S7).
+///
+/// `sandbox_init_with_parameters` is private API, as used by Chromium and WebKit. Apple
+/// may change it; a failed call stops the process like any other failure.
+///
+/// Gaps against Linux: no parent-death signal (end of input is the only one) and no
+/// address space limit, which macOS does not enforce.
+namespace browser.sandbox
+
+const RLIMIT_NOFILE_MAC: i32 = 8
+const ERROR_MAX: u64 = 512
+
+/// Pipes that are already open need no rule. Files, network, exec, fork, Mach lookups,
+/// sysctl and signals to others all fall under the default.
+const PROFILE_BASE: str = "(version 1)\n(deny default)\n(allow signal (target self))\n"
+const PROFILE_GRANT: str = "(allow file-read* (subpath (param \"GRANT\")))\n(allow file-read-metadata (literal \"/\"))\n"
+
+pub fn mac_profile(granted: bool) -> str {
+    if granted { "$PROFILE_BASE$PROFILE_GRANT" } else { PROFILE_BASE.clone() }
+}
+
+priv fn seatbelt(grant: Option<str>) needs { SandboxSys, std.mem.Arena } fails { ConfineError } {
+    // Blood has no `@target` on ordinary functions: this early return prunes the foreign calls.
+    if !(std.os.target() is .MacOs) { fail failed("unsupported", 0) }
+    let params: Vec<u64> = Vec.new()
+    try {
+        if grant is .Some(path) {
+            params.push(std.ffi.CStr.from_str("GRANT")?.as_ptr())
+            params.push(std.ffi.CStr.from_str(path)?.as_ptr())
+        }
+    } catch {
+        std.Malformed { .. } => fail failed("seatbelt", 0),
+    }
+    params.push(0)
+    let text = try { std.ffi.CStr.from_str(mac_profile(grant.is_some()))? } catch {
+        std.Malformed { .. } => fail failed("seatbelt", 0),
+    }
+    let error: u64 = 0
+    if SandboxSys.sandbox_init_with_parameters(text, 0, params.view_of(), mut error) != 0 {
+        let detail = ""
+        if error != 0 {
+            let message: Vec<u8> = Vec.filled(ERROR_MAX, 0)
+            let n = SandboxSys.strlcpy(mut message.items.slice_mut(0, ERROR_MAX), error, ERROR_MAX)
+            let len = std.num.min<u64>(n, ERROR_MAX - 1)
+            detail = std.text.from_utf8_slice(message.view_of()[0..len]) ?? "(not UTF-8)"
+            SandboxSys.sandbox_free_error(error)
+        }
+        fail ConfineError { layer: "seatbelt", errno: 0, detail }
+    }
+}
+
+priv fn confine_macos(policy: Policy) -> browser.ipc.Confined needs { SandboxSys } fails { ConfineError } {
+    if !(std.os.target() is .MacOs) { fail failed("unsupported", 0) }
+    check_parent(policy)?
+    // Seatbelt does not revoke open descriptors. Most numbers are not open: EBADF is expected.
+    for fd in 3..SandboxSys.getdtablesize() { let _ = SandboxSys.close(fd) }
+    limit(RLIMIT_CORE, 0, "rlimit_core")?
+    limit(RLIMIT_NOFILE_MAC, NOFILE_MAX, "rlimit_nofile")?
+    provide { std.mem.Arena } { seatbelt(policy.grant)? }
+    browser.ipc.Confined {
+        os: browser.ipc.OS_MACOS,
+        layers: browser.ipc.LAYER_PROCESS | browser.ipc.LAYER_RLIMITS | browser.ipc.LAYER_SEATBELT,
+        abi: 0,
+    }
+}

@@ -1,0 +1,87 @@
+namespace browser.sandbox
+
+/// Just enough classic BPF to run our own filter against made-up `seccomp_data`.
+fn run_filter(p: [SockFilter], arch: u32, nr: u32, arg0: u32, arg2: u32) -> u32 {
+    let a: u32 = 0
+    let pc: u64 = 0
+    while pc < p.len() {
+        let i = p[pc]
+        if i.code == 32 {
+            a = if i.k == 0 { nr } else if i.k == 4 { arch } else if i.k == 16 { arg0 } else { arg2 }
+        } else if i.code == 6 {
+            return i.k
+        } else {
+            let hit = if i.code == 21 { a == i.k } else if i.code == 53 { a >= i.k } else { (a & i.k) != 0 }
+            pc += if hit { i.jt.to_u64() } else { i.jf.to_u64() }
+        }
+        pc += 1
+    }
+    0
+}
+
+fn verdict(nr: u32, arg0: u32, arg2: u32) -> u32 {
+    let p = build_filter(1000)
+    run_filter(p.view_of(), AUDIT_ARCH_X86_64, nr, arg0, arg2)
+}
+
+test "foreign architecture is killed, even for an allowed number" {
+    let p = build_filter(1000)
+    assert run_filter(p.view_of(), 1073741827, 0, 0, 0) == RET_KILL_PROCESS
+    assert run_filter(p.view_of(), 3221225655, 0, 0, 0) == RET_KILL_PROCESS
+}
+
+test "x32 numbers are refused" {
+    assert verdict(1073741824, 0, 0) == RET_EPERM
+    assert verdict(1073741825, 0, 0) == RET_EPERM
+    assert verdict(4294967295, 0, 0) == RET_EPERM
+}
+
+test "process, network and kernel-surface calls are refused" {
+    // socket connect socketpair bind fork vfork execve kill ptrace mount umount2 tkill
+    // rt_sigqueueinfo prctl keyctl family perf_event_open open_by_handle_at setns
+    // process_vm_* rt_tgsigqueueinfo bpf execveat userfaultfd pidfd_send_signal io_uring_*
+    // new mount API pidfd_open openat2 mount_setattr fcntl ioctl open
+    let denied: Vec<u32> = [
+        41, 42, 53, 49, 57, 58, 59, 62, 101, 165, 166, 200, 129, 157, 248, 249, 250, 298, 304, 308,
+        310, 311, 297, 321, 322, 323, 424, 425, 426, 427, 428, 429, 430, 431, 432, 433, 434, 437,
+        442, 72, 16, 2,
+    ]
+    for nr in denied {
+        assert verdict(nr, 0, 0) == RET_EPERM
+    }
+}
+
+test "clone only with CLONE_THREAD, clone3 says ENOSYS" {
+    assert verdict(56, 17, 0) == RET_EPERM
+    assert verdict(56, 4001536, 0) == RET_ALLOW
+    assert verdict(435, 0, 0) == RET_ENOSYS
+}
+
+test "tgkill only reaches ourselves" {
+    assert verdict(234, 1000, 0) == RET_ALLOW
+    assert verdict(234, 999, 0) == RET_EPERM
+}
+
+test "openat is read-only" {
+    assert verdict(257, 0, 524288) == RET_ALLOW
+    assert verdict(257, 0, 65536) == RET_ALLOW
+    assert verdict(257, 0, 1) == RET_EPERM
+    assert verdict(257, 0, 2) == RET_EPERM
+    assert verdict(257, 0, 64) == RET_EPERM
+    assert verdict(257, 0, 512) == RET_EPERM
+    assert verdict(257, 0, 4259840) == RET_EPERM
+    assert verdict(257, 0, 2097152) == RET_EPERM
+}
+
+test "no stat by path" {
+    assert verdict(262, 0, 0) == RET_EPERM
+    assert verdict(332, 0, 0) == RET_EPERM
+    assert verdict(4, 0, 0) == RET_EPERM
+    assert verdict(6, 0, 0) == RET_EPERM
+}
+
+test "the allowlist is allowed" {
+    for nr in allowed_syscalls() {
+        assert verdict(nr, 0, 0) == RET_ALLOW
+    }
+}

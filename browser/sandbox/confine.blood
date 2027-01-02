@@ -1,0 +1,54 @@
+/// Confinement of the calling process (E00-S7).
+///
+/// Call `confine` once, first thing in `main`: before any thread exists and before the
+/// first read of stdin. A failure leaves the process partly confined, so the caller
+/// must exit at once. There is no weaker mode to fall back to.
+namespace browser.sandbox
+
+pub struct Policy {
+    /// The process that must be our parent, from argv.
+    pub parent: u64,
+    /// The one directory this process may read, or none. It must be a canonical path
+    /// that the controller owns.
+    pub grant: Option<str>,
+}
+
+/// The step that failed: one of `browser.ipc.confine_layers`. `detail` is what the
+/// system said (macOS only). It may hold a path, so production code does not print it.
+pub struct ConfineError {
+    pub layer: str,
+    pub errno: i32,
+    pub detail: str,
+}
+
+/// Enough for stdio, the setup below and a file or two.
+const NOFILE_MAX: u64 = 16
+/// Address space. The largest render needs under 128 MiB (measured on x86-64 Linux).
+const ADDRESS_SPACE_MAX: u64 = 268435456
+const RLIMIT_CORE: i32 = 4
+
+priv fn failed(layer: str, errno: i32) -> ConfineError {
+    ConfineError { layer: layer.clone(), errno, detail: "" }
+}
+
+pub fn confine(policy: Policy) -> browser.ipc.Confined needs { SandboxSys } fails { ConfineError } {
+    if policy.parent == 0 || policy.parent > 0x7fffffff { fail failed("parent", 0) }
+    if std.os.target() is .Linux {
+        confine_linux(policy)?
+    } else if std.os.target() is .MacOs {
+        confine_macos(policy)?
+    } else {
+        fail failed("unsupported", 0)
+    }
+}
+
+/// The parent may have died, or never have been who argv says.
+priv fn check_parent(policy: Policy) needs { SandboxSys } fails { ConfineError } {
+    if SandboxSys.getppid().to_i64() != policy.parent.to_i64() { fail failed("parent", 0) }
+}
+
+priv fn limit(resource: i32, value: u64, layer: str) needs { SandboxSys } fails { ConfineError } {
+    try { let _ = SandboxSys.setrlimit(resource, Rlimit { current: value, maximum: value })? } catch {
+        std.os.Errno { code } => fail failed(layer, code),
+    }
+}

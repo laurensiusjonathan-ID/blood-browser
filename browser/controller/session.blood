@@ -29,6 +29,8 @@ priv struct Session {
 /// Why an operation was denied. `fatal` faults end the child.
 @derive(Eq, Show, Copy) pub enum Fault {
     Spawn,
+    /// The child did not show that it is confined. Nothing was sent to it.
+    Unconfined,
     Timeout,
     Closed,
     Truncated,
@@ -56,6 +58,7 @@ priv struct Session {
 pub fn Fault.reason(f: Fault) -> str {
     match f {
         .Spawn => "spawn",
+        .Unconfined => "unconfined",
         .Timeout => "timeout",
         .Closed => "closed",
         .Truncated => "truncated",
