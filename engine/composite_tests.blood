@@ -13,7 +13,7 @@ test "composite over black matches the hand worked arithmetic" {
     assert Frame.pixel(f, 1, 1) == 0xFFFFFFFFu32
 }
 
-test "composite over white rounds half up per channel" {
+test "composite over white matches the hand worked arithmetic" {
     let f = composite(alpha_sample(), 0xFFFFFFFFu32)?
     assert f.stride == 8
     assert Frame.pixel(f, 0, 0) == 0xFFFFFFFFu32
@@ -29,6 +29,19 @@ test "composite output is opaque everywhere" {
             assert Frame.pixel(f, x.to_u32(), y.to_u32()) & 0xFFu32 == 0xFFu32
         }
     }
+}
+
+test "composite rounds middle values to the nearest byte" {
+    let pixels: Vec<u8> = Vec.new()
+    pixels.push(100)
+    pixels.push(200)
+    pixels.push(50)
+    pixels.push(1)
+    let f = Frame.new(1, 1, 4, move pixels)?
+    let over_black = composite(f, 0x000000FFu32)?
+    let over_white = composite(f, 0xFFFFFFFFu32)?
+    assert Frame.pixel(over_black, 0, 0) == 0x000100FFu32
+    assert Frame.pixel(over_white, 0, 0) == 0xFEFFFEFFu32
 }
 
 test "composite of an opaque frame keeps its colors" {

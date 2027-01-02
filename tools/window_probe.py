@@ -706,6 +706,14 @@ def exit_code(cases):
     return 0 if required <= passed else 3
 
 
+def clear_window_screens(screens_dir):
+    """Stale window screenshots go; frame_* ones belong to the frame probe."""
+    for path in screens_dir.glob("*.png"):
+        if path.name.startswith("frame_"):
+            continue
+        path.unlink()
+
+
 def main(argv=None):
     common.exit_on_signals()
     parser = argparse.ArgumentParser(prog="window_probe.py", description=__doc__)
@@ -718,8 +726,7 @@ def main(argv=None):
     screens_dir.mkdir(parents=True, exist_ok=True)
 
     (out_dir / "window.json").unlink(missing_ok=True)
-    for path in screens_dir.glob("*.png"):
-        path.unlink()
+    clear_window_screens(screens_dir)
     # After the cleanup, so that a failing xvfb-run leaves no old evidence.
     if os_key == "linux" and os.environ.get(XVFB_GUARD) != "1":
         return reexec_under_xvfb(argv if argv is not None else sys.argv[1:])

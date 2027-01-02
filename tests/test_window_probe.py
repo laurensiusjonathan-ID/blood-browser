@@ -239,6 +239,19 @@ class WindowCaseTests(unittest.TestCase):
         self.assertEqual(window_probe.processes_with_mark(app.mark), [])
 
 
+class ClearScreensTestCase(unittest.TestCase):
+    def test_cleanup_keeps_frame_probe_screenshots(self):
+        with tempfile.TemporaryDirectory() as d:
+            screens = Path(d)
+            window = screens / "open_initial.png"
+            frame = screens / "frame_initial.png"
+            for path in (window, frame):
+                path.touch()
+            window_probe.clear_window_screens(screens)
+            self.assertFalse(window.exists())
+            self.assertTrue(frame.exists())
+
+
 class ChangedColumnBandTestCase(unittest.TestCase):
     def test_empty_change_has_no_band(self):
         self.assertIsNone(window_probe.changed_column_band([]))
