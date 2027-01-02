@@ -359,6 +359,54 @@ class ArtifactScanTests(unittest.TestCase):
         _, f_short = asc.scan_paths([p_short], env={}, include_hostname=False)
         self.assertEqual(f_short, [])
 
+    def test_iccp_mluc_utf16be_and_control_char_split_secrets(self):
+        def build_icc_with_mluc(records):
+            header_size = 16 + len(records) * 12
+            rec_entries = bytearray()
+            str_blob = bytearray()
+            for lang_country, text in records:
+                enc = text.encode("utf-16-be")
+                rec_entries.extend(lang_country.encode("ascii"))
+                rec_entries.extend(struct.pack(">II", len(enc), header_size + len(str_blob)))
+                str_blob.extend(enc)
+            mluc = b"mluc\x00\x00\x00\x00" + struct.pack(">II", len(records), 12) + bytes(rec_entries) + bytes(str_blob)
+            return bytes(bytearray(128)) + struct.pack(">I", 1) + struct.pack(">4sII", b"desc", 144, len(mluc)) + mluc
+
+        # Control: normal display name in localized mluc records passes clean
+        icc_ok = build_icc_with_mluc([("enUS", "Display P3"), ("jaJP", "Apple Virtual Display")])
+        p_ok = self.tmp / "mluc_ok.png"
+        p_ok.write_bytes(_make_png([_png_chunk("iCCP", b"Display P3\x00\x00" + zlib.compress(icc_ok))]))
+        _, f_ok = asc.scan_paths([p_ok], env={"USER": "runner"}, include_hostname=False)
+        self.assertEqual(f_ok, [], f"control mluc failed: {f_ok}")
+
+        # Secret/home path in a non-first localized mluc record (UTF-16BE) is caught
+        icc_secret = build_icc_with_mluc([("enUS", "Display P3"), ("deDE", "/Users/alice/Display")])
+        p_sec = self.tmp / "mluc_secret.png"
+        p_sec.write_bytes(_make_png([_png_chunk("iCCP", b"Display P3\x00\x00" + zlib.compress(icc_secret))]))
+        _, f_sec = asc.scan_paths([p_sec], env={}, include_hostname=False)
+        self.assertTrue(
+            any(f["location"] == "chunk:iCCP:mluc" and f["rule"] == "home_path" for f in f_sec),
+            f"mluc UTF-16BE secret missed: {f_sec}",
+        )
+
+        # Non-ASCII localized secret + JSON credential in mluc UTF-16BE is caught
+        icc_json = build_icc_with_mluc([("frFR", '{"Authorization": "Bearer opaquevalue123"}')])
+        p_js = self.tmp / "mluc_json.png"
+        p_js.write_bytes(_make_png([_png_chunk("iCCP", b"ICC\x00\x00" + zlib.compress(icc_json))]))
+        _, f_js = asc.scan_paths([p_js], env={}, include_hostname=False)
+        self.assertTrue(any(f["location"] == "chunk:iCCP:mluc" and f["rule"] == "credential_key" for f in f_js), f_js)
+
+        # Token and home path split by control characters (e.g. BEL \x07) in plain text and JSON
+        p_bel = self.tmp / "bel_token.txt"
+        p_bel.write_text("ghp_0123456789\x07abcdef0123456789abcdef\n", encoding="utf-8")
+        _, f_bel = asc.scan_paths([p_bel], env={}, include_hostname=False)
+        self.assertTrue(any(f["rule"] == "token" for f in f_bel), f"BEL-split token missed: {f_bel}")
+
+        p_bel_json = self.tmp / "bel_token.json"
+        p_bel_json.write_text('{"reason": "/Users/\\u0007alice/work"}\n', encoding="utf-8")
+        _, f_bj = asc.scan_paths([p_bel_json], env={}, include_hostname=False)
+        self.assertTrue(any(f["rule"] == "home_path" for f in f_bj), f"JSON BEL-split path missed: {f_bj}")
+
     def test_runs_under_faked_darwin_arm64_platform(self):
         (self.tmp / "ok.json").write_text('{"ok": true}\n', encoding="utf-8")
         with mock.patch.object(common, "os_key", return_value="macos"), mock.patch.object(

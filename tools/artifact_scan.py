@@ -31,6 +31,7 @@ import common  # noqa: E402
 PNG_SIGNATURE = bytes([137, 80, 78, 71, 13, 10, 26, 10])
 MAX_DECOMPRESSED_BYTES = 16 * 1024 * 1024
 MAX_JSON_NESTING_DEPTH = 5
+CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]+")
 
 # Common OS/CI nouns that legitimately appear in English prose or os_version
 # strings ("Ubuntu 24.04", "ci_runner_not_reference_device"). Even when USER
@@ -225,6 +226,10 @@ def scan_text(text, literals, regexes):
     variants = [text]
     if "\\n" in text or "\\t" in text or "\\r" in text:
         variants.append(text.replace("\\n", "\n").replace("\\t", "\t").replace("\\r", "\r"))
+    for sample in list(variants):
+        no_ctrl = CONTROL_CHARS_RE.sub("", sample)
+        if no_ctrl != sample and no_ctrl not in variants:
+            variants.append(no_ctrl)
 
     for sample in variants:
         for rule, pattern in STATIC_RULES:
@@ -354,6 +359,35 @@ def scan_text_and_json(text, literals, regexes):
     return hits
 
 
+def _extract_icc_mluc_strings(icc):
+    """Extract UTF-16BE localized strings from every `mluc` tag in an ICC profile."""
+    if len(icc) < 132:
+        return []
+    (tag_count,) = struct.unpack(">I", icc[128:132])
+    if tag_count > 10000 or 132 + tag_count * 12 > len(icc):
+        return []
+    out = []
+    seen_tags = set()
+    for i in range(tag_count):
+        base = 132 + i * 12
+        _, off, size = struct.unpack(">4sII", icc[base : base + 12])
+        if size < 16 or off + size > len(icc) or (off, size) in seen_tags:
+            continue
+        seen_tags.add((off, size))
+        tag = icc[off : off + size]
+        if tag[:4] != b"mluc":
+            continue
+        rec_count, rec_size = struct.unpack(">II", tag[8:16])
+        if rec_size < 12 or rec_count > 10000 or 16 + rec_count * rec_size > len(tag):
+            continue
+        for r in range(rec_count):
+            ro = 16 + r * rec_size
+            rlen, roff = struct.unpack(">II", tag[ro + 4 : ro + 12])
+            if rlen > 0 and roff + rlen <= len(tag):
+                out.append(tag[roff : roff + rlen].decode("utf-16-be", "replace"))
+    return out
+
+
 def extract_png_text_segments(data):
     """Validate PNG framing/CRCs and yield (location, text) for every metadata/text chunk."""
     if len(data) < 8 or data[:8] != PNG_SIGNATURE:
@@ -437,6 +471,8 @@ def extract_png_text_segments(data):
             inflated = _decompress_bounded(body[nul + 2 :])
             segments.append(("chunk:iCCP", profile_name))
             segments.append(("chunk:iCCP", inflated.decode("latin-1")))
+            for mluc_text in _extract_icc_mluc_strings(inflated):
+                segments.append(("chunk:iCCP:mluc", mluc_text))
         elif ctype == "eXIf":
             segments.append(("chunk:eXIf", body.decode("latin-1")))
         elif ctype not in STANDARD_BINARY_PNG_CHUNKS:
