@@ -34,7 +34,8 @@ def manifest(name, deps=(), entry=None):
 
 class DepgraphTestCase(unittest.TestCase):
     def setUp(self):
-        if not common.compiler_path().is_file():
+        compiler = common.TOOLCHAIN_DIR / common.load_pin()["version"] / "blood"
+        if not compiler.is_file():
             self.skipTest("pinned compiler not installed; run tools/toolchain.py install")
 
     def make_workspace(self, members, broken=None):
