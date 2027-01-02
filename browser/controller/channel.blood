@@ -4,6 +4,9 @@
 /// from the header, before its payload is buffered: framing, size, session, origin,
 /// request id; then, for a request from the child, operation and permission.
 ///
+/// No channel exists without a confined child: `Channel.open` is the only way to make
+/// one, and it ends a child that is not confined before any request (E00-S7).
+///
 /// Any fault that is `Fault.fatal` kills the child's process group and reaps it
 /// before the call returns, so a failed channel leaves nothing behind.
 namespace browser.controller
@@ -49,6 +52,9 @@ pub struct Channel {
     sent: u64,
     pending: Vec<Pending>,
     next_request: u64,
+    /// Requests and bytes this child was sent.
+    dispatched: u64,
+    bytes_sent: u64,
     effects: u64,
     discarded: u64,
     stderr_len: u64,
@@ -65,7 +71,9 @@ priv fn new_session_id() -> u64 needs { std.sys.Random } fails { Fault } {
     if id == 0 { 1 } else { id }
 }
 
-/// Starts `program` and waits for its Ready message.
+/// Starts `program`, waits for its Ready message and checks that it is confined. A child
+/// that fails any of this is killed, the fault is `.Unconfined` and `launch` says why.
+/// This holds for every child, so also for the one that replaces a crashed one.
 ///
 /// The child gets `env` as its whole environment (`KEY=VALUE` strings; empty by
 /// default) and argv `<controller pid> args..`.
@@ -76,9 +84,18 @@ pub fn Channel.open(
     move policy: Policy,
     move resources: Vec<Resource>,
     ready_ns: u64,
+    mut launch: Launch,
 ) -> Channel needs { std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, ControllerSys }
     fails { Fault }
 {
+    launch = Launch.new()
+    if browser.ipc.required_layers(this_os()) == 0 {
+        launch.cause = "unsupported"
+        std.sys.Stdio.eprintln("controller: denied by=controller op=ready reason=unsupported")
+        fail .Unconfined
+    }
+    // Until there is a child, the only cause.
+    launch.cause = "spawn"
     let id = new_session_id()?
     let Policy { origin, grants, lifetime_ns } = move policy
     let command = std.sys.command(program)
@@ -96,6 +113,7 @@ pub fn Channel.open(
         fail .Spawn
     }
     let child_pid = std.sys.IoChild.pid(child)
+    launch.pid = child_pid
     let channel = Channel {
         child_pid,
         child: .Some(move child),
@@ -107,6 +125,8 @@ pub fn Channel.open(
         sent: 0,
         pending: Vec.new(),
         next_request: 1,
+        dispatched: 0,
+        bytes_sent: 0,
         effects: 0,
         discarded: 0,
         stderr_len: 0,
@@ -115,10 +135,21 @@ pub fn Channel.open(
         decisions: Vec.new(),
     }
     let ready: std.Result<Vec<u8>, Fault> = try channel.drive(0, ready_ns, false)
-    if ready is .Err(fault) {
-        channel.record("controller", browser.ipc.OP_NONE, false, fault.reason())
-        let _ = channel.close()
-        fail fault
+    launch.cause = match ready {
+        .Ok(claim) => {
+            launch.claim = try browser.ipc.decode_ready(claim.view_of())
+            unconfined_cause(channel.pid(), claim.view_of())
+        },
+        .Err(fault) => fault.reason().clone(),
+    }
+    launch.dispatched = channel.dispatched
+    launch.bytes_sent = channel.bytes_sent
+    if !launch.cause.is_empty() {
+        channel.record("controller", browser.ipc.OP_NONE, false, launch.cause)
+        channel.end(.Unconfined)
+        let summary = channel.close()
+        launch.exit = summary.exit.clone()
+        fail .Unconfined
     }
     channel
 }
@@ -127,6 +158,9 @@ pub fn Channel.open(
 pub fn Channel.pid(channel: Channel) -> u32 {
     if channel.child is .Some(child) { std.sys.IoChild.pid(child) } else { 0 }
 }
+
+/// Requests sent to this child so far.
+pub fn Channel.dispatched(channel: Channel) -> u64 { channel.dispatched }
 
 pub fn Channel.alive(channel: Channel) -> bool { channel.child.is_some() }
 
@@ -244,6 +278,7 @@ priv fn Channel.start_request(mut channel: Channel, op: u8, payload: [u8], timer
         channel.end(fault)
         fail fault
     }
+    channel.dispatched += 1
     channel.send_now()
     id
 }
@@ -432,6 +467,7 @@ priv fn Channel.flush(mut channel: Channel, mut child: std.sys.IoChild) -> u64 f
         },
     }
     channel.sent += n
+    channel.bytes_sent += n
     if channel.sent == channel.outbox.len() {
         channel.outbox.clear()
         channel.sent = 0
@@ -471,7 +507,7 @@ priv fn Channel.check_header(channel: Channel, h: browser.ipc.Header, target: u6
     if target == 0 {
         // Before Ready there is no request, so nothing else is acceptable.
         if !(h.kind is .Ready) { fail .Framing }
-        if len != 0 { fail .Size }
+        if len != browser.ipc.READY_LEN { fail .Size }
         if h.session != 0 { fail .Session }
         if h.origin != 0 { fail .Origin }
         if h.request != 0 || h.op != browser.ipc.OP_NONE { fail .RequestId }
@@ -628,8 +664,12 @@ priv fn Channel.finish(mut channel: Channel, move child: std.sys.IoChild)
 priv fn Channel.log_end(channel: Channel, reason: str) needs { std.sys.Stdio } {
     let codes = ""
     let kept = std.text.from_utf8_slice(channel.stderr_kept.view_of()) ?? ""
-    for code in [browser.ipc.CODE_HARDEN, browser.ipc.CODE_PROTOCOL, browser.ipc.CODE_IO] {
+    for code in [browser.ipc.CODE_PROTOCOL, browser.ipc.CODE_IO] {
         if kept.contains(code) { codes.push(" $code") }
+    }
+    for layer in browser.ipc.confine_layers() {
+        // The newline keeps one name from matching inside another.
+        if kept.contains("${browser.ipc.CODE_CONFINE}$layer\n") { codes.push(" confine_failed:$layer") }
     }
     std.sys.Stdio.eprintln("controller: child ended reason=$reason stderr_bytes=${channel.stderr_len} codes=[${codes.trim()}]")
 }
@@ -641,6 +681,8 @@ priv fn Channel.end(mut channel: Channel, fault: Fault) needs { std.sys.Process,
 
 /// What is left of a channel once it is closed.
 pub struct Summary {
+    /// Requests sent to this child.
+    pub dispatched: u64,
     /// Times a resource was actually opened for this child.
     pub effects: u64,
     /// Late replies to cancelled requests that were read and thrown away.
@@ -667,10 +709,10 @@ priv fn Channel.shutdown(mut channel: Channel) needs { std.sys.Process, std.sys.
 pub fn Channel.close(move channel: Channel) -> Summary needs { std.sys.Process, std.sys.Clock, std.sys.Stdio, ControllerSys } {
     let owned = move channel
     owned.shutdown()
-    let Channel { child, effects, discarded, stderr_len, exit, decisions, .. } = move owned
+    let Channel { child, dispatched, effects, discarded, stderr_len, exit, decisions, .. } = move owned
     if move child is .Some(extra) {
         let pid = std.sys.IoChild.pid(extra)
         let _ = end_child(move extra, pid)
     }
-    Summary { effects, discarded, stderr_bytes: stderr_len, exit, decisions }
+    Summary { dispatched, effects, discarded, stderr_bytes: stderr_len, exit, decisions }
 }

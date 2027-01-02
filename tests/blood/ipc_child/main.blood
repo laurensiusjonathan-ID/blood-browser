@@ -1,7 +1,7 @@
 /// A child that misbehaves on purpose (E00-S6). argv: `<controller pid> <mode>`.
 ///
-/// It does none of the renderer's startup hygiene, so what it sees of the
-/// environment and descriptors is exactly what the controller handed it.
+/// Snapshot inherited descriptors and arrange hostile S6 process states
+/// before confinement. Only then send Ready and accept requests.
 namespace testchild.ipc
 
 pub extern service ChildSys {
@@ -18,7 +18,7 @@ pub extern service ChildSys {
     @target(os = "linux", os = "macos")
     fn getpid() -> i32 = "getpid";
     @target(os = "linux", os = "macos")
-    fn kill(pid: i32, signal: i32) -> i32 = "kill";
+    fn raise_signal(signal: i32) -> i32 = "raise";
     @target(os = "linux")
     fn prctl(option: i32, ...a: u64, b: u64, c: u64, d: u64) -> i32 = "prctl";
     @target(os = "linux")
@@ -186,7 +186,7 @@ priv fn tracer() needs { std.sys.Stdio, std.sys.Clock, ChildSys } fails { std.sy
 }
 
 /// Stops under `ptrace`, which a parent's wait reports although the process is alive.
-priv fn stop_traced() needs { ChildSys } fails { Stop } {
+priv fn ask_to_trace() needs { ChildSys } fails { Stop } {
     let asked = if std.os.target() is .Linux {
         ChildSys.linux_ptrace(PTRACE_TRACEME, 0, 0, 0) == 0
     } else if std.os.target() is .MacOs {
@@ -194,8 +194,12 @@ priv fn stop_traced() needs { ChildSys } fails { Stop } {
     } else {
         false
     }
+    if !asked { fail .Protocol }
+}
+
+priv fn stop_traced() needs { ChildSys } fails { Stop } {
     let signal: i32 = if std.os.target() is .Linux { 19 } else { 17 }
-    if !asked || ChildSys.kill(ChildSys.getpid(), signal) != 0 { fail .Protocol }
+    if ChildSys.raise_signal(signal) != 0 { fail .Protocol }
 }
 
 /// Asks for `big` as often as allowed and answers, twice, without reading anything.
@@ -217,8 +221,8 @@ priv fn never_read(h: browser.ipc.Header, body: [u8])
 }
 
 /// One answer per request, each mode breaking exactly one rule.
-priv fn answer(mode: str, message: Message, served: u64) -> bool
-    needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Process, ChildSys }
+priv fn answer(mode: str, message: Message, served: u64, inherited: std.bytes.Bytes, helper: u32) -> bool
+    needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, ChildSys }
     fails { std.sys.IoError, browser.ipc.DecodeError, browser.ipc.LimitError, Stop }
 {
     let h = message.header
@@ -292,7 +296,7 @@ priv fn answer(mode: str, message: Message, served: u64) -> bool
     } else if mode == "env_dump" {
         reply(h, environment().view_of())?
     } else if mode == "fd_list" {
-        reply(h, descriptors().view_of())?
+        reply(h, inherited.view_of())?
     } else if mode == "garbage_stderr" {
         let junk = std.bytes.Bytes.new()
         for _ in 0..8192 { junk.push_str("\x1b[31mSYNTHETIC-STDERR-GARBAGE\n") }
@@ -312,21 +316,16 @@ priv fn answer(mode: str, message: Message, served: u64) -> bool
             std.time.sleep(std.time.millis(100))
         }
     } else if mode == "escape_hang" {
-        escape_group()?
         hang()
     } else if mode == "escape_close" {
-        escape_group()?
         reply(h, body)?
         hang()
     } else if mode == "traced_hang" {
-        traced()?
         hang()
     } else if mode == "traced_close" {
-        traced()?
         reply(h, body)?
         hang()
     } else if mode == "stopped_hang" {
-        escape_group()?
         stop_traced()?
         hang()
     } else if mode == "stopped_close" {
@@ -337,23 +336,35 @@ priv fn answer(mode: str, message: Message, served: u64) -> bool
         never_read(h, body)?
         hang()
     } else if mode == "grandchild" {
-        reply(h, std.bytes.of_str("${grandchild()?}").view_of())?
+        reply(h, std.bytes.of_str("${helper}").view_of())?
     } else {
         reply(h, body)?
     }
     true
 }
 
-priv fn serve(mode: str)
-    needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Process, ChildSys }
+priv fn serve(mode: str, parent: u64)
+    needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Process, ChildSys, browser.sandbox.SandboxSys }
     fails { std.sys.IoError, browser.ipc.DecodeError, browser.ipc.LimitError, Stop }
 {
+    let inherited = descriptors()
+    let helper: u32 = if mode == "grandchild" { grandchild()? } else { 0 }
+    if mode.starts_with("escape_") || mode == "stopped_hang" { escape_group()? }
+    if mode.starts_with("traced_") { traced()? }
+    if mode.starts_with("stopped_") { ask_to_trace()? }
+    let confined =
+        browser.sandbox.confine(browser.sandbox.Policy { parent, grant: .None }) catch {
+            browser.sandbox.ConfineError { layer, .. } => {
+                std.sys.Stdio.eprintln("${browser.ipc.CODE_CONFINE}$layer")
+                fail .Protocol
+            },
+        }
     if mode == "no_ready" {
         hang()
         return
     }
     let ready = browser.ipc.Header { kind: .Ready, op: browser.ipc.OP_NONE, session: 0, origin: 0, request: 0, len: 0 }
-    put(browser.ipc.encode_header(ready).view_of())?
+    send(ready, browser.ipc.encode_ready(confined).view_of())?
     if mode == "stop_reading" {
         hang()
         return
@@ -361,12 +372,12 @@ priv fn serve(mode: str)
     let served: u64 = 0
     loop {
         let .Some(message) = read_message()? else { return }
-        if !answer(mode, message, served)? { return }
+        if !answer(mode, message, served, inherited, helper)? { return }
         served += 1
     }
 }
 
-priv fn run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, ChildSys }
+priv fn run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, ChildSys, browser.sandbox.SandboxSys }
     fails { std.sys.IoError, browser.ipc.DecodeError, browser.ipc.LimitError, Stop }
 {
     let args = std.os.args()
@@ -375,12 +386,12 @@ priv fn run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.P
         tracer()?
         return 0
     }
-    serve(args[1])?
+    serve(args[1], std.num.parse_u64(args[0]) ?? 0)?
     0
 }
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process } {
-    provide { ChildSys } {
+    provide { ChildSys, browser.sandbox.SandboxSys } {
         run() catch {
             std.sys.IoError { .. } => 5,
             browser.ipc.DecodeError.ShortHeader => 4,

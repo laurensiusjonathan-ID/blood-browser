@@ -33,7 +33,6 @@ pub const OP_RENDER: u8 = 2
 pub const OP_READ_RESOURCE: u8 = 3
 
 /// The fixed diagnostics a child may write to stderr. The controller logs only these.
-pub const CODE_HARDEN: str = "BBR-HARDEN"
 pub const CODE_PROTOCOL: str = "BBR-PROTOCOL"
 pub const CODE_IO: str = "BBR-IO"
 

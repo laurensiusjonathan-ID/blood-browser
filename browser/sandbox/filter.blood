@@ -1,0 +1,100 @@
+/// The seccomp filter: an x86-64 allowlist, everything else fails with EPERM (E00-S7).
+namespace browser.sandbox
+
+/// `struct sock_filter`.
+@repr(C)
+@derive(Copy)
+pub struct SockFilter {
+    pub code: u16,
+    pub jt: u8,
+    pub jf: u8,
+    pub k: u32,
+}
+
+const LD_W_ABS: u16 = 32      // BPF_LD | BPF_W | BPF_ABS
+const JEQ: u16 = 21           // BPF_JMP | BPF_JEQ | BPF_K
+const JGE: u16 = 53           // BPF_JMP | BPF_JGE | BPF_K
+const JSET: u16 = 69          // BPF_JMP | BPF_JSET | BPF_K
+const RET: u16 = 6            // BPF_RET | BPF_K
+
+pub const RET_KILL_PROCESS: u32 = 2147483648   // 0x80000000
+pub const RET_ALLOW: u32 = 2147418112          // 0x7fff0000
+pub const RET_EPERM: u32 = 327681              // 0x00050000 | 1
+pub const RET_ENOSYS: u32 = 327718             // 0x00050000 | 38
+
+pub const AUDIT_ARCH_X86_64: u32 = 3221225534  // 0xC000003E
+const X32_BIT: u32 = 1073741824                // 0x40000000
+const CLONE_THREAD: u32 = 65536
+/// O_WRONLY | O_RDWR | O_CREAT | O_TRUNC | __O_TMPFILE | O_PATH. Landlock does not restrict
+/// O_PATH, which with fstat would reveal any file's metadata.
+const OPEN_DENIED_FLAGS: u32 = 6292035
+
+// Offsets in `struct seccomp_data` (little endian: these are the low words).
+const OFF_NR: u32 = 0
+const OFF_ARCH: u32 = 4
+const OFF_ARG0: u32 = 16
+const OFF_ARG2: u32 = 32
+
+/// Everything else gets EPERM. x86-64 numbers.
+pub fn allowed_syscalls() -> Vec<u32> {
+    [
+        0, 1, 3,        // read write close
+        5,              // fstat; no stat-by-path, Landlock would not restrict it
+        8, 17, 217,     // lseek pread64 getdents64
+        9, 10, 11, 12, 25, 28,  // mmap mprotect munmap brk mremap madvise
+        13, 14, 15, 131,        // rt_sigaction rt_sigprocmask rt_sigreturn sigaltstack
+        7, 271,                 // poll ppoll
+        24, 35, 230, 219,       // sched_yield nanosleep clock_nanosleep restart_syscall
+        39, 186, 204, 228,      // getpid gettid sched_getaffinity clock_gettime
+        202, 273, 334,          // futex set_robust_list rseq (threads)
+        318,                    // getrandom
+        60, 231,                // exit exit_group
+    ]
+}
+
+priv fn stmt(code: u16, k: u32) -> SockFilter {
+    SockFilter { code, jt: 0, jf: 0, k }
+}
+
+priv fn jump(code: u16, k: u32, jt: u8, jf: u8) -> SockFilter {
+    SockFilter { code, jt, jf, k }
+}
+
+/// Builds the allowlist filter for the process `self_pid`.
+pub fn build_filter(self_pid: u32) -> Vec<SockFilter> {
+    let p: Vec<SockFilter> = []
+    // Architecture first: a 32-bit entry (int 0x80) has different numbers.
+    p.push(stmt(LD_W_ABS, OFF_ARCH))
+    p.push(jump(JEQ, AUDIT_ARCH_X86_64, 1, 0))
+    p.push(stmt(RET, RET_KILL_PROCESS))
+    p.push(stmt(LD_W_ABS, OFF_NR))
+    p.push(jump(JGE, X32_BIT, 0, 1))
+    p.push(stmt(RET, RET_EPERM))
+    // clone3 passes flags by pointer, which BPF cannot read: ENOSYS makes glibc use clone.
+    p.push(jump(JEQ, 435, 0, 1))
+    p.push(stmt(RET, RET_ENOSYS))
+    // clone: threads only.
+    p.push(jump(JEQ, 56, 0, 4))
+    p.push(stmt(LD_W_ABS, OFF_ARG0))
+    p.push(jump(JSET, CLONE_THREAD, 0, 1))
+    p.push(stmt(RET, RET_ALLOW))
+    p.push(stmt(RET, RET_EPERM))
+    // tgkill: only our own thread group (abort() needs it).
+    p.push(jump(JEQ, 234, 0, 4))
+    p.push(stmt(LD_W_ABS, OFF_ARG0))
+    p.push(jump(JEQ, self_pid, 0, 1))
+    p.push(stmt(RET, RET_ALLOW))
+    p.push(stmt(RET, RET_EPERM))
+    // openat: read-only, real opens. openat2 and open are not on the list.
+    p.push(jump(JEQ, 257, 0, 4))
+    p.push(stmt(LD_W_ABS, OFF_ARG2))
+    p.push(jump(JSET, OPEN_DENIED_FLAGS, 0, 1))
+    p.push(stmt(RET, RET_EPERM))
+    p.push(stmt(RET, RET_ALLOW))
+    for nr in allowed_syscalls() {
+        p.push(jump(JEQ, nr, 0, 1))
+        p.push(stmt(RET, RET_ALLOW))
+    }
+    p.push(stmt(RET, RET_EPERM))
+    p
+}

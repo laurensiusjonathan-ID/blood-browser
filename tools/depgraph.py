@@ -64,6 +64,10 @@ def chain_violations(headless, members, chain):
         out.append((chain, "forbidden_dependency"))
     if chain[0] == "browser.ipc" and len(chain) == 2:
         out.append((chain, "ipc_dependency"))
+    if chain[0] == "browser.sandbox" and chain[1] != "browser.ipc":
+        out.append((chain, "sandbox_dependency"))
+    if chain[0] == "browser.renderer" and chain[-1] == "browser.controller":
+        out.append((chain, "renderer_controller_dependency"))
     if not chain[0].startswith("testchild.") and any(n.startswith("testchild.") for n in chain[1:]):
         out.append((chain, "test_child_dependency"))
     return out
@@ -84,6 +88,12 @@ def find_violations(graph, fetched_chains):
     chains.extend(fetched_chains)
 
     violations = []
+    renderer = "browser.renderer"
+    if renderer in members and not any(
+        d["name"] == "browser.sandbox" and d["kind"] == "workspace"
+        for m in graph["members"] if m["name"] == renderer for d in m.get("deps", [])
+    ):
+        violations.append(([renderer], "missing_sandbox", "depgraph: missing_sandbox: browser.renderer"))
     lines = set()
     for chain in chains:
         for bad_chain, reason in chain_violations(headless, members, chain):

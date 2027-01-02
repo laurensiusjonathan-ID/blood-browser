@@ -1,0 +1,74 @@
+/// Integration driver for tools/sandbox_probe.py. Every launch goes through
+/// the same Channel.open, including the deliberately false Ready.
+namespace browser.controller.probe
+
+@derive(std.Json)
+priv struct Observation {
+    mode: str,
+    fault: str,
+    cause: str,
+    sent: u64,
+    dispatched: u64,
+    pid: u32,
+    exit: str,
+    reaped: bool,
+    abi: u32,
+    layers: u32,
+    reply: str,
+}
+
+priv fn observe(program: str, arg: str, mode: str, origin: u64)
+    needs { std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, browser.controller.ControllerSys }
+{
+    let launch = browser.controller.Launch.new()
+    let policy = browser.controller.Policy { origin, grants: Vec.new(), lifetime_ns: LIFE_NS }
+    let args: Vec<str> = if mode == "renderer" { [] } else { [arg.clone()] }
+    if mode == "descriptor" { args.push("descriptor") }
+    let opened: std.Result<browser.controller.Channel, browser.controller.Fault> = try browser.controller.Channel.open(
+        program, args.view_of(), [], move policy, Vec.new(), OK_NS, mut launch,
+    )
+    let out = Observation {
+        mode: mode.clone(), cause: launch.cause.clone(), fault: "", sent: launch.bytes_sent,
+        dispatched: launch.dispatched, pid: launch.pid, exit: launch.exit.clone(), abi: 0, layers: 0, reply: "", reaped: false,
+    }
+    if launch.claim is .Some(c) { out.abi = c.abi; out.layers = c.layers }
+    match move opened {
+        .Err(f) => out.fault = f.reason().clone(),
+        .Ok(channel) => {
+            out.pid = channel.pid()
+            let result: std.Result<Vec<u8>, browser.controller.Fault> = try channel.call(browser.ipc.OP_PING, [42], OK_NS)
+            if result is .Ok(bytes) { out.reply = std.enc.hex_str(bytes.view_of()) }
+            if mode == "crash" {
+                let second: std.Result<Vec<u8>, browser.controller.Fault> = try channel.call(browser.ipc.OP_PING, [1], OK_NS)
+                if second is .Err(f) { out.fault = f.reason().clone() }
+            } else if mode == "cancel" {
+                let id = channel.begin(browser.ipc.OP_PING, [2]) ?? 0
+                if id != 0 { channel.cancel(id); out.fault = "cancelled" }
+            }
+            let summary = channel.close()
+            out.exit = summary.exit.clone()
+            out.dispatched = summary.dispatched
+        },
+    }
+    // Check while this controller is still alive. Reparenting on its exit
+    // could otherwise hide a zombie from the outside observer.
+    if std.os.target() is .Linux && out.pid > 1 {
+        out.reaped = !(std.sys.Fs.exists("/proc/${out.pid}") ?? true)
+    }
+    std.sys.Stdio.write_out(std.bytes.of_str("${std.json.encode(out)}\n").view_of()) catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("probe: the harness is gone"),
+    }
+}
+
+priv fn sandbox_cases(program: str, dir: str, mode: str) -> u8
+    needs { std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, browser.controller.ControllerSys }
+{
+    if mode == "crash" || mode == "cancel" {
+        observe(program, "$dir/old", mode, 1)
+        observe(program, "$dir/current", "replacement", 2)
+    } else {
+        let fixture = mode == "descriptor" || mode == "sandbox"
+        observe(program, if fixture { "$dir/current" } else { mode.clone() }, mode, 1)
+    }
+    0
+}

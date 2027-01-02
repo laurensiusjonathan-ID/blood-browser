@@ -4,6 +4,6 @@ Package {
     name: "testchild.ipc"
     entry: "testchild.ipc.main"
     caps: [.Stdio, .Env, .Clock, .Process]
-    deps: [Dep { name: "browser.ipc" }]
-    ffi: Ffi { symbols: ["fcntl", "close", "getppid", "getpgid", "setpgid", "getpid", "kill", "prctl", "ptrace"] }
+    deps: [Dep { name: "browser.ipc" }, Dep { name: "browser.sandbox", allow_ffi: true }]
+    ffi: Ffi { symbols: ["fcntl", "close", "getppid", "getpgid", "setpgid", "getpid", "raise", "prctl", "ptrace"] }
 }

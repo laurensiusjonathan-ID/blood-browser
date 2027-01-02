@@ -1,0 +1,13 @@
+/// Confines the calling process with the system's own mechanisms (E00-S7). Foreign calls
+/// only, no C files. Nothing here can be switched off.
+Package {
+    name: "browser.sandbox"
+    caps: []
+    deps: [Dep { name: "browser.ipc" }]
+    ffi: Ffi {
+        symbols: [
+            "syscall", "prctl", "memset", "getppid", "getpid", "open", "read", "close", "setrlimit",
+            "proc_pidinfo", "sandbox_init_with_parameters", "sandbox_free_error", "strlcpy",
+        ]
+    }
+}

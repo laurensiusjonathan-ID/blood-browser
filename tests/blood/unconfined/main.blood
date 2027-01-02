@@ -1,0 +1,43 @@
+/// Separate negative control. With a controller, lie in Ready and wait.
+namespace testchild.unconfined
+
+pub extern service MacFixture {
+    @target(os = "macos")
+    fn install(profile: std.ffi.CStr, flags: u64, error: u64) -> i32 = "sandbox_init";
+}
+
+/// A valid but deliberately incomplete system policy. No file is opened
+/// or network traffic sent. The controller must query these permissions.
+priv fn prepare(mode: str) -> bool needs { MacFixture, testchild.operations.Raw } {
+    if std.os.target() is .Linux && mode == "nnp" {
+        return (testchild.operations.Raw.call(157, 38, 1, 0, 0, 0, 0) ?? -1) == 0
+    }
+    if std.os.target() is .MacOs {
+        if mode == "outside" {
+            return MacFixture.install(c"(version 1)(deny default)(allow file-read-data (literal \"/private/etc/passwd\"))", 0, 0) == 0
+        }
+        if mode == "network" {
+            return MacFixture.install(c"(version 1)(deny default)(allow network-outbound)", 0, 0) == 0
+        }
+    }
+    true
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
+    let a = std.os.args()
+    if a.len() == 5 {
+        provide { testchild.operations.Raw } { return testchild.operations.run(a) }
+    }
+    if a.len() != 2 { return 2 }
+    provide { MacFixture, testchild.operations.Raw } {
+        if !prepare(a[1]) { return 6 }
+    }
+    let linux = std.os.target() is .Linux
+    let c = browser.ipc.Confined { os: if linux { 1 } else { 2 }, layers: if linux { 31 } else { 41 }, abi: if linux { 1 } else { 0 } }
+    if a.len() == 2 && a[1] == "wrong" { c.layers = 0 }
+    let buf = std.bytes.Bytes.new()
+    try {
+        testchild.operations.ready(c)?
+        if std.sys.Stdio.read_in_max(mut buf, 1)? == 0 { 0 } else { 9 }
+    } catch { _ => { std.sys.Stdio.eprintln("probe: protocol failure"); 5 } }
+}

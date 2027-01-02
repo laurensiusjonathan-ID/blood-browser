@@ -1,5 +1,5 @@
 /// The Blood Browser workspace: one engine, several clients (E00-S2).
 Workspace {
-    members: ["engine", "browser/headless", "browser/desktop", "bloodwright", "probe", "browser/ipc", "browser/renderer", "browser/controller", "tests/blood/ipc_child"]
+    members: ["engine", "browser/headless", "browser/desktop", "bloodwright", "probe", "browser/ipc", "browser/renderer", "browser/controller", "tests/blood/ipc_child", "browser/sandbox", "tests/blood/operations", "tests/blood/sandbox", "tests/blood/unconfined"]
     toolchain: "0.0.30"
 }

@@ -1,0 +1,165 @@
+/// Linux: no_new_privs, Landlock, rlimits and seccomp, in that order (E00-S7).
+///
+/// Landlock decides which files can be read. Seccomp refuses everything else: writes,
+/// sockets, new processes, signals and ptrace. Neither covers the other's part.
+namespace browser.sandbox
+
+const SYS_SECCOMP: i64 = 317
+const SYS_CLOSE_RANGE: i64 = 436
+const SYS_LANDLOCK_CREATE: i64 = 444
+const SYS_LANDLOCK_ADD_RULE: i64 = 445
+const SYS_LANDLOCK_RESTRICT: i64 = 446
+
+const PR_SET_PDEATHSIG: i32 = 1
+const PR_SET_NO_NEW_PRIVS: i32 = 38
+const SIGKILL: u64 = 9
+const RLIMIT_NOFILE: i32 = 7
+const RLIMIT_AS: i32 = 9
+const O_CLOEXEC: i32 = 524288
+/// O_PATH | O_DIRECTORY | O_CLOEXEC
+const OPEN_GRANT: i32 = 2097152 | 65536 | 524288
+
+/// The oldest Landlock that covers files. Later ones add rights, handled when present.
+const LANDLOCK_ABI_MIN: u64 = 1
+const READ_FILE: u64 = 4
+const READ_DIR: u64 = 8
+
+priv fn keep<T>(_v: T) {}
+
+/// Every filesystem right that `abi` knows. A handled right is denied unless granted.
+pub fn fs_rights(abi: u64) -> u64 {
+    let rights: u64 = (1 << 13) - 1            // v1: EXECUTE .. MAKE_SYM
+    if abi >= 2 { rights |= 1 << 13 }          // REFER
+    if abi >= 3 { rights |= 1 << 14 }          // TRUNCATE
+    if abi >= 5 { rights |= 1 << 15 }          // IOCTL_DEV
+    if abi >= 9 { rights |= 1 << 16 }          // RESOLVE_UNIX
+    rights
+}
+
+pub fn net_rights(abi: u64) -> u64 {
+    let rights: u64 = 0
+    if abi >= 4 { rights |= 3 }                // BIND_TCP, CONNECT_TCP
+    if abi >= 10 { rights |= 12 }              // BIND_UDP, CONNECT_SEND_UDP
+    rights
+}
+
+pub fn scope_rights(abi: u64) -> u64 {
+    if abi >= 6 { 3 } else { 0 }               // ABSTRACT_UNIX_SOCKET, SIGNAL
+}
+
+/// How much of `RulesetAttr` a kernel with `abi` accepts.
+pub fn attr_size(abi: u64) -> u64 {
+    if abi >= 6 { 24 } else if abi >= 4 { 16 } else { 8 }
+}
+
+/// The value of the `Threads:` line of a /proc status file, or 0.
+pub fn parse_threads(status: str) -> u64 {
+    for line in status.lines() {
+        if line.starts_with("Threads:") {
+            return std.num.parse_u64(line["Threads:".len()..line.len()].trim()) ?? 0
+        }
+    }
+    0
+}
+
+/// Below ABI 8 Landlock confines only the calling thread, so there must be no other.
+priv fn check_single_thread() needs { SandboxSys } fails { ConfineError } {
+    let fd: i32 = try { SandboxSys.open(c"/proc/self/status", O_CLOEXEC, 0)? } catch {
+        std.os.Errno { code } => fail failed("threads", code),
+    }
+    defer { let _ = SandboxSys.close(fd) }
+    let text = std.bytes.Bytes.new()
+    let chunk: Vec<u8> = Vec.filled(4096, 0)
+    loop {
+        let n: i64 = try { SandboxSys.read(fd, mut chunk.items.slice_mut(0, 4096))? } catch {
+            std.os.Errno { code } => fail failed("threads", code),
+        }
+        if n == 0 { break }
+        text.push_bytes(chunk.view_of()[0..n.to_u64()])
+    }
+    if parse_threads(text.to_str() ?? "") != 1 { fail failed("threads", 0) }
+}
+
+priv fn landlock(grant: Option<str>, abi: u64) needs { SandboxSys } fails { ConfineError } {
+    let attr = RulesetAttr {
+        handled_access_fs: fs_rights(abi),
+        handled_access_net: net_rights(abi),
+        scoped: scope_rights(abi),
+    }
+    let ruleset: i64 = try { SandboxSys.landlock_create(SYS_LANDLOCK_CREATE, attr, attr_size(abi), 0)? } catch {
+        std.os.Errno { code } => fail failed("landlock_create", code),
+    }
+    defer { let _ = SandboxSys.close(ruleset.to_i32()) }
+    // Without a grant there is no rule, and every handled right is denied everywhere.
+    if grant is .Some(path) { allow_directory(ruleset, path)? }
+    // ABI 8 can apply to every thread; below that there is only one, as checked.
+    let flags: u32 = if abi >= 8 { 8 } else { 0 }
+    try { let _ = SandboxSys.landlock_restrict(SYS_LANDLOCK_RESTRICT, ruleset, flags)? } catch {
+        std.os.Errno { code } => fail failed("landlock_restrict", code),
+    }
+}
+
+priv fn allow_directory(ruleset: i64, path: str) needs { SandboxSys } fails { ConfineError } {
+    let dir: i32 = try { provide { std.mem.Arena } { SandboxSys.open(std.ffi.CStr.from_str(path)?, OPEN_GRANT, 0)? } } catch {
+        std.Malformed { .. } => fail failed("landlock_grant", 0),
+        std.os.Errno { code } => fail failed("landlock_grant", code),
+    }
+    defer { let _ = SandboxSys.close(dir) }
+    let rule = PathBeneath { allowed_access: READ_FILE | READ_DIR, parent_fd: dir }
+    try { let _ = SandboxSys.landlock_add_rule(SYS_LANDLOCK_ADD_RULE, ruleset, 1, rule, 0)? } catch {
+        std.os.Errno { code } => fail failed("landlock_rule", code),
+    }
+}
+
+priv fn install_seccomp() needs { SandboxSys } fails { ConfineError } {
+    let filter = build_filter(SandboxSys.getpid().to_u32())
+    // Blood frees after the last use, and `prog` holds only an address.
+    defer keep(filter)
+    let len = filter.len()
+    let prog = SockFprog { len: len.to_u16(), filter: SandboxSys.memset(mut filter.items.slice_mut(0, len), 0, 0) }
+    // SECCOMP_SET_MODE_FILTER = 1, SECCOMP_FILTER_FLAG_TSYNC = 1.
+    let rc: i64 = try { SandboxSys.seccomp(SYS_SECCOMP, 1, 1, prog)? } catch {
+        std.os.Errno { code } => fail failed("seccomp", code),
+    }
+    // With TSYNC a positive result is the id of a thread that was left out.
+    if rc != 0 { fail failed("seccomp", 0) }
+}
+
+priv fn confine_linux(policy: Policy) -> browser.ipc.Confined needs { SandboxSys } fails { ConfineError } {
+    // The filter holds x86-64 numbers.
+    if !(std.os.host_cpu() is .X86_64) { fail failed("unsupported", 0) }
+    // The kernel kills this process when the thread that spawned it ends.
+    try { let _ = SandboxSys.prctl(PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0)? } catch {
+        std.os.Errno { code } => fail failed("pdeathsig", code),
+    }
+    // After prctl, so a parent that died before it took effect is noticed.
+    check_parent(policy)?
+    // Neither Landlock nor seccomp revokes a descriptor that is already open.
+    try { let _ = SandboxSys.close_range(SYS_CLOSE_RANGE, 3, std.u32.MAX, 0)? } catch {
+        std.os.Errno { code } => fail failed("close_fds", code),
+    }
+    check_single_thread()?
+    try { let _ = SandboxSys.prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)? } catch {
+        std.os.Errno { code } => fail failed("no_new_privs", code),
+    }
+    // LANDLOCK_CREATE_RULESET_VERSION = 1
+    let version: i64 = try { SandboxSys.landlock_version(SYS_LANDLOCK_CREATE, 0, 0, 1)? } catch {
+        std.os.Errno { code } => fail failed("landlock_abi", code),
+    }
+    if version < LANDLOCK_ABI_MIN.to_i64() { fail failed("landlock_abi", 0) }
+    landlock(policy.grant, version.to_u64())?
+    limit(RLIMIT_CORE, 0, "rlimit_core")?
+    limit(RLIMIT_NOFILE, NOFILE_MAX, "rlimit_nofile")?
+    limit(RLIMIT_AS, ADDRESS_SPACE_MAX, "rlimit_as")?
+    // Last: it refuses the calls above.
+    install_seccomp()?
+    browser.ipc.Confined {
+        os: browser.ipc.OS_LINUX,
+        layers: browser.ipc.LAYER_PROCESS
+            | browser.ipc.LAYER_NO_NEW_PRIVS
+            | browser.ipc.LAYER_LANDLOCK
+            | browser.ipc.LAYER_RLIMITS
+            | browser.ipc.LAYER_SECCOMP,
+        abi: version.to_u32(),
+    }
+}
