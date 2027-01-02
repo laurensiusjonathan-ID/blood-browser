@@ -1,0 +1,676 @@
+/// One child, one pipe pair, one session (E00-S6).
+///
+/// Every byte from the child is untrusted. Each message is checked in this order,
+/// from the header, before its payload is buffered: framing, size, session, origin,
+/// request id; then, for a request from the child, operation and permission.
+///
+/// Any fault that is `Fault.fatal` kills the child's process group and reaps it
+/// before the call returns, so a failed channel leaves nothing behind.
+namespace browser.controller
+
+/// Stderr a child may write over its whole life.
+pub const STDERR_MAX: u64 = 65536
+/// Requests a child may make while it serves one call.
+pub const NESTED_MAX: u64 = 16
+/// Cancelled requests whose replies may still be on the way.
+const CANCELLED_MAX: u64 = 8
+const DECISIONS_MAX: u64 = 256
+/// Bytes that may wait for a child to read them: every reply one call can ask for,
+/// every cancelled request, the live one and a spare for their short errors.
+const BACKLOG_MAX: u64 = (NESTED_MAX + CANCELLED_MAX + 2) * (browser.ipc.HEADER_LEN + browser.ipc.DEFAULT_MAX)
+
+const READ_SLICE_NS: u64 = 5000000
+const WRITE_SLICE_NS: u64 = 1000000
+const EXIT_WAIT_NS: u64 = 200000000
+const CLOSE_WAIT_NS: u64 = 500000000
+
+@derive(Copy)
+priv struct Pending {
+    id: u64,
+    op: u8,
+    /// Nonzero only for a render: the size the reply must describe.
+    width: u32,
+    height: u32,
+    /// The exact reply length of a render.
+    expect: u64,
+    nested: u64,
+    cancelled: bool,
+}
+
+pub struct Channel {
+    child: Option<std.sys.IoChild>,
+    /// Kept here because std forgets it when it takes a stopped child for a finished one.
+    child_pid: u32,
+    session: Session,
+    resources: Vec<Resource>,
+    age: std.time.Timer,
+    inbox: std.bytes.Bytes,
+    outbox: std.bytes.Bytes,
+    sent: u64,
+    pending: Vec<Pending>,
+    next_request: u64,
+    effects: u64,
+    discarded: u64,
+    stderr_len: u64,
+    stderr_kept: std.bytes.Bytes,
+    exit: str,
+    decisions: Vec<Decision>,
+}
+
+priv fn new_session_id() -> u64 needs { std.sys.Random } fails { Fault } {
+    let bytes = std.sys.Random.bytes(8) catch { std.os.Errno { .. } => [] }
+    if bytes.len() != 8 { fail .Spawn }
+    let id: u64 = 0
+    for byte in bytes { id = (id << 8) | byte.to_u64() }
+    if id == 0 { 1 } else { id }
+}
+
+/// Starts `program` and waits for its Ready message.
+///
+/// The child gets `env` as its whole environment (`KEY=VALUE` strings; empty by
+/// default) and argv `<controller pid> args..`.
+pub fn Channel.open(
+    program: str,
+    args: [str],
+    env: [str],
+    move policy: Policy,
+    move resources: Vec<Resource>,
+    ready_ns: u64,
+) -> Channel needs { std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, ControllerSys }
+    fails { Fault }
+{
+    let id = new_session_id()?
+    let Policy { origin, grants, lifetime_ns } = move policy
+    let command = std.sys.command(program)
+    std.sys.arg(mut command, "${ControllerSys.getpid()}")
+    for a in args { std.sys.arg(mut command, a) }
+    let entries: Vec<str> = Vec.new()
+    for entry in env { entries.push(entry.clone()) }
+    // `.None` would hand the child our whole environment.
+    command.env = .Some(move entries)
+    seal_descriptors()?
+    let spawned: std.Result<std.sys.IoChild, std.sys.IoError> =
+        try std.sys.spawn_io(command, std.sys.SpawnOptions.piped())
+    let .Ok(child) = move spawned else {
+        std.sys.Stdio.eprintln("controller: denied by=controller op=ready reason=spawn")
+        fail .Spawn
+    }
+    let child_pid = std.sys.IoChild.pid(child)
+    let channel = Channel {
+        child_pid,
+        child: .Some(move child),
+        session: Session { id, origin, grants, lifetime_ns },
+        resources: move resources,
+        age: std.time.Timer.start(),
+        inbox: std.bytes.Bytes.new(),
+        outbox: std.bytes.Bytes.new(),
+        sent: 0,
+        pending: Vec.new(),
+        next_request: 1,
+        effects: 0,
+        discarded: 0,
+        stderr_len: 0,
+        stderr_kept: std.bytes.Bytes.new(),
+        exit: "",
+        decisions: Vec.new(),
+    }
+    let ready: std.Result<Vec<u8>, Fault> = try channel.drive(0, ready_ns, false)
+    if ready is .Err(fault) {
+        channel.record("controller", browser.ipc.OP_NONE, false, fault.reason())
+        let _ = channel.close()
+        fail fault
+    }
+    channel
+}
+
+/// The child's process id, or 0 once it is gone.
+pub fn Channel.pid(channel: Channel) -> u32 {
+    if channel.child is .Some(child) { std.sys.IoChild.pid(child) } else { 0 }
+}
+
+pub fn Channel.alive(channel: Channel) -> bool { channel.child.is_some() }
+
+/// Times a resource was actually opened for this child.
+pub fn Channel.privileged_effects(channel: Channel) -> u64 { channel.effects }
+
+priv fn Channel.record(mut channel: Channel, by: str, op: u8, allowed: bool, reason: str) needs { std.sys.Stdio } {
+    if !allowed { std.sys.Stdio.eprintln("controller: denied by=$by op=${op_name(op)} reason=$reason") }
+    if channel.decisions.len() < DECISIONS_MAX {
+        channel.decisions.push(Decision { by: by.clone(), op: op_name(op).clone(), allowed, reason: reason.clone() })
+    }
+}
+
+priv fn Channel.find_pending(channel: Channel, id: u64) -> u64 fails { Fault } {
+    for i in 0..channel.pending.len() {
+        if channel.pending[i].id == id { return i }
+    }
+    fail .RequestId
+}
+
+priv fn Channel.drop_pending(mut channel: Channel, at: u64) {
+    let rest: Vec<Pending> = Vec.new()
+    for i in 0..channel.pending.len() {
+        if i != at {
+            let p = channel.pending[i]
+            rest.push(Pending {
+                id: p.id,
+                op: p.op,
+                width: p.width,
+                height: p.height,
+                expect: p.expect,
+                nested: p.nested,
+                cancelled: p.cancelled,
+            })
+        }
+    }
+    channel.pending = move rest
+}
+
+/// Queues a request and returns its id. Only one request may be live at a time.
+///
+/// `Busy` is not fatal. With `CANCELLED_MAX` cancelled requests still unanswered, each
+/// call reads at most 64 KiB of late replies and never waits, so after cancelled large
+/// renders the caller may have to try again several times.
+pub fn Channel.begin(mut channel: Channel, op: u8, payload: [u8]) -> u64
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Stdio, ControllerSys }
+    fails { Fault }
+{
+    channel.start_request(op, payload, std.time.Timer.start(), std.u64.MAX)?
+}
+
+priv fn Channel.start_request(mut channel: Channel, op: u8, payload: [u8], timer: std.time.Timer, deadline_ns: u64) -> u64
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Stdio, ControllerSys }
+    fails { Fault }
+{
+    if channel.child.is_none() {
+        channel.record("controller", op, false, "ended")
+        fail .Ended
+    }
+    if std.time.Timer.elapsed_ns(channel.age) >= channel.session.lifetime_ns {
+        channel.record("controller", op, false, "expired")
+        channel.end(.Expired)
+        fail .Expired
+    }
+    for p in channel.pending {
+        if !p.cancelled {
+            channel.record("controller", op, false, "busy")
+            fail .Busy
+        }
+    }
+    if channel.pending.len() >= CANCELLED_MAX {
+        // No live request. Process only what is available now, using the same
+        // header checks and cancellation denials as wait, before assigning an id.
+        let spent = std.num.min<u64>(std.time.Timer.elapsed_ns(timer), deadline_ns)
+        let drained: std.Result<Vec<u8>, Fault> = try channel.drive(channel.next_request, deadline_ns - spent, true)
+        if drained is .Err(fault) {
+            channel.record("controller", op, false, fault.reason())
+            fail fault
+        }
+        if channel.pending.len() >= CANCELLED_MAX {
+            channel.record("controller", op, false, "busy")
+            fail .Busy
+        }
+    }
+    let width: u32 = 0
+    let height: u32 = 0
+    let expect: u64 = 0
+    let fits = payload.len() <= browser.ipc.DEFAULT_MAX
+    if fits && op == browser.ipc.OP_RENDER {
+        let sized: Option<(u32, u32, u64)> = try {
+            let wanted = browser.ipc.decode_render_request(payload)?
+            (wanted.width, wanted.height, browser.ipc.render_reply_len(wanted.width, wanted.height)?)
+        }
+        if sized is .Some((w, h, total)) {
+            width = w
+            height = h
+            expect = total
+        }
+    }
+    if !fits || (op == browser.ipc.OP_RENDER && expect == 0) {
+        channel.record("controller", op, false, "limit")
+        fail .Limit
+    }
+    if std.time.Timer.elapsed_ns(channel.age) >= channel.session.lifetime_ns || std.time.Timer.elapsed_ns(timer) >= deadline_ns {
+        channel.record("controller", op, false, "timeout")
+        channel.end(.Timeout)
+        fail .Timeout
+    }
+    let id = channel.next_request
+    channel.next_request += 1
+    channel.pending.push(Pending { id, op, width, height, expect, nested: 0, cancelled: false })
+    let queued: std.Result<(), Fault> = try channel.queue(.Request, op, id, payload)
+    if queued is .Err(fault) {
+        channel.record("controller", op, false, fault.reason())
+        channel.end(fault)
+        fail fault
+    }
+    channel.send_now()
+    id
+}
+
+/// Writes what the pipe takes at once, so the child can start before `wait`. A
+/// broken pipe is left for `wait` to report.
+priv fn Channel.send_now(mut channel: Channel) needs { std.sys.Process, std.sys.Clock, ControllerSys } {
+    let taken = std.mem.replace(mut channel.child, .None)
+    let .Some(child) = move taken else { return }
+    let _ = channel.flush(mut child) ?? 0
+    channel.put_back(move child)
+}
+
+/// The reply to `id` will be read, size checked and thrown away.
+pub fn Channel.cancel(mut channel: Channel, id: u64) {
+    for i in 0..channel.pending.len() {
+        if channel.pending[i].id == id { channel.pending[i].cancelled = true }
+    }
+}
+
+/// Reads until the reply to `id`, serving the child's requests on the way.
+/// `deadline_ns` covers the whole exchange: writes, reads and nested requests.
+pub fn Channel.wait(mut channel: Channel, id: u64, deadline_ns: u64) -> Vec<u8>
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Stdio, ControllerSys }
+    fails { Fault }
+{
+    if channel.child.is_none() {
+        channel.record("controller", browser.ipc.OP_NONE, false, "ended")
+        fail .Ended
+    }
+    // Only the live request can be waited for: an unknown, answered or cancelled id
+    // would otherwise block until the deadline and cost the child its life.
+    let op = browser.ipc.OP_NONE
+    let live = false
+    for p in channel.pending {
+        if p.id == id && !p.cancelled {
+            op = p.op
+            live = true
+        }
+    }
+    if !live {
+        channel.record("controller", browser.ipc.OP_NONE, false, "limit")
+        fail .Limit
+    }
+    let reply: std.Result<Vec<u8>, Fault> = try channel.drive(id, deadline_ns, false)
+    match move reply {
+        .Ok(payload) => {
+            channel.record("controller", op, true, "ok")
+            payload
+        },
+        .Err(fault) => {
+            channel.record("controller", op, false, fault.reason())
+            fail fault
+        },
+    }
+}
+
+/// `begin` and `wait`.
+pub fn Channel.call(mut channel: Channel, op: u8, payload: [u8], deadline_ns: u64) -> Vec<u8>
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Stdio, ControllerSys }
+    fails { Fault }
+{
+    let timer = std.time.Timer.start()
+    let id = channel.start_request(op, payload, timer, deadline_ns)?
+    let spent = std.num.min<u64>(std.time.Timer.elapsed_ns(timer), deadline_ns)
+    channel.wait(id, deadline_ns - spent)?
+}
+
+/// Returns a borrowed-out child to the channel. The slot is empty at that point;
+/// a second child there would be killed, never dropped.
+priv fn Channel.put_back(mut channel: Channel, move child: std.sys.IoChild) needs { std.sys.Process, std.sys.Clock, ControllerSys } {
+    let old = move channel.child
+    channel.child = .Some(move child)
+    if move old is .Some(extra) {
+        let pid = std.sys.IoChild.pid(extra)
+        let _ = end_child(move extra, pid)
+    }
+}
+
+/// Runs the exchange for `target` (0: the Ready message) and ends the child on a
+/// fatal fault.
+priv fn Channel.drive(mut channel: Channel, target: u64, deadline_ns: u64, poll_only: bool) -> Vec<u8>
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Stdio, ControllerSys }
+    fails { Fault }
+{
+    // `IoChild` is linear: take it out, borrow it, then put it back or consume it.
+    let taken = std.mem.replace(mut channel.child, .None)
+    let .Some(child) = move taken else { fail .Ended }
+    let result: std.Result<Vec<u8>, Fault> = try channel.pump(mut child, target, deadline_ns, poll_only)
+    match move result {
+        .Ok(payload) => {
+            channel.put_back(move child)
+            payload
+        },
+        .Err(fault) => {
+            if fault.fatal() {
+                channel.reap(move child, fault)
+            } else {
+                channel.put_back(move child)
+            }
+            fail fault
+        },
+    }
+}
+
+priv fn Channel.pump(mut channel: Channel, mut child: std.sys.IoChild, target: u64, deadline_ns: u64, poll_only: bool) -> Vec<u8>
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio }
+    fails { Fault }
+{
+    let timer = std.time.Timer.start()
+    let age = std.time.Timer.elapsed_ns(channel.age)
+    if age >= channel.session.lifetime_ns { fail .Expired }
+    let budget = std.num.min<u64>(deadline_ns, channel.session.lifetime_ns - age)
+    let polls: u64 = 0
+    loop {
+        if std.time.Timer.elapsed_ns(timer) >= budget { fail .Timeout }
+        channel.bound_stderr(mut child)?
+        if channel.take_messages(target, timer, budget)? is .Some(payload) { return payload.clone() }
+        let spent = std.time.Timer.elapsed_ns(timer)
+        if spent >= budget { fail .Timeout }
+        if poll_only {
+            if channel.pending.len() < CANCELLED_MAX || polls >= CANCELLED_MAX { return [] }
+            polls += 1
+        }
+        let wrote = channel.flush(mut child)?
+        let slice = if poll_only || wrote > 0 {
+            0u64
+        } else if channel.sent < channel.outbox.len() {
+            WRITE_SLICE_NS
+        } else {
+            READ_SLICE_NS
+        }
+        let read: std.Result<u64, std.sys.IoError> = try std.sys.IoChild.read_stdout_within(
+            mut child,
+            mut channel.inbox,
+            std.num.min<u64>(slice, budget - spent),
+        )
+        let ended = match read {
+            .Ok(n) => n == 0,
+            .Err(e) => {
+                if !(e.kind is .TimedOut) { fail .Io }
+                if poll_only { return [] }
+                false
+            },
+        }
+        if ended {
+            channel.bound_stderr(mut child)?
+            if channel.inbox.is_empty() { fail .Closed }
+            fail .Truncated
+        }
+    }
+}
+
+/// Counts stderr and keeps at most `STDERR_MAX` bytes of it, only to find known codes.
+/// Stops as soon as the limit is passed, so a child that never stops writing cannot
+/// hold the controller here.
+priv fn Channel.drain_stderr(mut channel: Channel, mut child: std.sys.IoChild) {
+    while channel.stderr_len <= STDERR_MAX {
+        let chunk = std.bytes.Bytes.new()
+        // A poll that finds nothing fails with TimedOut.
+        let n = std.sys.IoChild.read_stderr_within(mut child, mut chunk, 0) ?? 0
+        if n == 0 { return }
+        channel.stderr_len += chunk.len()
+        if channel.stderr_len <= STDERR_MAX { channel.stderr_kept.push_bytes(chunk.view_of()) }
+    }
+}
+
+/// `drain_stderr`, failing once the child has written too much.
+priv fn Channel.bound_stderr(mut channel: Channel, mut child: std.sys.IoChild) fails { Fault } {
+    channel.drain_stderr(mut child)
+    if channel.stderr_len > STDERR_MAX { fail .StderrLimit }
+}
+
+/// Writes what the pipe will take now; `IoChild.write_all` has no per-call deadline.
+priv fn Channel.flush(mut channel: Channel, mut child: std.sys.IoChild) -> u64 fails { Fault } {
+    if channel.sent >= channel.outbox.len() { return 0 }
+    let n = try {
+        std.sys.IoChild.write_some(mut child, channel.outbox.view_of()[channel.sent..channel.outbox.len()])?
+    } catch {
+        std.sys.IoError { kind, .. } => if kind is .WouldBlock {
+            0
+        } else if kind is .BrokenPipe {
+            fail .Closed
+        } else {
+            fail .Io
+        },
+    }
+    channel.sent += n
+    if channel.sent == channel.outbox.len() {
+        channel.outbox.clear()
+        channel.sent = 0
+    }
+    n
+}
+
+/// Fails once the child has left too much unread. A child may answer without ever
+/// reading, so no deadline would end such a session.
+priv fn Channel.queue(mut channel: Channel, kind: browser.ipc.Kind, op: u8, request: u64, payload: [u8])
+    fails { Fault }
+{
+    let waiting = channel.outbox.len() - channel.sent
+    if waiting + browser.ipc.HEADER_LEN + payload.len() > BACKLOG_MAX { fail .Backlog }
+    if channel.sent >= BACKLOG_MAX {
+        // Drop what is already written, so a slow reader cannot grow the buffer either.
+        let rest = std.bytes.Bytes.new()
+        rest.push_bytes(channel.outbox.view_of()[channel.sent..channel.outbox.len()])
+        channel.outbox = move rest
+        channel.sent = 0
+    }
+    let header = browser.ipc.Header {
+        kind,
+        op,
+        session: channel.session.id,
+        origin: channel.session.origin,
+        request,
+        len: payload.len().to_u32(),
+    }
+    channel.outbox.push_bytes(browser.ipc.encode_header(header).view_of())
+    channel.outbox.push_bytes(payload)
+}
+
+/// The checks that need only the header. Nothing of the payload is looked at yet.
+priv fn Channel.check_header(channel: Channel, h: browser.ipc.Header, target: u64) fails { Fault } {
+    let len = h.len.to_u64()
+    if target == 0 {
+        // Before Ready there is no request, so nothing else is acceptable.
+        if !(h.kind is .Ready) { fail .Framing }
+        if len != 0 { fail .Size }
+        if h.session != 0 { fail .Session }
+        if h.origin != 0 { fail .Origin }
+        if h.request != 0 || h.op != browser.ipc.OP_NONE { fail .RequestId }
+        return
+    }
+    if h.kind is .Ready { fail .Framing }
+    let known: Option<u64> = try channel.find_pending(h.request)
+    if h.kind is .Request {
+        if len > browser.ipc.DEFAULT_MAX { fail .Size }
+    } else if h.kind is .Error {
+        if len > browser.ipc.ERROR_MAX { fail .Size }
+    } else if known is .Some(at) && channel.pending[at].op == browser.ipc.OP_RENDER {
+        if len != channel.pending[at].expect { fail .Size }
+    } else if len > browser.ipc.DEFAULT_MAX {
+        fail .Size
+    }
+    if h.session != channel.session.id { fail .Session }
+    if h.origin != channel.session.origin { fail .Origin }
+    let .Some(at) = known else { fail .RequestId }
+    if h.kind is .Request {
+        // A child asks only on behalf of the call being served, or one since cancelled.
+        if h.request != target && !channel.pending[at].cancelled { fail .RequestId }
+    } else if h.op != channel.pending[at].op {
+        fail .RequestId
+    }
+}
+
+/// Handles every whole message in the inbox; returns the reply to `target` if seen.
+priv fn Channel.take_messages(mut channel: Channel, target: u64, timer: std.time.Timer, budget: u64)
+    -> Option<Vec<u8>>
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio }
+    fails { Fault }
+{
+    loop {
+        if std.time.Timer.elapsed_ns(timer) >= budget { fail .Timeout }
+        if channel.inbox.len() < browser.ipc.HEADER_LEN { return .None }
+        let decoded: std.Result<browser.ipc.Header, browser.ipc.DecodeError> =
+            try browser.ipc.decode(channel.inbox.view_of()[0..browser.ipc.HEADER_LEN])
+        let .Ok(h) = decoded else { fail .Framing }
+        channel.check_header(h, target)?
+        let end = browser.ipc.HEADER_LEN + h.len.to_u64()
+        if channel.inbox.len() < end { return .None }
+        let payload = channel.inbox.view_of()[browser.ipc.HEADER_LEN..end].to_vec()
+        let rest = std.bytes.Bytes.new()
+        rest.push_bytes(channel.inbox.view_of()[end..channel.inbox.len()])
+        channel.inbox = move rest
+
+        if h.kind is .Ready { return .Some(move payload) }
+        if h.kind is .Request {
+            if std.time.Timer.elapsed_ns(timer) >= budget { fail .Timeout }
+            channel.serve(h, payload.view_of())?
+            continue
+        }
+        let at = channel.find_pending(h.request)?
+        let width = channel.pending[at].width
+        let height = channel.pending[at].height
+        let cancelled = channel.pending[at].cancelled
+        channel.drop_pending(at)
+        if cancelled {
+            channel.discarded += 1
+            channel.record("controller", h.op, false, "cancelled")
+            continue
+        }
+        if h.kind is .Error { fail .Refused }
+        if h.op == browser.ipc.OP_RENDER {
+            let checked: std.Result<(), browser.ipc.LimitError> =
+                try browser.ipc.check_frame(payload.view_of(), width, height)
+            if checked is .Err(_) { fail .Descriptor }
+        }
+        return .Some(move payload)
+    }
+}
+
+/// A request from the child. A denial is answered with an Error and opens nothing.
+priv fn Channel.serve(mut channel: Channel, h: browser.ipc.Header, payload: [u8])
+    needs { std.sys.Fs, std.sys.Stdio }
+    fails { Fault }
+{
+    let at = channel.find_pending(h.request)?
+    channel.pending[at].nested += 1
+    if channel.pending[at].nested > NESTED_MAX { fail .Flood }
+
+    let verdict: std.Result<Vec<u8>, str> = channel.decide(h.op, payload, channel.pending[at].cancelled)
+    match move verdict {
+        .Ok(content) => {
+            channel.record("child", h.op, true, "ok")
+            channel.queue(.Reply, h.op, h.request, content.view_of())?
+        },
+        .Err(reason) => {
+            channel.record("child", h.op, false, reason)
+            channel.queue(.Error, h.op, h.request, std.bytes.of_str(reason).view_of())?
+        },
+    }
+}
+
+priv fn Channel.decide(mut channel: Channel, op: u8, payload: [u8], cancelled: bool) -> std.Result<Vec<u8>, str>
+    needs { std.sys.Fs }
+{
+    if cancelled { return .Err("cancelled") }
+    if op != browser.ipc.OP_READ_RESOURCE { return .Err("unknown_op") }
+    let text: std.Result<str, std.Malformed> = try std.text.from_utf8_slice(payload)
+    let .Ok(name) = text else { return .Err("denied") }
+    if !channel.session.grants.contains(name) { return .Err("denied") }
+    for i in 0..channel.resources.len() {
+        if channel.resources[i].name != name { continue }
+        // Counted before the open, so no attempt goes unseen.
+        channel.effects += 1
+        let content: std.Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(channel.resources[i].path)
+        let .Ok(bytes) = move content else { return .Err("io") }
+        if bytes.len() > browser.ipc.DEFAULT_MAX { return .Err("too_large") }
+        return .Ok(move bytes)
+    }
+    .Err("not_found")
+}
+
+/// Kills the process group, reaps, and logs lengths and known codes only.
+priv fn Channel.reap(mut channel: Channel, move child: std.sys.IoChild, fault: Fault)
+    needs { std.sys.Process, std.sys.Clock, std.sys.Stdio, ControllerSys }
+{
+    // A child that closed its pipes may be exiting: give it a moment to say how.
+    if fault is .Closed | .Truncated { channel.note_exit(mut child, EXIT_WAIT_NS) }
+    channel.drain_stderr(mut child)
+    channel.finish(move child)
+    channel.pending = Vec.new()
+    channel.inbox.clear()
+    channel.outbox.clear()
+    channel.sent = 0
+    channel.log_end(fault.reason())
+}
+
+priv fn Channel.note_exit(mut channel: Channel, mut child: std.sys.IoChild, wait_ns: u64) {
+    // Unknown: std saw the child stop, not end. `finish` still kills it.
+    if (std.sys.IoChild.wait_within(mut child, wait_ns) ?? .None) is .Some(exit) {
+        channel.exit = match exit {
+            .Code { code } => "code $code",
+            .Signal { number } => "signal $number",
+            _ => "unknown",
+        }
+    }
+}
+
+/// The last step for every child. A tracer can keep a dead child from being reaped; that
+/// is logged and reported, never waited for.
+priv fn Channel.finish(mut channel: Channel, move child: std.sys.IoChild)
+    needs { std.sys.Process, std.sys.Clock, std.sys.Stdio, ControllerSys }
+{
+    if !end_child(move child, channel.child_pid) {
+        channel.exit = "unreaped"
+        std.sys.Stdio.eprintln("controller: child not reaped in time")
+    }
+    channel.child_pid = 0
+}
+
+priv fn Channel.log_end(channel: Channel, reason: str) needs { std.sys.Stdio } {
+    let codes = ""
+    let kept = std.text.from_utf8_slice(channel.stderr_kept.view_of()) ?? ""
+    for code in [browser.ipc.CODE_HARDEN, browser.ipc.CODE_PROTOCOL, browser.ipc.CODE_IO] {
+        if kept.contains(code) { codes.push(" $code") }
+    }
+    std.sys.Stdio.eprintln("controller: child ended reason=$reason stderr_bytes=${channel.stderr_len} codes=[${codes.trim()}]")
+}
+
+priv fn Channel.end(mut channel: Channel, fault: Fault) needs { std.sys.Process, std.sys.Clock, std.sys.Stdio, ControllerSys } {
+    let taken = std.mem.replace(mut channel.child, .None)
+    if move taken is .Some(child) { channel.reap(move child, fault) }
+}
+
+/// What is left of a channel once it is closed.
+pub struct Summary {
+    /// Times a resource was actually opened for this child.
+    pub effects: u64,
+    /// Late replies to cancelled requests that were read and thrown away.
+    pub discarded: u64,
+    pub stderr_bytes: u64,
+    /// "code N", "signal N", "unreaped" when a tracer hides the dead child, "unknown" when
+    /// it stopped itself, or "" when the controller killed it unasked.
+    pub exit: str,
+    pub decisions: Vec<Decision>,
+}
+
+priv fn Channel.shutdown(mut channel: Channel) needs { std.sys.Process, std.sys.Clock, std.sys.Stdio, ControllerSys } {
+    let taken = std.mem.replace(mut channel.child, .None)
+    let .Some(child) = move taken else { return }
+    std.sys.IoChild.close_stdin(mut child)
+    channel.note_exit(mut child, CLOSE_WAIT_NS)
+    channel.drain_stderr(mut child)
+    channel.finish(move child)
+    if channel.stderr_len > 0 || channel.exit == "unreaped" { channel.log_end("closed_by_controller") }
+}
+
+/// Closes stdin, waits briefly for the child to leave, then kills what is left of its
+/// process group and reaps. Every channel ends here, including a failed one.
+pub fn Channel.close(move channel: Channel) -> Summary needs { std.sys.Process, std.sys.Clock, std.sys.Stdio, ControllerSys } {
+    let owned = move channel
+    owned.shutdown()
+    let Channel { child, effects, discarded, stderr_len, exit, decisions, .. } = move owned
+    if move child is .Some(extra) {
+        let pid = std.sys.IoChild.pid(extra)
+        let _ = end_child(move extra, pid)
+    }
+    Summary { effects, discarded, stderr_bytes: stderr_len, exit, decisions }
+}

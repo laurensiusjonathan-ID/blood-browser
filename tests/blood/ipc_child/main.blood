@@ -1,0 +1,398 @@
+/// A child that misbehaves on purpose (E00-S6). argv: `<controller pid> <mode>`.
+///
+/// It does none of the renderer's startup hygiene, so what it sees of the
+/// environment and descriptors is exactly what the controller handed it.
+namespace testchild.ipc
+
+pub extern service ChildSys {
+    @target(os = "linux", os = "macos")
+    fn fcntl(fd: i32, cmd: i32) -> i32 = "fcntl";
+    @target(os = "linux", os = "macos")
+    fn close(fd: i32) -> i32 = "close";
+    @target(os = "linux", os = "macos")
+    fn getppid() -> i32 = "getppid";
+    @target(os = "linux", os = "macos")
+    fn getpgid(pid: i32) -> i32 = "getpgid";
+    @target(os = "linux", os = "macos")
+    fn setpgid(pid: i32, pgid: i32) -> i32 = "setpgid";
+    @target(os = "linux", os = "macos")
+    fn getpid() -> i32 = "getpid";
+    @target(os = "linux", os = "macos")
+    fn kill(pid: i32, signal: i32) -> i32 = "kill";
+    @target(os = "linux")
+    fn prctl(option: i32, ...a: u64, b: u64, c: u64, d: u64) -> i32 = "prctl";
+    @target(os = "linux")
+    fn linux_ptrace(request: i32, ...pid: i32, addr: u64, data: u64) -> i64 = "ptrace";
+    @target(os = "macos")
+    fn mac_ptrace(request: i32, pid: i32, addr: u64, data: i32) -> i32 = "ptrace";
+}
+
+const F_GETFD: i32 = 1
+const PTRACE_TRACEME: i32 = 0
+const PTRACE_SEIZE: i32 = 16902
+const PR_SET_PTRACER: i32 = 1499557217
+/// Longer than the controller waits for a killed child, short enough to be gone soon.
+const TRACER_SECONDS: i64 = 3
+/// Long past every test deadline, short enough that a leaked child does not stay forever.
+const HANG_SECONDS: u64 = 120
+
+@derive(Copy) enum Stop { Protocol }
+
+priv struct Message {
+    header: browser.ipc.Header,
+    payload: Vec<u8>,
+}
+
+priv fn read_message() -> Option<Message>
+    needs { std.sys.Stdio }
+    fails { std.sys.IoError, browser.ipc.DecodeError, browser.ipc.LimitError }
+{
+    let buf = std.bytes.Bytes.new()
+    loop {
+        let want = browser.ipc.missing(buf.view_of())?
+        if want == 0 { break }
+        if std.sys.Stdio.read_in_max(mut buf, want)? == 0 { return .None }
+    }
+    let header = browser.ipc.decode(buf.view_of())?
+    .Some(Message { header, payload: buf.view_of()[browser.ipc.HEADER_LEN..buf.len()].to_vec() })
+}
+
+priv fn put(bytes: [u8]) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(bytes)?
+}
+
+priv fn send(header: browser.ipc.Header, payload: [u8])
+    needs { std.sys.Stdio }
+    fails { std.sys.IoError, browser.ipc.LimitError }
+{
+    put(browser.ipc.encode(header, payload)?.view_of())?
+}
+
+priv fn reply(request: browser.ipc.Header, payload: [u8])
+    needs { std.sys.Stdio }
+    fails { std.sys.IoError, browser.ipc.LimitError }
+{
+    let header = request
+    header.kind = .Reply
+    send(header, payload)?
+}
+
+priv fn hang() needs { std.sys.Clock } {
+    for _ in 0..HANG_SECONDS { std.time.sleep(std.time.millis(1000)) }
+}
+
+/// Sends a request for `name` on behalf of `call` and reports whether content came back.
+priv fn ask(call: browser.ipc.Header, op: u8, name: str) -> bool
+    needs { std.sys.Stdio }
+    fails { std.sys.IoError, browser.ipc.DecodeError, browser.ipc.LimitError, Stop }
+{
+    let header = call
+    header.kind = .Request
+    header.op = op
+    send(header, std.bytes.of_str(name).view_of())?
+    let .Some(answer) = read_message()? else { fail .Protocol }
+    answer.header.kind is .Reply
+}
+
+priv fn environment() -> std.bytes.Bytes needs { std.sys.Env } {
+    let out = std.bytes.Bytes.new()
+    for (name, value) in std.sys.Env.vars() {
+        out.push_str("$name=$value\n")
+    }
+    out
+}
+
+priv fn descriptors() -> std.bytes.Bytes needs { ChildSys } {
+    let out = std.bytes.Bytes.new()
+    for fd in 0..4096i32 {
+        if ChildSys.fcntl(fd, F_GETFD) >= 0 { out.push_str("$fd\n") }
+    }
+    out
+}
+
+/// A grandchild in this process group, which only a group kill reaches.
+priv fn grandchild() -> u32 needs { std.sys.Process } fails { Stop } {
+    let command = std.sys.command("/bin/sleep")
+    std.sys.arg(mut command, "60")
+    command.env = .Some([])
+    let options = std.sys.SpawnOptions.piped()
+    options.stdin = .Null
+    options.stdout = .Null
+    options.stderr = .Null
+    options.own_group = false
+    let spawned: std.Result<std.sys.IoChild, std.sys.IoError> = try std.sys.spawn_io(command, options)
+    let .Ok(child) = move spawned else { fail .Protocol }
+    let pid = std.sys.IoChild.pid(child)
+    let left: std.Result<u32, std.sys.IoDetachError> = std.sys.IoChild.detach(move child)
+    match move left {
+        .Ok(_) => pid,
+        .Err(failed) => {
+            let std.sys.IoDetachError { child, .. } = move failed
+            std.sys.IoChild.abort(move child)
+            fail .Protocol
+        },
+    }
+}
+
+/// Leaves a helper in this process group and moves to the controller's, so that a
+/// kill of the group reaches the helper but not this process.
+priv fn escape_group() needs { std.sys.Process, ChildSys } fails { Stop } {
+    let _ = grandchild()?
+    if ChildSys.setpgid(0, ChildSys.getpgid(ChildSys.getppid())) != 0 { fail .Protocol }
+}
+
+/// Has a helper outside this process group trace this process. While the helper lives,
+/// this process stays hidden from the controller's wait, even once it is dead.
+priv fn traced() needs { std.sys.Process, ChildSys } fails { Stop } {
+    if std.os.target() is .Linux {
+        let command = std.sys.command("/proc/self/exe")
+        std.sys.arg(mut command, "${ChildSys.getpid()}")
+        std.sys.arg(mut command, "tracer")
+        command.env = .Some([])
+        let options = std.sys.SpawnOptions.piped()
+        options.stdin = .Null
+        options.stderr = .Null
+        let spawned: std.Result<std.sys.IoChild, std.sys.IoError> = try std.sys.spawn_io(command, options)
+        let .Ok(child) = move spawned else { fail .Protocol }
+        // Without Yama this can fail even when the tracer attaches. Only its acknowledgement counts.
+        let _ = ChildSys.prctl(PR_SET_PTRACER, std.sys.IoChild.pid(child).to_u64(), 0, 0, 0)
+        let told = std.bytes.Bytes.new()
+        let n = std.sys.IoChild.read_stdout_within(mut child, mut told, 2000000000) ?? 0
+        let left: std.Result<u32, std.sys.IoDetachError> = std.sys.IoChild.detach(move child)
+        if move left is .Err(failed) {
+            let std.sys.IoDetachError { child, .. } = move failed
+            std.sys.IoChild.abort(move child)
+        }
+        if n == 0 { fail .Protocol }
+    } else {
+        fail .Protocol
+    }
+}
+
+/// The helper: traces its parent, says so, and lives on for a while.
+priv fn tracer() needs { std.sys.Stdio, std.sys.Clock, ChildSys } fails { std.sys.IoError, Stop } {
+    if std.os.target() is .Linux {
+        let parent = ChildSys.getppid()
+        for _ in 0..1000u64 {
+            if ChildSys.linux_ptrace(PTRACE_SEIZE, parent, 0, 0) == 0 {
+                put(std.bytes.of_str("traced").view_of())?
+                std.time.sleep(std.time.millis(TRACER_SECONDS * 1000))
+                return
+            }
+            std.time.sleep(std.time.millis(1))
+        }
+    }
+    fail .Protocol
+}
+
+/// Stops under `ptrace`, which a parent's wait reports although the process is alive.
+priv fn stop_traced() needs { ChildSys } fails { Stop } {
+    let asked = if std.os.target() is .Linux {
+        ChildSys.linux_ptrace(PTRACE_TRACEME, 0, 0, 0) == 0
+    } else if std.os.target() is .MacOs {
+        ChildSys.mac_ptrace(PTRACE_TRACEME, 0, 0, 0) == 0
+    } else {
+        false
+    }
+    let signal: i32 = if std.os.target() is .Linux { 19 } else { 17 }
+    if !asked || ChildSys.kill(ChildSys.getpid(), signal) != 0 { fail .Protocol }
+}
+
+/// Asks for `big` as often as allowed and answers, twice, without reading anything.
+/// The pause lets the controller send the second request, whose id is predictable.
+priv fn never_read(h: browser.ipc.Header, body: [u8])
+    needs { std.sys.Stdio, std.sys.Clock }
+    fails { std.sys.IoError, browser.ipc.LimitError }
+{
+    for turn in 0..2u64 {
+        let header = h
+        header.request = h.request + turn
+        header.kind = .Request
+        header.op = browser.ipc.OP_READ_RESOURCE
+        for _ in 0..16 { send(header, std.bytes.of_str("big").view_of())? }
+        header.op = h.op
+        reply(header, body)?
+        std.time.sleep(std.time.millis(500))
+    }
+}
+
+/// One answer per request, each mode breaking exactly one rule.
+priv fn answer(mode: str, message: Message, served: u64) -> bool
+    needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Process, ChildSys }
+    fails { std.sys.IoError, browser.ipc.DecodeError, browser.ipc.LimitError, Stop }
+{
+    let h = message.header
+    let body: [u8] = message.payload.view_of()
+    let header = h
+    header.kind = .Reply
+    header.len = body.len().to_u32()
+    if mode == "truncated" {
+        header.len = 100
+        let wire = browser.ipc.encode_header(header)
+        wire.push_str("abc")
+        put(wire.view_of())?
+        return false
+    } else if mode == "oversized" {
+        // Only the header: the controller has to refuse without waiting for a payload.
+        header.len = (browser.ipc.DEFAULT_MAX + 1).to_u32()
+        put(browser.ipc.encode_header(header).view_of())?
+        hang()
+    } else if mode == "bad_magic" {
+        let wire = browser.ipc.encode_header(header)
+        let first = wire.slice_mut(0, 1)
+        first[0] = 'X'
+        wire.push_bytes(body)
+        put(wire.view_of())?
+    } else if mode == "wrong_session" {
+        header.session = h.session ^ 1
+        send(header, body)?
+    } else if mode == "wrong_origin" {
+        header.origin = h.origin ^ 1
+        send(header, body)?
+    } else if mode == "wrong_length" {
+        // A render reply four bytes short of what the requested size needs.
+        let short: Vec<u8> = Vec.filled(28, 0)
+        send(header, short.view_of())?
+    } else if mode == "unknown_reply" {
+        header.request = h.request + 1000
+        send(header, body)?
+    } else if mode == "duplicate_reply" {
+        reply(h, body)?
+        reply(h, body)?
+    } else if mode == "stray_request" {
+        header.kind = .Request
+        header.op = browser.ipc.OP_READ_RESOURCE
+        header.request = h.request + 1000
+        send(header, std.bytes.of_str("granted").view_of())?
+    } else if mode == "unknown_request" && served == 0 {
+        let got = ask(h, 200, "granted")?
+        reply(h, std.bytes.of_str(if got { "content" } else { "error" }).view_of())?
+    } else if mode == "ungranted" {
+        let got: u64 = 0
+        for name in ["secret", "granted/../secret", "/etc/hosts", "ghost"] {
+            if ask(h, browser.ipc.OP_READ_RESOURCE, name)? { got += 1 }
+        }
+        reply(h, std.bytes.of_str("content=$got").view_of())?
+    } else if mode == "request_flood" {
+        for _ in 0..64 {
+            let _ = ask(h, browser.ipc.OP_READ_RESOURCE, "secret")?
+        }
+        reply(h, body)?
+    } else if mode == "hang" {
+        hang()
+    } else if mode == "crash" {
+        let nothing: Vec<u8> = []
+        reply(h, [nothing[body.len()]])?
+    } else if mode == "close_channel" {
+        let _ = ChildSys.close(1)
+        hang()
+    } else if mode == "late_reply" {
+        if served == 0 { std.time.sleep(std.time.millis(300)) }
+        reply(h, body)?
+    } else if mode == "env_dump" {
+        reply(h, environment().view_of())?
+    } else if mode == "fd_list" {
+        reply(h, descriptors().view_of())?
+    } else if mode == "garbage_stderr" {
+        let junk = std.bytes.Bytes.new()
+        for _ in 0..8192 { junk.push_str("\x1b[31mSYNTHETIC-STDERR-GARBAGE\n") }
+        std.sys.Stdio.write_err_bytes(junk.view_of())?
+        reply(h, body)?
+    } else if mode == "stderr_flood" {
+        let junk: Vec<u8> = Vec.filled(8192, '!')
+        loop {
+            std.sys.Stdio.write_err_bytes(junk.view_of())?
+            if served > 0 { break }
+        }
+    } else if mode == "dribble" {
+        // A correct reply, too slowly: each read succeeds, the whole does not.
+        let wire = browser.ipc.encode(header, body)?
+        for i in 0..wire.len() {
+            put(wire.view_of()[i..i + 1])?
+            std.time.sleep(std.time.millis(100))
+        }
+    } else if mode == "escape_hang" {
+        escape_group()?
+        hang()
+    } else if mode == "escape_close" {
+        escape_group()?
+        reply(h, body)?
+        hang()
+    } else if mode == "traced_hang" {
+        traced()?
+        hang()
+    } else if mode == "traced_close" {
+        traced()?
+        reply(h, body)?
+        hang()
+    } else if mode == "stopped_hang" {
+        escape_group()?
+        stop_traced()?
+        hang()
+    } else if mode == "stopped_close" {
+        reply(h, body)?
+        stop_traced()?
+        hang()
+    } else if mode == "never_read" {
+        never_read(h, body)?
+        hang()
+    } else if mode == "grandchild" {
+        reply(h, std.bytes.of_str("${grandchild()?}").view_of())?
+    } else {
+        reply(h, body)?
+    }
+    true
+}
+
+priv fn serve(mode: str)
+    needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Process, ChildSys }
+    fails { std.sys.IoError, browser.ipc.DecodeError, browser.ipc.LimitError, Stop }
+{
+    if mode == "no_ready" {
+        hang()
+        return
+    }
+    let ready = browser.ipc.Header { kind: .Ready, op: browser.ipc.OP_NONE, session: 0, origin: 0, request: 0, len: 0 }
+    put(browser.ipc.encode_header(ready).view_of())?
+    if mode == "stop_reading" {
+        hang()
+        return
+    }
+    let served: u64 = 0
+    loop {
+        let .Some(message) = read_message()? else { return }
+        if !answer(mode, message, served)? { return }
+        served += 1
+    }
+}
+
+priv fn run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, ChildSys }
+    fails { std.sys.IoError, browser.ipc.DecodeError, browser.ipc.LimitError, Stop }
+{
+    let args = std.os.args()
+    if args.len() != 2 { return 2 }
+    if args[1] == "tracer" {
+        tracer()?
+        return 0
+    }
+    serve(args[1])?
+    0
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process } {
+    provide { ChildSys } {
+        run() catch {
+            std.sys.IoError { .. } => 5,
+            browser.ipc.DecodeError.ShortHeader => 4,
+            browser.ipc.DecodeError.BadMagic => 4,
+            browser.ipc.DecodeError.BadKind => 4,
+            browser.ipc.DecodeError.BadFlags => 4,
+            browser.ipc.DecodeError.BadReserved => 4,
+            browser.ipc.LimitError.TooLarge => 4,
+            browser.ipc.LimitError.Empty => 4,
+            browser.ipc.LimitError.BadLength => 4,
+            browser.ipc.LimitError.BadFrame => 4,
+            Stop.Protocol => 4,
+        }
+    }
+}

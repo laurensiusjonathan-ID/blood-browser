@@ -1,0 +1,42 @@
+/// Tests for engine.scaled (E00-S6). Expected colors are written by hand.
+namespace engine
+
+test "scaled 2x2 is the reference itself" {
+    let f = pattern_scaled(2, 2)?
+    assert Frame.pixel(f, 0, 0) == 0xFF0000FFu32
+    assert Frame.pixel(f, 1, 0) == 0x00FF00FFu32
+    assert Frame.pixel(f, 0, 1) == 0x0000FFFFu32
+    assert Frame.pixel(f, 1, 1) == 0xFFFFFFFFu32
+}
+
+test "scaled 4x4 repeats each source pixel as a 2x2 block" {
+    let f = pattern_scaled(4, 4)?
+    assert f.stride == 16
+    assert f.pixels.len() == 64
+    for y in 0..4u32 {
+        for x in 0..4u32 {
+            let want = if y < 2 {
+                if x < 2 { 0xFF0000FFu32 } else { 0x00FF00FFu32 }
+            } else {
+                if x < 2 { 0x0000FFFFu32 } else { 0xFFFFFFFFu32 }
+            }
+            assert Frame.pixel(f, x, y) == want
+        }
+    }
+}
+
+test "scaled odd and single-pixel sizes take the pixel under the centre" {
+    let three = pattern_scaled(3, 1)?
+    assert Frame.pixel(three, 0, 0) == 0x0000FFFFu32
+    assert Frame.pixel(three, 1, 0) == 0xFFFFFFFFu32
+    assert Frame.pixel(three, 2, 0) == 0xFFFFFFFFu32
+    let one = pattern_scaled(1, 1)?
+    assert Frame.pixel(one, 0, 0) == 0xFFFFFFFFu32
+}
+
+test "scaled refuses empty and oversized frames before allocating" {
+    assert (try pattern_scaled(0, 2)) is .Err(.Empty)
+    assert (try pattern_scaled(2, 0)) is .Err(.Empty)
+    assert (try pattern_scaled(MAX_SIDE + 1, 2)) is .Err(.TooLarge)
+    assert (try pattern_scaled(2, std.u32.MAX)) is .Err(.TooLarge)
+}

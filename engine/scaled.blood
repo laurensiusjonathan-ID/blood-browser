@@ -1,0 +1,20 @@
+/// The reference pattern at any size, for renders that cross a process boundary (E00-S6).
+namespace engine
+
+/// The 2x2 pattern scaled by nearest neighbour: each output pixel takes the source
+/// pixel under its centre, so source x is `(2x + 1) / width`.
+pub fn pattern_scaled(width: u32, height: u32) -> Frame fails { FrameError } {
+    if width == 0 || height == 0 { fail .Empty }
+    if width > MAX_SIDE || height > MAX_SIDE { fail .TooLarge }
+    let source = pattern()?
+    let pixels: Vec<u8> = Vec.with_capacity<u8>(width.to_u64() * height.to_u64() * 4)
+    for y in 0..height.to_u64() {
+        let source_y = (2 * y + 1) / height.to_u64()
+        for x in 0..width.to_u64() {
+            let source_x = (2 * x + 1) / width.to_u64()
+            let at = source_y * source.stride + source_x * 4
+            for channel in 0..4u64 { pixels.push(source.pixels[at + channel]) }
+        }
+    }
+    Frame.new(width, height, width.to_u64() * 4, move pixels)?
+}

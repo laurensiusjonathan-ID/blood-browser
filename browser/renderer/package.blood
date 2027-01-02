@@ -1,0 +1,9 @@
+/// The renderer child process: no file, network or clipboard access of its own (E00-S6).
+/// It is not sandboxed yet (S7), so it handles synthetic data only.
+Package {
+    name: "browser.renderer"
+    entry: "browser.renderer.main"
+    caps: [.Stdio, .Env]
+    deps: [Dep { name: "engine" }, Dep { name: "browser.ipc" }]
+    ffi: Ffi { symbols: ["syscall", "prctl", "getppid", "close", "proc_pidinfo", "getpid"] }
+}
