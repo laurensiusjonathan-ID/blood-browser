@@ -114,8 +114,10 @@ priv fn effective_display_scale(sh: ui.Window) -> (f32, f32, f32) needs { ui.Win
     (disp_sc, ui_sc, total)
 }
 
-priv fn run_window_probe() -> u8 needs { ui.WindowHost, std.sys.Stdio } {
+priv fn run_window_probe() -> u8 needs { ui.WindowHost, std.sys.Stdio, std.sys.Process } {
     let start_ns = std.perf.now_ns()
+    // A display or reader that goes away during a write must end in an error, not in a silent kill.
+    std.sys.Process.ignore_sigpipe()
 
     let sh = ui.Window.open(WIN_W_PT, WIN_H_PT, "Blood Browser", .Dark, ui.SurfaceMode.Standard {})
     if !sh.is_open() {

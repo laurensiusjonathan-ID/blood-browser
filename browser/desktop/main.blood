@@ -30,6 +30,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError
         ui.WindowHost
         std.sys.SystemEnv
         std.sys.SystemStdio
+        std.sys.SystemProcess
     } {
         run_window_probe()
     }
