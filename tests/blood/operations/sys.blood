@@ -1,0 +1,48 @@
+namespace testchild.operations
+
+pub extern service Raw {
+    @target(os = "linux", os = "macos")
+    fn open(path: std.ffi.CStr, flags: i32, ...mode: u32) -> i32 fails { std.os.Errno } = "open";
+    @target(os = "linux", os = "macos")
+    fn read(fd: i32, mut buffer: [u8]) -> i64 fails { std.os.Errno } = "read";
+    @target(os = "linux", os = "macos")
+    fn close(fd: i32) -> i32 = "close";
+    @target(os = "linux", os = "macos")
+    fn mkdir(path: std.ffi.CStr, mode: u32) -> i32 fails { std.os.Errno } = "mkdir";
+    @target(os = "linux", os = "macos")
+    fn unlink(path: std.ffi.CStr) -> i32 fails { std.os.Errno } = "unlink";
+    @target(os = "linux", os = "macos")
+    fn stat(fd: i32, path: std.ffi.CStr, @ptr mut buffer: [u64], flags: i32) -> i32 fails { std.os.Errno } = "fstatat";
+    @target(os = "linux", os = "macos")
+    fn socket(domain: i32, kind: i32, protocol: i32) -> i32 fails { std.os.Errno } = "socket";
+    @target(os = "linux", os = "macos")
+    fn connect(fd: i32, @ptr address: [u8], len: u32) -> i32 fails { std.os.Errno } = "connect";
+    @target(os = "linux", os = "macos")
+    fn sendto(fd: i32, @ptr data: [u8], count: u64, flags: i32, @ptr address: [u8], len: u32) -> i64 fails { std.os.Errno } = "sendto";
+    @target(os = "linux", os = "macos")
+    fn bind(fd: i32, @ptr address: [u8], len: u32) -> i32 fails { std.os.Errno } = "bind";
+    @target(os = "linux", os = "macos")
+    fn listen(fd: i32, backlog: i32) -> i32 fails { std.os.Errno } = "listen";
+    @target(os = "linux", os = "macos")
+    fn kill(pid: i32, sig: i32) -> i32 fails { std.os.Errno } = "kill";
+    @target(os = "linux", os = "macos")
+    fn setpgid(pid: i32, group: i32) -> i32 fails { std.os.Errno } = "setpgid";
+    @target(os = "linux", os = "macos")
+    fn setsid() -> i32 fails { std.os.Errno } = "setsid";
+    @target(os = "linux", os = "macos")
+    fn getpid() -> i32 = "getpid";
+    @target(os = "linux", os = "macos")
+    fn fork() -> i32 fails { std.os.Errno } = "fork";
+    @target(os = "linux", os = "macos")
+    fn exit(status: i32) = "_exit";
+    @target(os = "linux", os = "macos")
+    fn waitpid(pid: i32, mut status: std.sys.SpawnStatus, options: i32) -> i32 fails { std.os.Errno } = "waitpid";
+    @target(os = "linux", os = "macos")
+    fn execve(path: std.ffi.CStr, @ptr argv: [u64], @ptr envp: [u64]) -> i32 fails { std.os.Errno } = "execve";
+    @target(os = "macos")
+    fn ptrace(request: i32, pid: i32, addr: u64, data: i32) -> i32 fails { std.os.Errno } = "ptrace";
+    @target(os = "linux")
+    fn call(nr: i64, ...a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> i64 fails { std.os.Errno } = "syscall";
+    @target(os = "linux")
+    fn address(@ptr mut s: [u64], c: i32, n: u64) -> u64 = "memset";
+}

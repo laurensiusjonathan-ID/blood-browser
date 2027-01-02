@@ -143,7 +143,8 @@ priv fn resources(dir: str) -> Vec<browser.controller.Resource> {
     map
 }
 
-priv fn open_child(paths: Paths, s: Setup, origin: u64) -> browser.controller.Channel
+/// A child that could not be opened still leaves its one decision in `out`.
+priv fn open_child(paths: Paths, s: Setup, origin: u64, mut out: Event) -> browser.controller.Channel
     needs { std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, browser.controller.ControllerSys }
     fails { browser.controller.Fault }
 {
@@ -154,7 +155,24 @@ priv fn open_child(paths: Paths, s: Setup, origin: u64) -> browser.controller.Ch
     let policy = browser.controller.Policy { origin, grants, lifetime_ns: s.lifetime_ns }
     let program = if s.mode.is_empty() { paths.renderer.clone() } else { paths.testchild.clone() }
     let ready_ns = if s.mode == "no_ready" { FAIL_NS } else { std.num.min<u64>(OK_NS, s.lifetime_ns) }
-    browser.controller.Channel.open(program, args.view_of(), s.env.view_of(), move policy, resources(paths.dir), ready_ns)?
+    let launch = browser.controller.Launch.new()
+    let opened: std.Result<browser.controller.Channel, browser.controller.Fault> = try browser.controller.Channel.open(
+        program,
+        args.view_of(),
+        s.env.view_of(),
+        move policy,
+        resources(paths.dir),
+        ready_ns,
+        mut launch,
+    )
+    match move opened {
+        .Ok(channel) => channel,
+        .Err(fault) => {
+            out.replies.push("")
+            out.decisions.push(browser.controller.Decision { by: "controller", op: "ready", allowed: false, reason: launch.cause.clone() })
+            fail fault
+        },
+    }
 }
 
 /// A large frame is summarised as pixel counts per reference colour.
@@ -238,12 +256,6 @@ priv fn take_summary(move channel: browser.controller.Channel, mut out: Event) n
     }
 }
 
-/// A channel that never opened still has its one decision.
-priv fn spawn_failed(mut out: Event, fault: browser.controller.Fault) {
-    out.replies.push("")
-    out.decisions.push(browser.controller.Decision { by: "controller", op: "ready", allowed: false, reason: fault.reason().clone() })
-}
-
 /// Opens one child, runs its steps in order and closes it.
 priv fn plain_case(paths: Paths, s: Setup, steps: Vec<Step>, deadline_ns: u64)
     needs { std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, browser.controller.ControllerSys }
@@ -251,7 +263,7 @@ priv fn plain_case(paths: Paths, s: Setup, steps: Vec<Step>, deadline_ns: u64)
     begin_case(s.name)
     let out = event("job_end", s.name)
     let timer = std.time.Timer.start()
-    let opened: std.Result<browser.controller.Channel, browser.controller.Fault> = try open_child(paths, s, 7)
+    let opened: std.Result<browser.controller.Channel, browser.controller.Fault> = try open_child(paths, s, 7, mut out)
     match move opened {
         .Ok(channel) => {
             announce(s.name, channel)
@@ -259,9 +271,8 @@ priv fn plain_case(paths: Paths, s: Setup, steps: Vec<Step>, deadline_ns: u64)
             out.alive = channel.alive()
             take_summary(move channel, mut out)
         },
-        .Err(fault) => {
+        .Err(_) => {
             record_time(mut out, timer, FAIL_NS)
-            spawn_failed(mut out, fault)
         },
     }
     end_case(mut out)
@@ -274,7 +285,7 @@ priv fn cancel_case(paths: Paths, s: Setup, first: Step, second: Step, count: u6
 {
     begin_case(s.name)
     let out = event("job_end", s.name)
-    let opened: std.Result<browser.controller.Channel, browser.controller.Fault> = try open_child(paths, s, 7)
+    let opened: std.Result<browser.controller.Channel, browser.controller.Fault> = try open_child(paths, s, 7, mut out)
     match move opened {
         .Ok(channel) => {
             announce(s.name, channel)
@@ -293,7 +304,7 @@ priv fn cancel_case(paths: Paths, s: Setup, first: Step, second: Step, count: u6
             out.alive = channel.alive()
             take_summary(move channel, mut out)
         },
-        .Err(fault) => spawn_failed(mut out, fault),
+        .Err(_) => (),
     }
     end_case(mut out)
 }
@@ -306,7 +317,7 @@ priv fn expiry_case(paths: Paths)
     s.lifetime_ns = SHORT_LIFE_MS * MS
     begin_case(s.name)
     let out = event("job_end", s.name)
-    let opened: std.Result<browser.controller.Channel, browser.controller.Fault> = try open_child(paths, s, 7)
+    let opened: std.Result<browser.controller.Channel, browser.controller.Fault> = try open_child(paths, s, 7, mut out)
     match move opened {
         .Ok(channel) => {
             announce(s.name, channel)
@@ -316,7 +327,7 @@ priv fn expiry_case(paths: Paths)
             out.alive = channel.alive()
             take_summary(move channel, mut out)
         },
-        .Err(fault) => spawn_failed(mut out, fault),
+        .Err(_) => (),
     }
     end_case(mut out)
 }
@@ -360,10 +371,10 @@ priv fn sessions_case(paths: Paths)
     begin_case(name)
     let out_a = event("job_end", name)
     let out_b = event("job_end", name)
-    let opened_a: std.Result<browser.controller.Channel, browser.controller.Fault> = try open_child(paths, granting(name, "", "granted"), 1)
+    let opened_a: std.Result<browser.controller.Channel, browser.controller.Fault> = try open_child(paths, granting(name, "", "granted"), 1, mut out_a)
     match move opened_a {
         .Ok(a) => {
-            let opened_b: std.Result<browser.controller.Channel, browser.controller.Fault> = try open_child(paths, granting(name, "", "other"), 2)
+            let opened_b: std.Result<browser.controller.Channel, browser.controller.Fault> = try open_child(paths, granting(name, "", "other"), 2, mut out_b)
             match move opened_b {
                 .Ok(b) => {
                     announce(name, a)
@@ -379,11 +390,11 @@ priv fn sessions_case(paths: Paths)
                     out_b.alive = b.alive()
                     take_summary(move b, mut out_b)
                 },
-                .Err(fault) => spawn_failed(mut out_b, fault),
+                .Err(_) => (),
             }
             take_summary(move a, mut out_a)
         },
-        .Err(fault) => spawn_failed(mut out_a, fault),
+        .Err(_) => (),
     }
     // One line for the case: session A's records, then session B's.
     for timing in out_b.timings { out_a.timings.push(timing) }
@@ -404,7 +415,7 @@ priv fn request_state_case(paths: Paths)
     let s = setup("request_state", "")
     begin_case(s.name)
     let out = event("job_end", s.name)
-    let opened: std.Result<browser.controller.Channel, browser.controller.Fault> = try open_child(paths, s, 7)
+    let opened: std.Result<browser.controller.Channel, browser.controller.Fault> = try open_child(paths, s, 7, mut out)
     match move opened {
         .Ok(channel) => {
             announce(s.name, channel)
@@ -432,7 +443,7 @@ priv fn request_state_case(paths: Paths)
             out.alive = channel.alive()
             take_summary(move channel, mut out)
         },
-        .Err(fault) => spawn_failed(mut out, fault),
+        .Err(_) => (),
     }
     end_case(mut out)
 }
@@ -540,8 +551,8 @@ priv fn hold(paths: Paths, mode: str)
     needs { std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, browser.controller.ControllerSys }
     fails { browser.controller.Fault }
 {
-    let channel = open_child(paths, setup("hold", mode), 7)?
     let out = event("job_end", "hold")
+    let channel = open_child(paths, setup("hold", mode), 7, mut out)?
     attempt(mut channel, hello(), OK_NS, mut out)
     out.pid = channel.pid().to_u64()
     emit(out)
@@ -554,6 +565,7 @@ priv fn run_probe() -> u8
     fails { browser.controller.Fault }
 {
     let args = std.os.args()
+    if args.len() == 4 && args[0] == "sandbox" { return sandbox_cases(args[1], args[2], args[3]) }
     if args.len() == 4 && args[0] == "run" {
         let paths = Paths { renderer: args[1].clone(), testchild: args[2].clone(), dir: args[3].clone() }
         renderer_cases(paths)

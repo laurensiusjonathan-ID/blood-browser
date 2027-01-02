@@ -215,6 +215,18 @@ class DepgraphTestCase(unittest.TestCase):
             result.stderr.decode("utf-8", "replace"),
         )
 
+    def test_renderer_requires_sandbox_and_sandbox_can_only_use_ipc(self):
+        root = self.make_workspace({
+            "browser.renderer": (["browser.controller"], None),
+            "browser.sandbox": (["browser.controller"], None),
+            "browser.controller": ([], None),
+        })
+        result = self.run_check(root)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(b"missing_sandbox", result.stderr)
+        self.assertIn(b"sandbox_dependency", result.stderr)
+        self.assertIn(b"renderer_controller_dependency", result.stderr)
+
     def test_production_must_not_depend_on_a_test_child(self):
         root = self.make_workspace(
             {"browser.controller": (["testchild.ipc"], None), "testchild.ipc": ([], None)}

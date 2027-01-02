@@ -1,0 +1,93 @@
+/// macOS: a Seatbelt profile that denies by default (E00-S7).
+///
+/// `sandbox_init_with_parameters` is private API, as used by Chromium and WebKit. Apple
+/// may change it; a failed call stops the process like any other failure.
+///
+/// Gaps against Linux: no parent-death signal (end of input is the only one) and no
+/// address space limit, which macOS does not enforce.
+namespace browser.sandbox
+
+const RLIMIT_NOFILE_MAC: i32 = 8
+const ERROR_MAX: u64 = 512
+
+/// Default denial alone left socket creation, tracing and group changes
+/// available on macOS 15. Use explicit syscall denials as in WebKit's
+/// WebProcess profile. XNU bsd/kern/syscalls.master numbers in order:
+/// socket, socketpair, socket_delegate, ptrace, setpgid, setsid,
+/// fork, vfork, execve, posix_spawn, connect, bind, listen, sendto,
+/// sendmsg, sendmsg_nocancel, connect_nocancel, sendto_nocancel, connectx, sendmsg_x,
+/// accept, accept_nocancel, sendfile, __mac_execve, necp_open, necp_client_action,
+/// __nexus_open, __channel_open, necp_session_open, necp_session_action.
+const PROFILE_BASE: str = """
+(version 1)
+(deny default)
+(allow signal (target self))
+(disable-syscall-inference)
+(deny syscall-unix (with no-report)
+    (syscall-number 97 135 450 26 82 147
+                    2 66 59 244 98 104 106 133
+                    28 402 409 413 447 481
+                    30 404 337 380 501 502
+                    503 510 522 523))
+"""
+const PROFILE_GRANT: str = "(allow file-read* (subpath (param \"GRANT\")))\n(allow file-read-metadata (literal \"/\"))\n"
+
+pub fn mac_profile(granted: bool) -> str {
+    if granted { "$PROFILE_BASE\n$PROFILE_GRANT" } else { PROFILE_BASE.clone() }
+}
+
+priv fn seatbelt(grant: Option<str>) needs { SandboxSys, std.mem.Arena } fails { ConfineError } {
+    // Blood has no `@target` on ordinary functions: this early return prunes the foreign calls.
+    if !(std.os.target() is .MacOs) { fail failed("unsupported", 0) }
+    let params: Vec<u64> = Vec.new()
+    try {
+        if grant is .Some(path) {
+            params.push(std.ffi.CStr.from_str("GRANT")?.as_ptr())
+            params.push(std.ffi.CStr.from_str(path)?.as_ptr())
+        }
+    } catch {
+        std.Malformed { .. } => fail failed("seatbelt", 0),
+    }
+    params.push(0)
+    let text = try { std.ffi.CStr.from_str(mac_profile(grant.is_some()))? } catch {
+        std.Malformed { .. } => fail failed("seatbelt", 0),
+    }
+    let error: u64 = 0
+    let errno: i32 = 0
+    let rc = SandboxSys.sandbox_init_with_parameters(text, 0, params.view_of(), mut error) catch {
+        std.os.Errno { code } => { errno = code; -1 },
+    }
+    if rc != 0 {
+        let detail = ""
+        if error != 0 {
+            let message: Vec<u8> = Vec.filled(ERROR_MAX, 0)
+            let n = SandboxSys.strlcpy(mut message.items.slice_mut(0, ERROR_MAX), error, ERROR_MAX)
+            let len = std.num.min<u64>(n, ERROR_MAX - 1)
+            detail = std.text.from_utf8_slice(message.view_of()[0..len]) ?? "(not UTF-8)"
+            SandboxSys.sandbox_free_error(error)
+        }
+        fail ConfineError { layer: "seatbelt", errno, detail }
+    }
+}
+
+priv fn confine_macos(policy: Policy) -> browser.ipc.Confined needs { SandboxSys } fails { ConfineError } {
+    if !(std.os.target() is .MacOs) { fail failed("unsupported", 0) }
+    check_parent(policy)?
+    // PROC_PIDLISTFDS returns pairs of int32 (descriptor, type). A full
+    // buffer may be truncated. Refuse it even if the last entry fits.
+    let fds: Vec<i32> = Vec.filled(131072, 0)
+    let n = SandboxSys.proc_pidinfo(SandboxSys.getpid(), 1, 0, mut fds.items.slice_mut(0, 131072), 524288)
+    if n <= 0 || n >= 524288 || n % 8 != 0 { fail failed("close_fds", 0) }
+    for i in 0..(n.to_u64() / 8) {
+        let fd = fds[i * 2]
+        if fd >= 3 && SandboxSys.close(fd) != 0 { fail failed("close_fds", 0) }
+    }
+    limit(RLIMIT_CORE, 0, "rlimit_core")?
+    limit(RLIMIT_NOFILE_MAC, NOFILE_MAX, "rlimit_nofile")?
+    provide { std.mem.Arena } { seatbelt(policy.grant)? }
+    browser.ipc.Confined {
+        os: browser.ipc.OS_MACOS,
+        layers: browser.ipc.LAYER_PROCESS | browser.ipc.LAYER_RLIMITS | browser.ipc.LAYER_SEATBELT,
+        abi: 0,
+    }
+}

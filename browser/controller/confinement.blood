@@ -1,0 +1,153 @@
+/// Is the child really confined? (E00-S7)
+///
+/// The Ready message is only a claim by the process under suspicion, so the controller
+/// asks the kernel before it sends anything. There is no switch that skips this.
+///
+/// What cannot be seen from here: Linux shows no trace of Landlock outside the process,
+/// and `Seccomp: 2` proves that a filter exists, not which one. For those two the
+/// controller relies on the renderer being our own binary, which confines itself before
+/// it reads any input, and on tools/sandbox_probe.py testing what they refuse.
+namespace browser.controller
+
+/// Paths no grant may cover; a confined child must not be able to read any of them.
+const MAC_OUTSIDE: [str; 3] = ["/", "/private/etc/passwd", "/Users"]
+const SANDBOX_FILTER_NONE: i32 = 0
+const SANDBOX_FILTER_PATH: i32 = 1
+
+/// What `Channel.open` learned, also when it fails.
+pub struct Launch {
+    pub pid: u32,
+    /// Why the child was refused, or "" if it was accepted. A fixed code.
+    pub cause: str,
+    /// Requests handed to the child while it was being opened. Always 0.
+    pub dispatched: u64,
+    /// Bytes written to its stdin by then. Always 0.
+    pub bytes_sent: u64,
+    /// The child's own claim, if it made a well-formed one.
+    pub claim: Option<browser.ipc.Confined>,
+    /// As in `Summary`, when the child is gone.
+    pub exit: str,
+}
+
+pub fn Launch.new() -> Launch {
+    Launch { pid: 0, cause: "", dispatched: 0, bytes_sent: 0, claim: .None, exit: "" }
+}
+
+/// The running system as an `OS_*` code, or 0 if nothing here can confine on it.
+pub fn this_os() -> u32 {
+    if std.os.target() is .Linux {
+        browser.ipc.OS_LINUX
+    } else if std.os.target() is .MacOs {
+        browser.ipc.OS_MACOS
+    } else {
+        0
+    }
+}
+
+/// The two fields of /proc/PID/status that show confinement.
+@derive(Eq, Show, Copy) pub struct KernelView {
+    pub no_new_privs: u64,
+    pub seccomp: u64,
+}
+
+@derive(Eq, Show, Copy) pub enum ViewError { Missing, Repeated, BadNumber }
+
+priv fn status_field(status: str, name: str) -> u64 fails { ViewError } {
+    let found: Option<u64> = .None
+    for line in status.lines() {
+        if !line.starts_with(name) { continue }
+        if found.is_some() { fail .Repeated }
+        let value: Option<u64> = try std.num.parse_u64(line[name.len()..line.len()].trim())
+        let .Some(number) = value else { fail .BadNumber }
+        found = .Some(number)
+    }
+    let .Some(number) = found else { fail .Missing }
+    number
+}
+
+pub fn parse_status(status: str) -> KernelView fails { ViewError } {
+    KernelView {
+        no_new_privs: status_field(status, "NoNewPrivs:")?,
+        seccomp: status_field(status, "Seccomp:")?,
+    }
+}
+
+/// Whether `names`, the entries of /proc/PID/fd, are exactly the three pipes.
+pub fn only_stdio(names: Vec<str>) -> bool {
+    names.len() == 3 && names.contains("0") && names.contains("1") && names.contains("2")
+}
+
+/// The first thing that is wrong with child `pid`, or "".
+priv fn unconfined_cause(pid: u32, claim: [u8]) -> str needs { std.sys.Fs, ControllerSys } {
+    let decoded: std.Result<browser.ipc.Confined, browser.ipc.LimitError> = try browser.ipc.decode_ready(claim)
+    let .Ok(claimed) = decoded else { return "claim" }
+    if !browser.ipc.ready_matches(claimed, this_os()) { return "claim" }
+    if pid == 0 { return "ended" }
+    if std.os.target() is .Linux {
+        linux_cause(pid)
+    } else if std.os.target() is .MacOs {
+        provide { std.mem.Arena } { mac_cause(pid.to_i32()) }
+    } else {
+        "unsupported"
+    }
+}
+
+/// A container can give even our negative control Seccomp=2 and NoNewPrivs=1.
+/// Require a new filter relative to the spawning thread (Linux 5.9+, before
+/// Landlock). The count still cannot identify the contents of that filter.
+priv fn added_filter(child: str, parent: str) -> bool {
+    let before = status_field(parent, "Seccomp_filters:") ?? std.u64.MAX
+    let after = status_field(child, "Seccomp_filters:") ?? 0
+    after > before
+}
+
+priv fn linux_cause(pid: u32) -> str needs { std.sys.Fs } {
+    let status = try { std.sys.Fs.read_text("/proc/$pid/status")? } catch {
+        std.sys.IoError { .. } => return "status",
+        std.Malformed { .. } => return "status",
+    }
+    let parent = try { std.sys.Fs.read_text("/proc/thread-self/status")? } catch {
+        std.sys.IoError { .. } => return "status",
+        std.Malformed { .. } => return "status",
+    }
+    let names: Vec<str> = Vec.new()
+    let entries = std.sys.Fs.list("/proc/$pid/fd") catch { std.sys.IoError { .. } => return "descriptors" }
+    for e in entries { names.push(e.name.clone()) }
+    linux_decision(status, parent, names)
+}
+
+/// Decide from a complete kernel snapshot. Keep causes distinct even if a
+/// child fails multiple checks, including a missing versus inherited filter.
+priv fn linux_decision(status: str, parent: str, names: Vec<str>) -> str {
+    let parsed: std.Result<KernelView, ViewError> = try parse_status(status)
+    let .Ok(view) = parsed else { return "status" }
+    if view.no_new_privs != 1 { return "no_new_privs" }
+    // 2 is SECCOMP_MODE_FILTER.
+    if view.seccomp != 2 { return "seccomp_mode" }
+    if !added_filter(status, parent) { return "seccomp_count" }
+    if !only_stdio(names) { return "descriptors" }
+    ""
+}
+
+/// Unlike Linux, macOS answers questions about the policy itself. Only 1 means denied:
+/// 0 is allowed and anything else an error.
+priv fn mac_cause(pid: i32) -> str needs { ControllerSys, std.mem.Arena } {
+    if !(std.os.target() is .MacOs) { return "unsupported" }
+    let active = ControllerSys.sandbox_check_any(pid, 0, SANDBOX_FILTER_NONE)
+    let reads: Vec<i32> = []
+    for path in MAC_OUTSIDE {
+        let target = std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => return "file_read" }
+        reads.push(ControllerSys.sandbox_check_path(pid, c"file-read-data", SANDBOX_FILTER_PATH, target))
+    }
+    mac_decision(active, reads, ControllerSys.sandbox_check_op(pid, c"network-outbound", SANDBOX_FILTER_NONE))
+}
+
+priv fn mac_decision(active: i32, reads: Vec<i32>, outbound: i32) -> str {
+    if active != 1 { return "seatbelt" }
+    if reads.len() != MAC_OUTSIDE.len() { return "file_read" }
+    for decision in reads {
+        if decision != 1 { return "file_read" }
+    }
+    if outbound != 1 { return "network" }
+    ""
+}

@@ -9,7 +9,7 @@ harness can look at the processes itself: environment, descriptors, parentage,
 survivors. The expected decisions, and the renderer's bytes and pixels, are
 written here without using any Blood code.
 
-Synthetic data only. Nothing here shows isolation: there is no sandbox before S7.
+Synthetic data only. See sandbox_probe.py for the independent isolation checks.
 
 Exit codes: 0 passed, 1 failed, 3 untested. A case that the OS makes impossible is
 not_applicable, with the reason in `observed`; it does not count against the outcome.
@@ -239,7 +239,7 @@ def build(compiler):
     return binaries
 
 
-def inspect_child(pid, controller, allowlist, marker, mac_env_visible):
+def inspect_child(pid, controller, allowlist, marker, mac_env_visible, escaped=False):
     """Independent view of a live child: parentage, descriptors, environment."""
     problems, untested = [], []
     row = next((r for r in process_table() if r[0] == pid), None)
@@ -247,8 +247,8 @@ def inspect_child(pid, controller, allowlist, marker, mac_env_visible):
         return [f"child {pid} is not running"], untested
     if row[1] != controller:
         problems.append("the child is not the controller's child")
-    if row[2] != pid:
-        problems.append("the child does not lead its own process group")
+    if row[2] != (controller if escaped else pid):
+        problems.append("the child is in the wrong process group")
     held = descriptors(pid)
     if held != [0, 1, 2]:
         problems.append(f"the child holds descriptors {held}")
@@ -310,7 +310,8 @@ def run_cases(binaries, data_dir, expected, marker, extra_fd, stderr):
                 if line["event"] == "child":
                     children.add(line["pid"])
                     found, skipped = inspect_child(
-                        line["pid"], pid, want.get("env", []), marker, mac_env_visible
+                        line["pid"], pid, want.get("env", []), marker, mac_env_visible,
+                        name in ("escape_hang", "escape_close", "stopped_hang"),
                     )
                     problems += found
                     untested += skipped
@@ -404,7 +405,7 @@ def summary(cases):
 
 def finish(out_path, cases):
     outcome = common.overall(cases)
-    common.write_report(out_path, "ipc", outcome, cases, sandbox="none (S7): synthetic data only")
+    common.write_report(out_path, "ipc", outcome, cases, sandbox="required (S7): synthetic data only")
     print(f"ipc: {summary(cases)}")
     return EXIT_CODES[outcome]
 
@@ -423,6 +424,18 @@ def not_applicable_case(ident, requirement, expected, reason):
 def orphan(binaries, data_dir, program, mode, hold_stdin, stderr):
     """SIGKILL the controller and report whether its child outlived it."""
     argv = [binaries["probe"], "hold", binaries[program], data_dir] + ([mode] if mode else [])
+    if mode == "plain":
+        # Standalone negative control. Channel.open now refuses an unprotected
+        # child, so orphan a pipe reader with a disposable Python parent.
+        argv = [sys.executable, "-c", """
+import json, subprocess, sys
+child = subprocess.Popen(["/bin/cat"], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+child.stdin.write(b"hello")
+child.stdin.flush()
+print(json.dumps(dict(event="child", case="control", pid=child.pid,
+                      replies=[child.stdout.read(5).hex()])), flush=True)
+sys.stdin.readline()
+"""]
     probe = Probe(argv, common.child_env(), (), stderr)
     writer = None
     child = None
@@ -548,13 +561,50 @@ def high_fd_case(binaries, data_dir, extra_fd, stderr):
     return check_case("controller_high_fd", "E00-REQ-14", "sealed", "failed" if problems else "sealed", problems)
 
 
+def maximum_render(start, ready, ids):
+    """A dead renderer may still have a /proc entry but no address space."""
+    # 16 descriptor bytes + 4094 * 4098 RGBA pixels fill the 64 MiB
+    # reply limit exactly. Read the limits while that reply is in flight.
+    import resource
+
+    width, height = 4094, 4098
+    size = 64 * 1024 * 1024
+    problems = []
+    limits, peak, out = {}, None, b""
+    try:
+        with start(os.getpid()) as (process, end):
+            if read_exact(process.stdout, len(ready), end) != ready:
+                raise RuntimeError("missing confinement claim for maximum render")
+            process.stdin.write(message(KIND_REQUEST, OP_RENDER, *ids, struct.pack(">III", 1, width, height)))
+            if not select.select([process.stdout], [], [], remaining(end))[0]:
+                raise TimeoutError("maximum render timed out")
+            limits = {
+                name: resource.prlimit(process.pid, getattr(resource, "RLIMIT_" + name))
+                for name in ("CORE", "NOFILE", "AS")
+            }
+            if limits != {"CORE": (0, 0), "NOFILE": (16, 16), "AS": (268435456, 268435456)}:
+                problems.append("the kernel limits differ from the renderer policy")
+            lines = Path(f"/proc/{process.pid}/status").read_text().splitlines()
+            peak = next((int(line.split()[1]) for line in lines if line.startswith("VmPeak:")), None)
+            if peak is None:
+                problems.append("VmPeak unavailable during maximum render")
+            out, err = process.communicate(timeout=remaining(end))
+            head = message(KIND_REPLY, OP_RENDER, *ids, length=size) + frame_desc(width, height)
+            if process.returncode or err or len(out) != HEADER.size + size or not out.startswith(head):
+                problems.append("the largest allowed frame did not complete under the address space limit")
+    except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+        problems.append(f"maximum render stopped ({type(error).__name__})")
+    case = check_case("renderer_limits", "E00-REQ-19", size, max(0, len(out) - HEADER.size), problems)
+    case.update(limits=limits, peak_virtual_kib=peak)
+    return case
+
+
 def renderer_cases(renderer, reference, marker, extra_fd):
     """The renderer spoken to directly, with bytes this file builds itself.
 
     The controller is not involved, so the renderer's own startup hygiene and
     its codec are checked on their own.
     """
-    ready = message(KIND_READY, 0, 0, 0, 0)
     ids = (0x1122334455667788, 42, 9)
     cases = []
 
@@ -580,7 +630,14 @@ def renderer_cases(renderer, reference, marker, extra_fd):
 
     with start(os.getpid()) as (process, end):
         problems = []
-        if read_exact(process.stdout, HEADER.size, end) != ready:
+        ready = read_exact(process.stdout, HEADER.size + 12, end)
+        if len(ready) != HEADER.size + 12:
+            status = process.wait(timeout=remaining(end))  # a short read means its stdout is closed
+            raise RuntimeError(f"renderer did not send a complete Ready (exit {status})")
+        _, _, abi = struct.unpack(">III", ready[HEADER.size:])
+        linux = common.os_key() == "linux"
+        expected = struct.pack(">III", 1, 31, max(1, abi)) if linux else struct.pack(">III", 2, 41, 0)
+        if ready != message(KIND_READY, 0, 0, 0, 0, expected):
             problems.append("the Ready message differs from the layout")
         held = descriptors(process.pid, timeout=remaining(end))
         if held != [0, 1, 2]:
@@ -606,9 +663,12 @@ def renderer_cases(renderer, reference, marker, extra_fd):
         problems.append(f"end of input: status {status}")
     cases.append(check_case("renderer_direct", "E00-REQ-14", "allowed", "allowed", problems))
 
+    if linux:
+        cases.append(maximum_render(start, ready, ids))
+
     problems = []
     with start(os.getpid(), low_limit=True) as (process, end):
-        if read_exact(process.stdout, HEADER.size, end) != ready:
+        if read_exact(process.stdout, len(ready), end) != ready:
             problems.append("renderer failed before Ready with fd 128 above RLIMIT_NOFILE 64")
         else:
             held = descriptors(process.pid, timeout=remaining(end))
@@ -633,7 +693,7 @@ def renderer_cases(renderer, reference, marker, extra_fd):
         observed = "denied" if status != 0 else "allowed"
         cases.append(check_case(ident, "E00-REQ-15", "denied", observed, problems))
 
-    harden, protocol = b"BBR-HARDEN", b"BBR-PROTOCOL"
+    harden, protocol = b"renderer: confine_failed:parent", b"BBR-PROTOCOL"
     refused("renderer_wrong_parent", os.getpid() + 1, b"", 3, harden)
     refused("renderer_bad_magic", os.getpid(), message(1, 1, *ids, magic=b"XXXX"), 4, protocol)
     refused("renderer_oversized", os.getpid(), message(1, 1, *ids, length=65537), 4, protocol)

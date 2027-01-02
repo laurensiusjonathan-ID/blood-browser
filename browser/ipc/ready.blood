@@ -1,0 +1,74 @@
+/// The Ready payload: what a child says it did to confine itself (E00-S7).
+///
+/// This is a claim, not evidence. The controller checks it against its own system and
+/// then against the kernel before it sends anything.
+///
+/// ```
+/// 0  os u32   4 layers u32   8 Landlock ABI u32 (0 on macOS)
+/// ```
+namespace browser.ipc
+
+pub const READY_LEN: u64 = 12
+
+pub const OS_LINUX: u32 = 1
+pub const OS_MACOS: u32 = 2
+
+/// Tied to its parent, no descriptor above stderr.
+pub const LAYER_PROCESS: u32 = 1
+pub const LAYER_NO_NEW_PRIVS: u32 = 2
+pub const LAYER_LANDLOCK: u32 = 4
+pub const LAYER_RLIMITS: u32 = 8
+pub const LAYER_SECCOMP: u32 = 16
+pub const LAYER_SEATBELT: u32 = 32
+
+/// What `browser.sandbox.confine` put in force.
+@derive(Eq, Show, Copy) pub struct Confined {
+    pub os: u32,
+    /// `LAYER_*` bits.
+    pub layers: u32,
+    pub abi: u32,
+}
+
+pub fn encode_ready(c: Confined) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(READY_LEN)
+    out.push_u32_be(c.os)
+    out.push_u32_be(c.layers)
+    out.push_u32_be(c.abi)
+    out
+}
+
+pub fn decode_ready(bytes: [u8]) -> Confined fails { LimitError } {
+    if bytes.len() != READY_LEN { fail .BadLength }
+    Confined { os: be32(bytes, 0), layers: be32(bytes, 4), abi: be32(bytes, 8) }
+}
+
+/// Every layer a child must claim on `os`, or 0 for a system without confinement.
+pub fn required_layers(os: u32) -> u32 {
+    if os == OS_LINUX {
+        LAYER_PROCESS | LAYER_NO_NEW_PRIVS | LAYER_LANDLOCK | LAYER_RLIMITS | LAYER_SECCOMP
+    } else if os == OS_MACOS {
+        LAYER_PROCESS | LAYER_RLIMITS | LAYER_SEATBELT
+    } else {
+        0
+    }
+}
+
+/// Whether the claim is exactly the one expected on `os`: no layer missing, none unknown.
+pub fn ready_matches(c: Confined, os: u32) -> bool {
+    let required = required_layers(os)
+    if required == 0 || c.os != os || c.layers != required { return false }
+    if os == OS_LINUX { c.abi >= 1 } else { c.abi == 0 }
+}
+
+/// Starts the one line a child writes to stderr when it could not confine itself. The
+/// name of the failing layer follows.
+pub const CODE_CONFINE: str = "renderer: confine_failed:"
+
+/// The layer names that may follow `CODE_CONFINE`. The controller logs only these.
+pub fn confine_layers() -> Vec<str> {
+    [
+        "arguments", "unsupported", "parent", "pdeathsig", "close_fds", "threads", "no_new_privs", "landlock_abi",
+        "landlock_create", "landlock_grant", "landlock_rule", "landlock_restrict", "rlimit_core", "rlimit_nofile",
+        "rlimit_as", "seccomp", "seatbelt",
+    ]
+}

@@ -5,5 +5,5 @@ Package {
     entry: "browser.controller.probe.main"
     caps: [.Stdio, .Env, .Fs, .Process, .Clock, .Random]
     deps: [Dep { name: "browser.ipc" }]
-    ffi: Ffi { symbols: ["syscall", "fcntl", "proc_pidinfo", "getpid", "kill", "usleep", "waitid", "waitpid", "ptrace"] }
+    ffi: Ffi { symbols: ["syscall", "fcntl", "proc_pidinfo", "getpid", "kill", "usleep", "waitid", "waitpid", "ptrace", "sandbox_check"] }
 }

@@ -76,5 +76,25 @@ time.sleep(5)
     def test_inspection_error_reaps_renderer(self):
         with patch.object(probe, "descriptors", side_effect=OSError("inspection failed")):
             with self.assertRaisesRegex(OSError, "inspection failed"):
-                self.direct("import os,time; os.write(1, bytes(40)); time.sleep(3)")
+                self.direct("import os,time; os.write(1, bytes(52)); time.sleep(3)")
         self.assertEqual(self.renderer.returncode, -signal.SIGKILL)
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux /proc and prlimit")
+    def test_dead_renderer_without_vmpeak_leaves_a_failed_case(self):
+        import time
+        from contextlib import contextmanager
+
+        @contextmanager
+        def start(parent):
+            # EOF after a request, with the process still waiting to be reaped.
+            script = "import os; os.write(1, b'ready'); os.read(0, 52); os._exit(3)"
+            with subprocess.Popen([sys.executable, "-c", script], stdin=subprocess.PIPE,
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0) as child:
+                yield child, time.monotonic() + 5
+
+        with patch.object(Path, "read_text", return_value="State:\tZ\n"):
+            case = probe.maximum_render(start, b"ready", (1, 2, 3))
+        self.assertEqual(case["outcome"], "failed")
+        self.assertEqual(case["observed"], 0)
+        self.assertIsNone(case["peak_virtual_kib"])
+        self.assertIn("VmPeak unavailable during maximum render", case["problems"])

@@ -1,0 +1,12 @@
+/// Shared by the confined fixture and its separate negative control only.
+Package {
+    name: "testchild.operations"
+    caps: [.Stdio, .Fs]
+    deps: [Dep { name: "browser.ipc" }]
+    ffi: Ffi {
+        symbols: [
+            "open", "read", "close", "mkdir", "unlink", "fstatat", "socket", "connect", "sendto", "bind", "listen", "kill",
+            "setpgid", "setsid", "getpid", "fork", "_exit", "waitpid", "execve", "ptrace", "syscall", "memset",
+        ]
+    }
+}
