@@ -89,7 +89,7 @@ DESKTOP_EVENTS = {
     },
     "close": {
         "t_ms": _nonneg_int,
-        "reason": lambda v: v in ("closed", "quit", "display_lost"),
+        "reason": lambda v: v in ("closed", "quit", "display_lost", "renderer_lost"),
         "renderer_dispatched": _nonneg_int,
     },
 }

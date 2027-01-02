@@ -164,6 +164,17 @@ pub fn Channel.dispatched(channel: Channel) -> u64 { channel.dispatched }
 
 pub fn Channel.alive(channel: Channel) -> bool { channel.child.is_some() }
 
+/// Non-blocking liveness check using the controller's shared `inspect_child`
+/// waitid check. Reaps and ends the channel if the child has exited or is gone.
+pub fn Channel.check_alive(mut channel: Channel) -> bool
+    needs { std.sys.Process, std.sys.Clock, std.sys.Stdio, ControllerSys }
+{
+    if channel.child.is_none() { return false }
+    if inspect_child(channel.child_pid) is .Running { return true }
+    channel.end(.Closed)
+    false
+}
+
 /// Times a resource was actually opened for this child.
 pub fn Channel.privileged_effects(channel: Channel) -> u64 { channel.effects }
 

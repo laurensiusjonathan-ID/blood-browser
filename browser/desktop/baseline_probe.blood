@@ -8,6 +8,8 @@
 /// reaps it cleanly on exit. No option or fallback may skip isolation.
 namespace browser.desktop
 
+priv const ALIVE_CHECK_NS: u64 = 250000000u64
+
 priv struct BaselineArgs {
     width: u64,
     height: u64,
@@ -269,7 +271,9 @@ pub fn run_baseline_probe() -> u8
     )
     let had_display = sh.window_display().is_some()
     let display_lost = false
+    let renderer_lost = false
     let close_reason = "closed"
+    let last_alive_ns = std.perf.now_ns()
     let running = output_ok
     while running {
         let n = {
@@ -293,6 +297,17 @@ pub fn run_baseline_probe() -> u8
         }
         if !running { break }
 
+        let now_ns = std.perf.now_ns()
+        if now_ns >= last_alive_ns && now_ns - last_alive_ns >= ALIVE_CHECK_NS {
+            last_alive_ns = now_ns
+            if !channel.check_alive() {
+                renderer_lost = true
+                close_reason = "renderer_lost"
+                running = false
+                break
+            }
+        }
+
         let kind = w.step_with(s, mut sh, text_sys, bp_draw)
         if !(kind is ui.engine.FrameKind.Idle) {
             let _ = sh.present(mut w, kind, w.wants_frame())
@@ -310,11 +325,19 @@ pub fn run_baseline_probe() -> u8
         display_lost = true
         close_reason = "display_lost"
     }
+    if !display_lost && !renderer_lost && !channel.check_alive() {
+        renderer_lost = true
+        close_reason = "renderer_lost"
+    }
     let summary = channel.close()
     sh.close()
     output_ok = output_ok && emit_line("{\"event\":\"close\",\"t_ms\":${elapsed_ms(std.perf.now_ns(), start_ns)},\"reason\":\"$close_reason\",\"renderer_dispatched\":${summary.dispatched}}")
     if display_lost {
         std.sys.Stdio.eprintln("desktop: display_lost")
+        return 1u8
+    }
+    if renderer_lost {
+        std.sys.Stdio.eprintln("desktop: renderer_lost")
         return 1u8
     }
     if output_ok { 0u8 } else { 1u8 }
