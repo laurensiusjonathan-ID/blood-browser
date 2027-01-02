@@ -924,6 +924,86 @@ class PlatformReportTests(unittest.TestCase):
         rep_fr2 = pr.build_platform_report("linux", REV_A, self.tmp / "fr_diff2")
         self.assertEqual(rep_fr2["checks"]["frame"]["outcome"], "failed")
 
+    def test_shell_consistent_accepts_macos_decoration_and_rejects_bad_numbers(self):
+        import shell_checks as sc
+
+        # macOS fixture carries realistic decoration numbers and passes.
+        mac_reports = make_all_reports("macos", REV_A)
+        mac_cases = {c["id"]: c for c in mac_reports["shell"]["cases"]}
+        self.assertGreater(mac_cases["shell_toolbar_clipped_magenta"]["observed"]["page_decoration_pixels"], 0)
+        self.assertEqual(mac_cases["shell_dark_theme_and_native_close"]["observed"]["dark_surface_decoration_max_diff"], 46)
+        write_report_dir(self.tmp / "shell_mac_ok", mac_reports)
+        rep = pr.build_platform_report("macos", REV_A, self.tmp / "shell_mac_ok")
+        self.assertEqual(rep["checks"]["shell"]["outcome"], "passed")
+
+        # Unknown OS fails closed.
+        self.assertFalse(sc.consistent(mac_cases["shell_toolbar_clipped_magenta"], "darwin"))
+
+        # Corner-only decoration (pixels > 0, max_diff == 0) passes on macOS, fails on Linux.
+        corner_only = copy.deepcopy(mac_cases["shell_toolbar_clipped_magenta"])
+        corner_only["observed"]["page_decoration_pixels"] = 2
+        corner_only["observed"]["page_decoration_max_diff"] = 0
+        self.assertTrue(sc.consistent(corner_only, "macos"))
+        self.assertFalse(sc.consistent(corner_only, "linux"))
+
+        # Edge-line max diff boundary: 64 allowed on macOS, 65 and invalid values rejected.
+        for val, ok in ((0, True), (64, True), (None, True), (65, False), (-1, False),
+                        (True, False), (1.5, False), ("3", False)):
+            c = copy.deepcopy(mac_cases["shell_toolbar_clipped_magenta"])
+            c["observed"]["page_decoration_max_diff"] = val
+            self.assertEqual(sc.consistent(c, "macos"), ok, f"macos max_diff={val!r}")
+
+        # Decoration pixels must be None or non-negative int (and 0/None on Linux).
+        for val, ok in ((0, True), (10, True), (None, True), (-1, False), (True, False),
+                        (2.5, False), ("10", False)):
+            c = copy.deepcopy(mac_cases["shell_toolbar_clipped_magenta"])
+            c["observed"]["page_decoration_pixels"] = val
+            self.assertEqual(sc.consistent(c, "macos"), ok, f"macos dec_px={val!r}")
+
+        # Any *_mismatches field != 0 or non-int fails on both OSes.
+        for cid, key in (
+            ("shell_first_char_without_click", "empty_mismatches"),
+            ("shell_toolbar_clipped_magenta", "page_mismatches"),
+            ("shell_page_pixels_match_frame", "oversized_mismatches"),
+            ("shell_grow_shows_background", "kept_mismatches"),
+            ("shell_grow_shows_background", "right_mismatches"),
+            ("shell_grow_shows_background", "bottom_mismatches"),
+            ("shell_late_old_frame_ignored", "current_mismatches"),
+            ("shell_repeated_resize_newest_generation", "final_mismatches"),
+            ("shell_dark_theme_and_native_close", "dark_surface_mismatches"),
+        ):
+            for bad_val in (1, -1, False, None, "0"):
+                c = copy.deepcopy(mac_cases[cid])
+                c["observed"][key] = bad_val
+                self.assertFalse(sc.consistent(c, "macos"), f"{cid}.{key}={bad_val!r}")
+
+        # Grow case still requires the original field names.
+        grow = copy.deepcopy(mac_cases["shell_grow_shows_background"])
+        del grow["observed"]["old_frame_kept_1to1"]
+        self.assertFalse(sc.consistent(grow, "macos"))
+
+        # Linux rejects any decoration field > 0 through build_platform_report.
+        lin_cases_mutations = (
+            ("lin_dec_px", 0, "empty_decoration_pixels", 1),
+            ("lin_dec_max", 2, "page_decoration_max_diff", 1),
+            ("mac_dec_65", 2, "page_decoration_max_diff", 65),
+        )
+        for label, idx, key, val in lin_cases_mutations:
+            os_name = "macos" if label.startswith("mac_") else "linux"
+            reps = make_all_reports(os_name, REV_A)
+            reps["shell"]["cases"][idx]["observed"][key] = val
+            d = self.tmp / label
+            write_report_dir(d, reps)
+            out = pr.build_platform_report(os_name, REV_A, d)
+            self.assertEqual(out["checks"]["shell"]["outcome"], "failed", label)
+
+        # Linux allows None and 0 in decoration fields.
+        lin_zero = make_all_reports("linux", REV_A)
+        lin_zero["shell"]["cases"][0]["observed"]["empty_decoration_pixels"] = 0
+        lin_zero["shell"]["cases"][0]["observed"]["empty_decoration_max_diff"] = 0
+        write_report_dir(self.tmp / "lin_zero", lin_zero)
+        self.assertEqual(pr.build_platform_report("linux", REV_A, self.tmp / "lin_zero")["checks"]["shell"]["outcome"], "passed")
+
     def test_runs_under_faked_darwin_arm64_platform(self):
         with mock.patch.object(common, "os_key", return_value="macos"), mock.patch.object(
             common, "platform_info", return_value={"os": "darwin", "arch": "arm64", "os_version": "15.8.3"}

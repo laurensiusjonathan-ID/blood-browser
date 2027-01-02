@@ -199,15 +199,27 @@ def check_focus_ring_pixels(rgb, stride_px, ring_box, field_box, accent_rgb, sur
     }
 
 
-def analyze_page_ink(rgb, stride_px, rect, bg_rgb, threshold=24, convert=None):
-    """Measure non-background ink pixels inside `rect`, their vertical span, and a stable digest."""
+def analyze_page_ink(rgb, stride_px, rect, bg_rgb, threshold=24, convert=None,
+                     window_px=None, scale=None):
+    """Measure non-background ink pixels inside `rect`, their vertical span, and a stable digest.
+
+    When `window_px` and `scale` are given (macOS), pixels in the window's
+    decoration zone are ignored so an empty decorated page reports zero ink.
+    """
+    if (window_px is None) != (scale is None):
+        raise ValueError("window_px and scale must both be set or both omitted")
     x0, y0, w, h = rect
     x1, y1 = x0 + w, y0 + h
+    if window_px is not None and not (0 <= x0 <= x1 <= window_px[0] and 0 <= y0 <= y1 <= window_px[1]):
+        raise ValueError("invalid ink bounds")
     count, min_y, max_y, min_x, max_x = 0, y1, -1, x1, -1
     hasher = hashlib.sha256()
     for y in range(y0, y1):
         row_bits = bytearray()
         for x in range(x0, x1):
+            if window_px is not None and _decoration_region(x, y, window_px, scale) is not None:
+                row_bits.append(0)
+                continue
             p = fc.pixel_at(rgb, stride_px, x, y)
             if convert is not None:
                 p = convert(*p)
@@ -242,6 +254,86 @@ SHELL_CASE_IDS = (
     "shell_toolbar_clipped_magenta",
 )
 
+DECORATION_EDGE_PT = 1
+DECORATION_CORNER_PT = 12
+DECORATION_CIRCLE_MARGIN_PT = 1
+DECORATION_MAX_DIFF = 64
+
+
+def _decoration_region(x, y, window_px, scale):
+    """Classify a window pixel as 'corner', 'edge', or None (interior page)."""
+    w_px, h_px = window_px
+    edge_px = DECORATION_EDGE_PT * scale
+    corner_px = DECORATION_CORNER_PT * scale
+    circle_px = (DECORATION_CORNER_PT - DECORATION_CIRCLE_MARGIN_PT) * scale
+    if y > h_px - 1 - corner_px and (x < corner_px or x > w_px - 1 - corner_px):
+        cx = corner_px if x < corner_px else w_px - 1 - corner_px
+        cy = h_px - 1 - corner_px
+        if ((x - cx) ** 2 + (y - cy) ** 2) ** 0.5 >= circle_px:
+            return "corner"
+        return None
+    if min(x, w_px - 1 - x, h_px - 1 - y) < edge_px:
+        return "edge"
+    return None
+
+
+def compare_page_rect(rgb, stride_px, rect, expected_rgba, window_px, scale, tol=0, convert=None):
+    """Compare page pixels, tolerating exactly the macOS window decoration.
+
+    `rect` is (x0, y0, x1, y1) in window pixels and `window_px` the window
+    size in pixels. Interior pixels use `tol` and count as mismatches.
+    Decoration exists only where the rectangle touches the window's left,
+    right or bottom edge: pixels within 1pt of such an edge, outside the two
+    bottom 12pt corner squares, may differ from the expected color by up to
+    64 per channel; a larger difference is a mismatch. Inside a corner square,
+    pixels more than 1pt inside the circle of radius 12pt around the square's
+    inner corner use the interior tolerance; nearer the rounded outer corner
+    any color is accepted. `decoration_pixels` counts differing pixels in both
+    the edge line and the outer corner zone, while `decoration_max_diff` is
+    the largest edge-line difference only. A rectangle that does not touch an
+    edge simply contains no decoration pixels for it.
+    """
+    x0, y0, x1, y1 = rect
+    w, h = x1 - x0, y1 - y0
+    w_px, h_px = window_px
+    total = w * h
+    if (not (0 <= x0 <= x1 <= w_px and 0 <= y0 <= y1 <= h_px)
+            or y1 * stride_px * 3 > len(rgb) or len(expected_rgba) != total * 4):
+        raise ValueError("invalid comparison bounds")
+    bad_count, bad = 0, []
+    decoration, decoration_max = 0, 0
+    for y in range(y0, y1):
+        for x in range(x0, x1):
+            r, g, b = fc.pixel_at(rgb, stride_px, x, y)
+            if convert is not None:
+                r, g, b = convert(r, g, b)
+            o = ((y - y0) * w + (x - x0)) * 4
+            d = max(abs(r - expected_rgba[o]), abs(g - expected_rgba[o + 1]),
+                    abs(b - expected_rgba[o + 2]), 255 - expected_rgba[o + 3])
+            zone = _decoration_region(x, y, window_px, scale)
+            if zone == "corner":
+                if d:
+                    decoration += 1
+                continue
+            if zone == "edge":
+                if d > DECORATION_MAX_DIFF:
+                    bad_count += 1
+                    if len(bad) < fc.MAX_REPORTED:
+                        bad.append({"x": x, "y": y, "expected": list(expected_rgba[o:o + 3]),
+                                    "observed": [r, g, b]})
+                    continue
+                if d:
+                    decoration += 1
+                    decoration_max = max(decoration_max, d)
+                continue
+            if d > tol:
+                bad_count += 1
+                if len(bad) < fc.MAX_REPORTED:
+                    bad.append({"x": x, "y": y, "expected": list(expected_rgba[o:o + 3]),
+                                "observed": [r, g, b]})
+    return {"total": total, "bad_count": bad_count, "bad": bad, "matches": not bad_count,
+            "decoration_pixels": decoration, "decoration_max_diff": decoration_max}
+
 
 def _toolbar_report_ok(toolbar):
     return (isinstance(toolbar, dict) and toolbar.get("ok") is True
@@ -249,18 +341,41 @@ def _toolbar_report_ok(toolbar):
             and toolbar.get("forbidden_color_hits") == 0)
 
 
-def consistent(case):
+def _decoration_ok(obs, os_name):
+    for key, value in obs.items():
+        if key.endswith("_mismatches"):
+            if type(value) is not int or value != 0:
+                return False
+        elif key.endswith("_decoration_max_diff"):
+            if value is not None:
+                if not _count(value) or value > DECORATION_MAX_DIFF:
+                    return False
+                if os_name == "linux" and value > 0:
+                    return False
+        elif key.endswith("_decoration_pixels"):
+            if value is not None:
+                if not _count(value):
+                    return False
+                if os_name == "linux" and value > 0:
+                    return False
+    return True
+
+
+def consistent(case, os_name):
     """A passed shell case's own numbers must not contradict its verdict.
 
     Only the fields the probe itself writes are checked (rectangles,
-    mismatched pixel counts, generation numbers, lengths); missing optional
-    detail is not a contradiction, and non-passed cases carry no numbers.
+    mismatched pixel counts, decoration bounds, generation numbers, lengths);
+    missing optional detail is not a contradiction, and non-passed cases carry
+    no numbers.
     """
     if not isinstance(case, dict) or case.get("outcome") != "passed":
         return True
     name = case.get("id")
     obs = case.get("observed")
-    if name not in SHELL_CASE_IDS or not isinstance(obs, dict):
+    if os_name not in ("linux", "macos") or name not in SHELL_CASE_IDS or not isinstance(obs, dict):
+        return False
+    if not _decoration_ok(obs, os_name):
         return False
     if name == "shell_first_char_without_click":
         limit = obs.get("caret_limit_px")

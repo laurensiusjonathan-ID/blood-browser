@@ -606,7 +606,7 @@ def _validate_check_inner(check_name, path, target_os, expected_revision, *, exp
 
     if check_name == "shell" and entry["outcome"] != "failed":
         for case in cases:
-            if not shell_checks.consistent(case):
+            if not shell_checks.consistent(case, target_os):
                 entry["outcome"] = "failed"
                 entry["reason"] = f"missing or contradictory shell evidence in {case['id']}"
                 entry["failed_cases"].append({"id": "shell-evidence-contradiction",

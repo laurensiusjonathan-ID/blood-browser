@@ -33,9 +33,9 @@ import frame_platforms as platforms  # noqa: E402
 from shell_checks import (  # noqa: E402, F401
     BLUE, DARK_ACCENT, DARK_SURFACE, LIGHT_ACCENT, LIGHT_SURFACE, MAGENTA,
     MESSAGE_CODES, analyze_page_ink, check_focus_ring_pixels,
-    check_toolbar_untouched, crop_rgba, expected_shell_page_rect,
-    parse_shell_event, pt_rect_to_px_box, rect_to_box, shell_log_leaks,
-    solid_rgba,
+    check_toolbar_untouched, compare_page_rect, crop_rgba,
+    expected_shell_page_rect, parse_shell_event, pt_rect_to_px_box, rect_to_box,
+    shell_log_leaks, solid_rgba,
 )
 import window_checks as wc  # noqa: E402
 import window_probe  # noqa: E402
@@ -141,17 +141,17 @@ def focus_native_window(os_key, conn, pid):
         time.sleep(0.1)
 
 
-def grab_until_rect_matches(conn, rect, expected_rgba, deadline_s=2.0):
+def grab_until_rect_matches(conn, rect, expected_rgba, deadline_s=2.0, compare=None):
     end = time.monotonic() + deadline_s
     tries, result, shot = 0, None, None
+    compare = compare or (lambda shot, box, expected: fc.compare_rect(
+        shot.rgb, shot.width, box, expected, tol=conn.tolerance,
+        convert=fc.profile_converter(shot.profile)))
     while not tries or time.monotonic() < end:
         shot = conn.grab()
         tries += 1
         if rect[0] + rect[2] <= shot.width and rect[1] + rect[3] <= shot.height:
-            result = fc.compare_rect(
-                shot.rgb, shot.width, rect_to_box(rect), expected_rgba,
-                tol=conn.tolerance, convert=fc.profile_converter(shot.profile),
-            )
+            result = compare(shot, rect_to_box(rect), expected_rgba)
             if result["matches"]:
                 break
         else:
@@ -162,13 +162,28 @@ def grab_until_rect_matches(conn, rect, expected_rgba, deadline_s=2.0):
     return shot, result, tries
 
 
-def grab_until_ink_differs(conn, rect, bg_rgb, prev_digest=None, deadline_s=2.0):
+def _page_comparer(os_key, conn):
+    """macOS tolerates exactly the window decoration on page edges; Linux is exact."""
+    if os_key == "macos":
+        return lambda shot, box, expected: compare_page_rect(
+            shot.rgb, shot.width, box, expected, (shot.width, shot.height),
+            conn.scale, tol=conn.tolerance,
+            convert=fc.profile_converter(shot.profile),
+        )
+    return lambda shot, box, expected: fc.compare_rect(
+        shot.rgb, shot.width, box, expected,
+        tol=conn.tolerance, convert=fc.profile_converter(shot.profile),
+    )
+
+
+def grab_until_ink_differs(conn, rect, bg_rgb, prev_digest=None, deadline_s=2.0, skip_decoration=False):
     end = time.monotonic() + deadline_s
     shot, info = None, None
     while True:
         shot = conn.grab()
         conv = fc.profile_converter(shot.profile)
-        info = analyze_page_ink(shot.rgb, shot.width, rect, bg_rgb, convert=conv)
+        extra = {"window_px": (shot.width, shot.height), "scale": conn.scale} if skip_decoration else {}
+        info = analyze_page_ink(shot.rgb, shot.width, rect, bg_rgb, convert=conv, **extra)
         if info["ink_pixels"] > 0 and (prev_digest is None or info["digest"] != prev_digest):
             break
         if time.monotonic() >= end:
@@ -219,6 +234,10 @@ class ShellScenario:
         self.gen, self.page_rect, self.win_pt = ev["generation"], ev["page_rect"], (ev["w"], ev["h"])
         return ev
 
+    def compare_page(self, shot, box, expected_rgba):
+        """macOS tolerates exactly the window decoration on page edges; Linux is exact."""
+        return _page_comparer(self.os_key, self.conn)(shot, box, expected_rgba)
+
     def run(self):
         self.case_first_char_without_click()
         self.case_enter_and_escape()
@@ -233,7 +252,8 @@ class ShellScenario:
     def case_first_char_without_click(self):
         exp_rect = expected_shell_page_rect(*OPEN, self.scale * 1000, self.inset)
         shot_empty, bg_res, _ = grab_until_rect_matches(
-            self.conn, exp_rect, solid_rgba(exp_rect[2], exp_rect[3], LIGHT_SURFACE)
+            self.conn, exp_rect, solid_rgba(exp_rect[2], exp_rect[3], LIGHT_SURFACE),
+            compare=self.compare_page,
         )
         ring_check = check_focus_ring_pixels(
             shot_empty.rgb, shot_empty.width, self.ring_box(), self.field_box(),
@@ -268,6 +288,9 @@ class ShellScenario:
             ok,
             {
                 "layout_ok": layout_ok, "empty_surface_matches": bg_res["matches"],
+                "empty_mismatches": bg_res["bad_count"],
+                "empty_decoration_pixels": bg_res.get("decoration_pixels"),
+                "empty_decoration_max_diff": bg_res.get("decoration_max_diff"),
                 "focus_ring": ring_check, "first_char_len": fc_ev["len"],
                 "field_changed_band_px": band_w, "ink_columns": ink_cols, "caret_limit_px": limit,
                 "screens": [self.save("empty_light", shot_empty), self.save("typed", shot_typed)],
@@ -316,7 +339,8 @@ class ShellScenario:
         self.app.send(f"frame {self.gen} solid ff00ffff {big_w} {big_h}")
         ev = self.app.event("page", timeout=5.0)
         after, page_res, _ = grab_until_rect_matches(
-            self.conn, self.page_rect, solid_rgba(self.page_rect[2], self.page_rect[3], MAGENTA)
+            self.conn, self.page_rect, solid_rgba(self.page_rect[2], self.page_rect[3], MAGENTA),
+            compare=self.compare_page,
         )
         tb_res = check_toolbar_untouched(
             before.rgb, after.rgb, after.width, self.toolbar_box(), self.field_box(),
@@ -331,6 +355,8 @@ class ShellScenario:
             {
                 "frame_sent_px": [big_w, big_h], "page_rect": self.page_rect,
                 "page_matches_magenta": page_res["matches"], "page_mismatches": page_res["bad_count"],
+                "page_decoration_pixels": page_res.get("decoration_pixels"),
+                "page_decoration_max_diff": page_res.get("decoration_max_diff"),
                 "toolbar": tb_res, "screen": self.save("magenta", after),
             },
         )
@@ -340,14 +366,14 @@ class ShellScenario:
         self.app.send(f"frame {self.gen} pattern")
         ev = self.app.event("page", timeout=5.0)
         expected = fc.expected_pattern_bytes(pw, ph)
-        shot, res, _ = grab_until_rect_matches(self.conn, self.page_rect, expected)
+        shot, res, _ = grab_until_rect_matches(self.conn, self.page_rect, expected, compare=self.compare_page)
         sha_ok = ev["frame_sha"] == fc.fnv1a64(expected)
 
         big_w, big_h = pw + 100, ph + 100
         self.app.send(f"frame {self.gen} pattern {big_w} {big_h}")
         ev_big = self.app.event("page", timeout=5.0)
         big_cropped = crop_rgba(fc.expected_pattern_bytes(big_w, big_h), big_w, pw, ph)
-        shot_big, res_big, _ = grab_until_rect_matches(self.conn, self.page_rect, big_cropped)
+        shot_big, res_big, _ = grab_until_rect_matches(self.conn, self.page_rect, big_cropped, compare=self.compare_page)
         tb_big = check_toolbar_untouched(
             shot.rgb, shot_big.rgb, shot_big.width, self.toolbar_box(), self.field_box(),
             self.scale, forbidden_rgb=MAGENTA, tol=self.conn.tolerance,
@@ -360,8 +386,13 @@ class ShellScenario:
             ok,
             {
                 "exact_matches": res["matches"], "exact_mismatches": res["bad_count"],
+                "exact_decoration_pixels": res.get("decoration_pixels"),
+                "exact_decoration_max_diff": res.get("decoration_max_diff"),
                 "sha_matches": sha_ok, "oversized_clipped_matches": res_big["matches"],
-                "oversized_mismatches": res_big["bad_count"], "toolbar_untouched": tb_big["ok"],
+                "oversized_mismatches": res_big["bad_count"],
+                "oversized_decoration_pixels": res_big.get("decoration_pixels"),
+                "oversized_decoration_max_diff": res_big.get("decoration_max_diff"),
+                "toolbar_untouched": tb_big["ok"],
                 "screens": [self.save("pattern", shot), self.save("oversized_clipped", shot_big)],
             },
         )
@@ -370,7 +401,9 @@ class ShellScenario:
         old_w, old_h = self.page_rect[2], self.page_rect[3]
         self.app.send(f"frame {self.gen} solid 2266ccff")
         ev = self.app.event("page", timeout=5.0)
-        _, res_blue, _ = grab_until_rect_matches(self.conn, self.page_rect, solid_rgba(old_w, old_h, BLUE))
+        _, res_blue, _ = grab_until_rect_matches(
+            self.conn, self.page_rect, solid_rgba(old_w, old_h, BLUE), compare=self.compare_page
+        )
         old_gen = self.gen
 
         resize_ev = self.resize_to(580, 440)
@@ -378,16 +411,16 @@ class ShellScenario:
         right_strip = [nx + old_w, ny, nw - old_w, nh]
         bottom_strip = [nx, ny + old_h, nw, nh - old_h]
         shot_grow, right_res, _ = grab_until_rect_matches(
-            self.conn, right_strip, solid_rgba(right_strip[2], right_strip[3], LIGHT_SURFACE)
+            self.conn, right_strip, solid_rgba(right_strip[2], right_strip[3], LIGHT_SURFACE),
+            compare=self.compare_page,
         )
-        conv = fc.profile_converter(shot_grow.profile)
-        bottom_res = fc.compare_rect(
-            shot_grow.rgb, shot_grow.width, rect_to_box(bottom_strip),
-            solid_rgba(bottom_strip[2], bottom_strip[3], LIGHT_SURFACE), tol=self.conn.tolerance, convert=conv,
+        bottom_res = self.compare_page(
+            shot_grow, rect_to_box(bottom_strip),
+            solid_rgba(bottom_strip[2], bottom_strip[3], LIGHT_SURFACE),
         )
-        kept_res = fc.compare_rect(
-            shot_grow.rgb, shot_grow.width, rect_to_box([nx, ny, old_w, old_h]),
-            solid_rgba(old_w, old_h, BLUE), tol=self.conn.tolerance, convert=conv,
+        kept_res = self.compare_page(
+            shot_grow, rect_to_box([nx, ny, old_w, old_h]),
+            solid_rgba(old_w, old_h, BLUE),
         )
         ok = ev["status"] == "shown" and res_blue["matches"] and resize_ev["generation"] > old_gen and right_res["matches"] and bottom_res["matches"] and kept_res["matches"]
         self.record(
@@ -397,8 +430,17 @@ class ShellScenario:
             {
                 "old_gen": old_gen, "new_gen": resize_ev["generation"],
                 "old_frame_kept_1to1": kept_res["matches"],
+                "kept_mismatches": kept_res["bad_count"],
+                "kept_decoration_pixels": kept_res.get("decoration_pixels"),
+                "kept_decoration_max_diff": kept_res.get("decoration_max_diff"),
                 "right_strip_background": right_res["matches"],
+                "right_mismatches": right_res["bad_count"],
+                "right_decoration_pixels": right_res.get("decoration_pixels"),
+                "right_decoration_max_diff": right_res.get("decoration_max_diff"),
                 "bottom_strip_background": bottom_res["matches"],
+                "bottom_mismatches": bottom_res["bad_count"],
+                "bottom_decoration_pixels": bottom_res.get("decoration_pixels"),
+                "bottom_decoration_max_diff": bottom_res.get("decoration_max_diff"),
                 "screen": self.save("grow_before_frame", shot_grow),
             },
         )
@@ -411,7 +453,8 @@ class ShellScenario:
         pw, ph = self.page_rect[2], self.page_rect[3]
         self.app.send(f"frame {self.gen} pattern")
         shown = self.app.event("page", timeout=5.0)
-        before, res_cur, _ = grab_until_rect_matches(self.conn, self.page_rect, fc.expected_pattern_bytes(pw, ph))
+        before, res_cur, _ = grab_until_rect_matches(self.conn, self.page_rect, fc.expected_pattern_bytes(pw, ph),
+                                                     compare=self.compare_page)
 
         with self.conn.watch(self.page_rect) as watch:
             self.app.send(f"frame {self._stale_gen} solid 00ff00ff")
@@ -433,6 +476,9 @@ class ShellScenario:
                 "ignored_before_new_frame": ign_before["status"],
                 "ignored_after_new_frame": ign_after["status"],
                 "shown_generation": ign_after["shown_generation"],
+                "current_matches": res_cur["matches"], "current_mismatches": res_cur["bad_count"],
+                "current_decoration_pixels": res_cur.get("decoration_pixels"),
+                "current_decoration_max_diff": res_cur.get("decoration_max_diff"),
                 "changed_pixels": len(diff), "frames_watched": watch.frames,
                 "changed_frames": watch.changed_frames, "screen": self.save("stale_ignored", after),
             },
@@ -453,7 +499,8 @@ class ShellScenario:
         pw, ph = self.page_rect[2], self.page_rect[3]
         self.app.send(f"frame {gen_b} pattern")
         shown = self.app.event("page", timeout=5.0)
-        shot, res, _ = grab_until_rect_matches(self.conn, self.page_rect, fc.expected_pattern_bytes(pw, ph))
+        shot, res, _ = grab_until_rect_matches(self.conn, self.page_rect, fc.expected_pattern_bytes(pw, ph),
+                                               compare=self.compare_page)
         ok = gen_a > start_gen and gen_b > gen_a and ign["status"] == "ignored" and shown["status"] == "shown" and shown["shown_generation"] == gen_b and res["matches"]
         self.record(
             "shell_repeated_resize_newest_generation", "E01-REQ-24",
@@ -462,7 +509,10 @@ class ShellScenario:
             {
                 "start_gen": start_gen, "burst_gen": gen_a, "final_gen": gen_b,
                 "intermediate_ignored": ign["status"], "final_matches": res["matches"],
-                "final_mismatches": res["bad_count"], "final_page_rect": self.page_rect,
+                "final_mismatches": res["bad_count"],
+                "final_decoration_pixels": res.get("decoration_pixels"),
+                "final_decoration_max_diff": res.get("decoration_max_diff"),
+                "final_page_rect": self.page_rect,
                 "screen": self.save("repeated_resize", shot),
             },
         )
@@ -471,7 +521,9 @@ class ShellScenario:
         before = self.conn.grab()
         self.app.send(f"loading {self.gen}")
         ev = self.app.event("loading", timeout=5.0)
-        shot, ink = grab_until_ink_differs(self.conn, self.page_rect, LIGHT_SURFACE)
+        shot, ink = grab_until_ink_differs(
+            self.conn, self.page_rect, LIGHT_SURFACE, skip_decoration=(self.os_key == "macos")
+        )
         tb = check_toolbar_untouched(
             before.rgb, shot.rgb, shot.width, self.toolbar_box(), self.field_box(),
             self.scale, forbidden_rgb=MAGENTA, tol=self.conn.tolerance,
@@ -490,7 +542,10 @@ class ShellScenario:
         for code in MESSAGE_CODES:
             self.app.send(f"message {self.gen} {code}")
             ev = self.app.event("message", timeout=5.0)
-            shot, ink = grab_until_ink_differs(self.conn, self.page_rect, LIGHT_SURFACE, prev_digest=prev_digest)
+            shot, ink = grab_until_ink_differs(
+                self.conn, self.page_rect, LIGHT_SURFACE, prev_digest=prev_digest,
+                skip_decoration=(self.os_key == "macos"),
+            )
             tb = check_toolbar_untouched(
                 before.rgb, shot.rgb, shot.width, self.toolbar_box(), self.field_box(),
                 self.scale, forbidden_rgb=MAGENTA, tol=self.conn.tolerance,
@@ -508,13 +563,16 @@ class ShellScenario:
         self.resize_to(260, 360)
         self.app.send(f"message {self.gen} outside_directory")
         ev_wrap = self.app.event("message", timeout=5.0)
-        shot_wrap, ink_wrap = grab_until_ink_differs(self.conn, self.page_rect, LIGHT_SURFACE)
+        shot_wrap, ink_wrap = grab_until_ink_differs(
+            self.conn, self.page_rect, LIGHT_SURFACE, skip_decoration=(self.os_key == "macos")
+        )
         wrapped_multiline = ink_wrap["ink_height_px"] > round(20 * self.scale)
 
         self.app.send(f"message {self.gen} load_failed")
         ev_fail = self.app.event("message", timeout=5.0)
         shot_before_type, _ = grab_until_ink_differs(
-            self.conn, self.page_rect, LIGHT_SURFACE, prev_digest=ink_wrap["digest"]
+            self.conn, self.page_rect, LIGHT_SURFACE, prev_digest=ink_wrap["digest"],
+            skip_decoration=(self.os_key == "macos"),
         )
         type_native_char(self.os_key, "b")
         self.typed_tokens.append("b")
@@ -592,7 +650,8 @@ def run_dark_and_native_close(os_key, conn, screens_dir):
 
         exp_rect = expected_shell_page_rect(*OPEN, grabber.scale * 1000, inset)
         shot, bg_res, _ = grab_until_rect_matches(
-            grabber, exp_rect, solid_rgba(exp_rect[2], exp_rect[3], DARK_SURFACE)
+            grabber, exp_rect, solid_rgba(exp_rect[2], exp_rect[3], DARK_SURFACE),
+            compare=_page_comparer(os_key, grabber),
         )
         tb_pt = inset / 1000.0
         ring_check = check_focus_ring_pixels(
@@ -624,6 +683,9 @@ def run_dark_and_native_close(os_key, conn, screens_dir):
             "expected": "dark theme renders coal surface and rose focus ring and exits 0 cleanly on native close",
             "observed": {
                 "theme": opened["theme"], "dark_surface_matches": bg_res["matches"],
+                "dark_surface_mismatches": bg_res["bad_count"],
+                "dark_surface_decoration_pixels": bg_res.get("decoration_pixels"),
+                "dark_surface_decoration_max_diff": bg_res.get("decoration_max_diff"),
                 "dark_focus_ring": ring_check, "exit_rc": rc, "close_reasons": closed,
                 "processes_left": left, "screen": os.path.relpath(path, common.ROOT),
             },

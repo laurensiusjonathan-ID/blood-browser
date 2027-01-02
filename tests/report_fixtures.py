@@ -258,10 +258,28 @@ def make_shell_report(os_name, revision):
     toolbar = {"ok": True, "changed_outside_field": 0, "sample_outside_changes": [],
                "changed_inside_field": 0, "field_changed_band_px": 0, "caret_limit_px": 3,
                "forbidden_color_hits": 0}
+    is_mac = os_name == "macos"
+
+    def dec(px, mx):
+        return (px, mx) if is_mac else (None, None)
+
+    empty_px, empty_mx = dec(450, 3)
+    page_px, page_mx = dec(1110, 26)
+    exact_px, exact_mx = dec(857, 26)
+    over_px, over_mx = dec(922, 26)
+    kept_px, kept_mx = dec(283, 23)
+    right_px, right_mx = dec(201, 2)
+    bot_px, bot_mx = dec(257, 2)
+    cur_px, cur_mx = dec(1035, 26)
+    fin_px, fin_mx = dec(965, 26)
+    dark_px, dark_mx = dec(1110, 46)
+
     cases = [
         {"id": "shell_first_char_without_click", "requirement": "E01-REQ-23",
          "expected": "empty light shell focused, first typed character without clicking",
-         "observed": {"layout_ok": True, "empty_surface_matches": True, "focus_ring": focus_ring,
+         "observed": {"layout_ok": True, "empty_surface_matches": True,
+                      "empty_mismatches": 0, "empty_decoration_pixels": empty_px,
+                      "empty_decoration_max_diff": empty_mx, "focus_ring": focus_ring,
                       "first_char_len": 1, "field_changed_band_px": 8, "ink_columns": 12,
                       "caret_limit_px": 3},
          "outcome": "passed"},
@@ -274,30 +292,43 @@ def make_shell_report(os_name, revision):
          "expected": "oversized magenta page paints only the page area",
          "observed": {"frame_sent_px": [600, 500], "page_rect": [0, 60, 480, 284],
                       "page_matches_magenta": True, "page_mismatches": 0,
+                      "page_decoration_pixels": page_px, "page_decoration_max_diff": page_mx,
                       "toolbar": dict(toolbar)},
          "outcome": "passed"},
         {"id": "shell_page_pixels_match_frame", "requirement": "E01-REQ-22, E01-REQ-25",
          "expected": "page pixels equal the sent frame and oversized frames clip",
-         "observed": {"exact_matches": True, "exact_mismatches": 0, "sha_matches": True,
+         "observed": {"exact_matches": True, "exact_mismatches": 0,
+                      "exact_decoration_pixels": exact_px, "exact_decoration_max_diff": exact_mx,
+                      "sha_matches": True,
                       "oversized_clipped_matches": True, "oversized_mismatches": 0,
+                      "oversized_decoration_pixels": over_px, "oversized_decoration_max_diff": over_mx,
                       "toolbar_untouched": True},
          "outcome": "passed"},
         {"id": "shell_grow_shows_background", "requirement": "E01-REQ-24",
          "expected": "growth keeps the old frame and fills new space with background",
          "observed": {"old_gen": 3, "new_gen": 5, "old_frame_kept_1to1": True,
-                      "right_strip_background": True, "bottom_strip_background": True},
+                      "kept_mismatches": 0, "kept_decoration_pixels": kept_px,
+                      "kept_decoration_max_diff": kept_mx,
+                      "right_strip_background": True, "right_mismatches": 0,
+                      "right_decoration_pixels": right_px, "right_decoration_max_diff": right_mx,
+                      "bottom_strip_background": True, "bottom_mismatches": 0,
+                      "bottom_decoration_pixels": bot_px, "bottom_decoration_max_diff": bot_mx},
          "outcome": "passed"},
         {"id": "shell_late_old_frame_ignored", "requirement": "E01-REQ-24",
          "expected": "a late old-generation frame is ignored",
          "observed": {"stale_gen": 3, "current_gen": 5, "ignored_before_new_frame": "ignored",
                       "ignored_after_new_frame": "ignored", "shown_generation": 5,
+                      "current_matches": True, "current_mismatches": 0,
+                      "current_decoration_pixels": cur_px, "current_decoration_max_diff": cur_mx,
                       "changed_pixels": 0, "frames_watched": 40, "changed_frames": 0},
          "outcome": "passed"},
         {"id": "shell_repeated_resize_newest_generation", "requirement": "E01-REQ-24",
          "expected": "repeated resizing settles on the newest generation",
          "observed": {"start_gen": 5, "burst_gen": 9, "final_gen": 10,
                       "intermediate_ignored": "ignored", "final_matches": True,
-                      "final_mismatches": 0, "final_page_rect": [0, 76, 600, 374]},
+                      "final_mismatches": 0, "final_decoration_pixels": fin_px,
+                      "final_decoration_max_diff": fin_mx,
+                      "final_page_rect": [0, 76, 600, 374]},
          "outcome": "passed"},
         {"id": "shell_loading_state", "requirement": "E01-REQ-22",
          "expected": "loading indicator renders inside the page area",
@@ -320,7 +351,9 @@ def make_shell_report(os_name, revision):
          "outcome": "passed"},
         {"id": "shell_dark_theme_and_native_close", "requirement": "E01-REQ-22",
          "expected": "dark theme renders and native close exits cleanly",
-         "observed": {"theme": "dark", "dark_surface_matches": True, "dark_focus_ring": dark_ring,
+         "observed": {"theme": "dark", "dark_surface_matches": True,
+                      "dark_surface_mismatches": 0, "dark_surface_decoration_pixels": dark_px,
+                      "dark_surface_decoration_max_diff": dark_mx, "dark_focus_ring": dark_ring,
                       "exit_rc": 0, "close_reasons": ["closed"], "processes_left": []},
          "outcome": "passed"},
         {"id": "shell_cli_validation", "requirement": "E01-REQ-22",
