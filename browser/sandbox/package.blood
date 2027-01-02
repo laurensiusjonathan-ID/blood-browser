@@ -7,7 +7,7 @@ Package {
     ffi: Ffi {
         symbols: [
             "syscall", "prctl", "memset", "getppid", "getpid", "open", "read", "close", "setrlimit",
-            "getdtablesize", "sandbox_init_with_parameters", "sandbox_free_error", "strlcpy",
+            "proc_pidinfo", "sandbox_init_with_parameters", "sandbox_free_error", "strlcpy",
         ]
     }
 }

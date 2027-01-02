@@ -36,7 +36,11 @@ priv fn seatbelt(grant: Option<str>) needs { SandboxSys, std.mem.Arena } fails {
         std.Malformed { .. } => fail failed("seatbelt", 0),
     }
     let error: u64 = 0
-    if SandboxSys.sandbox_init_with_parameters(text, 0, params.view_of(), mut error) != 0 {
+    let errno: i32 = 0
+    let rc = SandboxSys.sandbox_init_with_parameters(text, 0, params.view_of(), mut error) catch {
+        std.os.Errno { code } => { errno = code; -1 },
+    }
+    if rc != 0 {
         let detail = ""
         if error != 0 {
             let message: Vec<u8> = Vec.filled(ERROR_MAX, 0)
@@ -45,15 +49,22 @@ priv fn seatbelt(grant: Option<str>) needs { SandboxSys, std.mem.Arena } fails {
             detail = std.text.from_utf8_slice(message.view_of()[0..len]) ?? "(not UTF-8)"
             SandboxSys.sandbox_free_error(error)
         }
-        fail ConfineError { layer: "seatbelt", errno: 0, detail }
+        fail ConfineError { layer: "seatbelt", errno, detail }
     }
 }
 
 priv fn confine_macos(policy: Policy) -> browser.ipc.Confined needs { SandboxSys } fails { ConfineError } {
     if !(std.os.target() is .MacOs) { fail failed("unsupported", 0) }
     check_parent(policy)?
-    // Seatbelt does not revoke open descriptors. Most numbers are not open: EBADF is expected.
-    for fd in 3..SandboxSys.getdtablesize() { let _ = SandboxSys.close(fd) }
+    // PROC_PIDLISTFDS returns pairs of int32 (descriptor, type). A full
+    // buffer may be truncated. Refuse it even if the last entry fits.
+    let fds: Vec<i32> = Vec.filled(131072, 0)
+    let n = SandboxSys.proc_pidinfo(SandboxSys.getpid(), 1, 0, mut fds.items.slice_mut(0, 131072), 524288)
+    if n <= 0 || n >= 524288 || n % 8 != 0 { fail failed("close_fds", 0) }
+    for i in 0..(n.to_u64() / 8) {
+        let fd = fds[i * 2]
+        if fd >= 3 && SandboxSys.close(fd) != 0 { fail failed("close_fds", 0) }
+    }
     limit(RLIMIT_CORE, 0, "rlimit_core")?
     limit(RLIMIT_NOFILE_MAC, NOFILE_MAX, "rlimit_nofile")?
     provide { std.mem.Arena } { seatbelt(policy.grant)? }

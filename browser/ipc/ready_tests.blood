@@ -6,7 +6,8 @@ test "a ready payload is twelve big-endian bytes" {
     let wire = encode_ready(Confined { os: 1, layers: 31, abi: 260 })
     let want: Vec<u8> = [0, 0, 0, 1, 0, 0, 0, 31, 0, 0, 1, 4]
     assert wire.view_of().to_vec() == want
-    assert try { decode_ready(wire.view_of())? } catch { _ => Confined { os: 0, layers: 0, abi: 0 } }
+    let decoded: std.Result<Confined, LimitError> = try decode_ready(wire.view_of())
+    assert decoded is .Ok(c) && c
         == Confined { os: 1, layers: 31, abi: 260 }
 }
 

@@ -21,7 +21,7 @@ pub extern service ControllerSys {
     @target(os = "macos")
     fn ptrace(request: i32, pid: i32, addr: u64, data: i32) -> i32 = "ptrace";
     @target(os = "macos")
-    fn getdtablesize() -> i32 = "getdtablesize";
+    fn proc_pidinfo(pid: i32, flavor: i32, arg: u64, @ptr mut buf: [i32], size: i32) -> i32 = "proc_pidinfo";
     /// Private API. Without an operation: 1 when `pid` is sandboxed at all.
     @target(os = "macos")
     fn sandbox_check_any(pid: i32, operation: u64, kind: i32) -> i32 = "sandbox_check";
@@ -50,9 +50,14 @@ priv fn seal_descriptors() needs { ControllerSys } fails { Fault } {
         }
         if marked != 0 { fail .Spawn }
     } else if std.os.target() is .MacOs {
-        // Most numbers are not open, so EBADF is expected.
-        for fd in 3..ControllerSys.getdtablesize() {
-            let _ = ControllerSys.fcntl(fd, F_SETFD, FD_CLOEXEC)
+        // PROC_PIDLISTFDS returns pairs of int32 (descriptor, type). A full
+        // buffer may be truncated. Refuse it even if the last entry fits.
+        let fds: Vec<i32> = Vec.filled(131072, 0)
+        let n = ControllerSys.proc_pidinfo(ControllerSys.getpid(), 1, 0, mut fds.items.slice_mut(0, 131072), 524288)
+        if n <= 0 || n >= 524288 || n % 8 != 0 { fail .Spawn }
+        for i in 0..(n.to_u64() / 8) {
+            let fd = fds[i * 2]
+            if fd >= 3 && ControllerSys.fcntl(fd, F_SETFD, FD_CLOEXEC) != 0 { fail .Spawn }
         }
     } else {
         fail .Spawn
