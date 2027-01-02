@@ -43,40 +43,110 @@ KNOWN_LIMITS = {
 }
 
 SMOKE_CASE_ID = "baseline-sample-requirement"
+EXPECTED_CASES_PATH = Path(__file__).resolve().parent / "expected_cases.json"
 
-# Minimum case counts matching CI reports per (os, check). Full 30-run baseline
-# emits 10 cases; smoke mode adds baseline-sample-requirement (11 cases).
-MIN_CASES = {
-    ("linux", "depgraph"): 16, ("linux", "pattern"): 2, ("linux", "png"): 22,
-    ("linux", "ipc"): 65, ("linux", "sandbox"): 76, ("linux", "window"): 10,
-    ("linux", "frame"): 59, ("linux", "baseline"): 10,
-    ("macos", "depgraph"): 16, ("macos", "pattern"): 2, ("macos", "png"): 20,
-    ("macos", "ipc"): 63, ("macos", "sandbox"): 38, ("macos", "window"): 5,
-    ("macos", "frame"): 42, ("macos", "baseline"): 10,
-}
+
+class ExpectedCasesError(ValueError):
+    """Raised when tools/expected_cases.json is missing or malformed."""
 
 
 def is_known_limit(os_name, check_name, case_id):
     return (os_name, check_name, case_id) in KNOWN_LIMITS
 
 
-def min_cases(os_name, check_name, *, smoke_baseline=False):
-    """Expected minimum case count for (os_name, check_name), or None."""
-    base = MIN_CASES.get((os_name, check_name))
-    if base is None:
-        return None
-    return base + 1 if (check_name == "baseline" and smoke_baseline) else base
+def load_expected_cases(path=None):
+    """Load and validate tools/expected_cases.json; never returns an empty fallback."""
+    target = Path(path) if path is not None else EXPECTED_CASES_PATH
+    try:
+        raw = target.read_text(encoding="utf-8")
+        data = json.loads(raw)
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
+        raise ExpectedCasesError(f"cannot read expected cases file: {type(exc).__name__}") from None
+
+    if not isinstance(data, dict):
+        raise ExpectedCasesError("expected cases root must be a JSON object")
+    schema = data.get("schema")
+    if type(schema) is not int or schema != SCHEMA_VERSION:
+        raise ExpectedCasesError(f"unexpected expected_cases schema: {schema!r}")
+
+    case_checks = [c for c in MANDATORY_CHECKS if c != "toolchain"]
+    table = {}
+    for os_name in VALID_OS:
+        os_block = data.get(os_name)
+        if not isinstance(os_block, dict):
+            raise ExpectedCasesError(f"expected_cases missing OS section {os_name!r}")
+        table[os_name] = {}
+        for chk in case_checks:
+            spec = os_block.get(chk)
+            if not isinstance(spec, dict):
+                raise ExpectedCasesError(f"expected_cases missing {os_name}/{chk}")
+            ids = spec.get("ids")
+            na_allowed = spec.get("not_applicable_allowed")
+            if (
+                not isinstance(ids, list)
+                or not ids
+                or any(not isinstance(i, str) or not i.strip() for i in ids)
+                or len(set(ids)) != len(ids)
+            ):
+                raise ExpectedCasesError(f"expected_cases {os_name}/{chk} ids must be a non-empty list of unique strings")
+            if (
+                not isinstance(na_allowed, list)
+                or any(not isinstance(i, str) or not i.strip() for i in na_allowed)
+                or len(set(na_allowed)) != len(na_allowed)
+                or not set(na_allowed).issubset(ids)
+            ):
+                raise ExpectedCasesError(
+                    f"expected_cases {os_name}/{chk} not_applicable_allowed must be unique strings within ids"
+                )
+            table[os_name][chk] = {"ids": list(ids), "not_applicable_allowed": list(na_allowed)}
+    return table
 
 
-def case_count_problem(os_name, check_name, total, *, smoke_baseline=False):
-    """Return error text if total is missing/below the OS/check minimum, else None."""
-    need = min_cases(os_name, check_name, smoke_baseline=smoke_baseline)
-    if need is None:
+def expected_case_ids_problem(
+    os_name,
+    check_name,
+    case_ids,
+    not_applicable_ids=(),
+    *,
+    smoke_baseline=False,
+    expected_table=None,
+):
+    """Validate observed case IDs and not_applicable IDs against tools/expected_cases.json."""
+    if check_name == "toolchain":
         return None
-    if type(total) is not int or total < need:
-        shown = total if type(total) is int else 0
-        return f"incomplete report: {shown} cases, expected at least {need}"
-    return None
+    table = expected_table if expected_table is not None else load_expected_cases()
+    if os_name not in table or check_name not in table[os_name]:
+        raise ExpectedCasesError(f"no expected cases entry for {os_name}/{check_name}")
+    if not isinstance(case_ids, list) or any(not isinstance(i, str) or not i.strip() for i in case_ids):
+        return "missing or malformed case_ids list"
+    if not isinstance(not_applicable_ids, (list, tuple, set)) or any(
+        not isinstance(i, str) for i in not_applicable_ids
+    ):
+        return "malformed not_applicable_cases list"
+
+    seen = set()
+    for cid in case_ids:
+        if cid in seen:
+            return f"duplicate case id: {cid}"
+        seen.add(cid)
+
+    spec = table[os_name][check_name]
+    want = set(spec["ids"])
+    if check_name == "baseline" and smoke_baseline:
+        want.add(SMOKE_CASE_ID)
+    allowed_na = set(spec["not_applicable_allowed"])
+
+    parts = []
+    missing = sorted(want - seen)
+    if missing:
+        parts.append(f"missing cases: {', '.join(missing)}")
+    unlisted = sorted(seen - want)
+    if unlisted:
+        parts.append(f"unlisted cases: {', '.join(unlisted)}; add them to tools/expected_cases.json")
+    bad_na = sorted(set(not_applicable_ids) - allowed_na)
+    if bad_na:
+        parts.append(f"not_applicable not allowed: {', '.join(bad_na)}")
+    return "; ".join(parts) if parts else None
 
 
 def valid_sha(value):
@@ -118,6 +188,7 @@ def _base_entry(check_name, present, outcome, reason=None, **extra):
         "platform": None,
         "reason": reason,
         "case_counts": _empty_counts(),
+        "case_ids": [],
         "failed_cases": [],
         "untested_cases": [],
         "not_applicable_cases": [],
@@ -225,7 +296,7 @@ def _check_baseline_internal_consistency(data, target_os, expected_revision):
     return problems
 
 
-def validate_check(check_name, path, target_os, expected_revision):
+def validate_check(check_name, path, target_os, expected_revision, *, expected_table=None):
     """Validate one mandatory check report. Returns (entry_dict, valid_report_or_None)."""
     path = Path(path)
     if not path.is_file():
@@ -342,6 +413,7 @@ def validate_check(check_name, path, target_os, expected_revision):
 
     counts = _empty_counts()
     seen_ids = set()
+    ordered_ids = []
     dup_id = None
     for idx, case in enumerate(cases):
         if (
@@ -357,6 +429,7 @@ def validate_check(check_name, path, target_os, expected_revision):
         if cid in seen_ids and dup_id is None:
             dup_id = cid
         seen_ids.add(cid)
+        ordered_ids.append(cid)
         counts["total"] += 1
         co = case["outcome"]
         if co in VALID_CASE_OUTCOMES:
@@ -390,6 +463,7 @@ def validate_check(check_name, path, target_os, expected_revision):
             })
 
     entry["case_counts"] = counts
+    entry["case_ids"] = ordered_ids
     if dup_id is not None:
         entry["outcome"] = "failed"
         entry["reason"] = f"duplicate case id: {dup_id}"
@@ -421,25 +495,31 @@ def validate_check(check_name, path, target_os, expected_revision):
             })
             return entry, None
 
-    # Reject truncated reports unless the probe already failed or hit an unexpected untested case.
+    # Reject missing, unlisted or disallowed not_applicable cases unless the probe
+    # already failed or hit an unexpected untested case.
+    na_ids = [c["id"] for c in entry["not_applicable_cases"]]
     if entry["outcome"] == "passed":
-        count_err = case_count_problem(target_os, check_name, counts["total"])
+        ids_err = expected_case_ids_problem(
+            target_os, check_name, ordered_ids, na_ids, smoke_baseline=False, expected_table=expected_table
+        )
     elif entry["outcome"] == "untested":
         has_unexpected = any(
             not u.get("known_limit") and not (check_name == "baseline" and u.get("id") == SMOKE_CASE_ID)
             for u in entry["untested_cases"]
         )
         if has_unexpected:
-            count_err = None
+            ids_err = None
         else:
             is_smoke = check_name == "baseline" and any(u.get("id") == SMOKE_CASE_ID for u in entry["untested_cases"])
-            count_err = case_count_problem(target_os, check_name, counts["total"], smoke_baseline=is_smoke)
+            ids_err = expected_case_ids_problem(
+                target_os, check_name, ordered_ids, na_ids, smoke_baseline=is_smoke, expected_table=expected_table
+            )
     else:
-        count_err = None
-    if count_err:
+        ids_err = None
+    if ids_err:
         entry["outcome"] = "failed"
-        entry["reason"] = count_err
-        entry["failed_cases"].append({"id": f"{check_name}-case-count", "requirement": None, "reason": count_err})
+        entry["reason"] = ids_err
+        entry["failed_cases"].append({"id": f"{check_name}-expected-cases", "requirement": None, "reason": ids_err})
         return entry, None
 
     # Check-specific raw-sample statistics integrity checks.

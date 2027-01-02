@@ -17,7 +17,8 @@ sys.path.insert(0, str(ROOT / "tests"))
 import common  # noqa: E402
 import platform_report as pr  # noqa: E402
 import release_gate as rg  # noqa: E402
-from test_platform_report import REV_A, REV_B, make_all_reports, write_report_dir  # noqa: E402
+import report_validate as rv  # noqa: E402
+from report_fixtures import REV_A, REV_B, make_all_reports, write_report_dir  # noqa: E402
 
 
 class ReleaseGateTests(unittest.TestCase):
@@ -314,29 +315,30 @@ class ReleaseGateTests(unittest.TestCase):
     def test_truncated_smoke_baseline_and_macos_window_refused_by_ci_verdict(self):
         issues = self._write_issues([])
 
-        # Truncated smoke baseline (10 cases instead of 11; dropped a real check)
+        # Truncated smoke baseline (dropped a real check)
         l_smoke = make_all_reports("linux", REV_A, smoke_baseline=True)
         l_smoke["baseline"]["cases"] = [c for c in l_smoke["baseline"]["cases"] if c["id"] != "desktop-startup"]
         comb_sb = self._build_combined(l_smoke, make_all_reports("macos", REV_A, smoke_baseline=True, macos_window_limit=True))
         ci_sb = self._run_gate("ci-verdict", "--report", str(comb_sb), "--revision", REV_A, "--issues", str(issues), "--allow-smoke-baseline")
         self.assertEqual(ci_sb.returncode, 1)
-        self.assertIn("incomplete report", ci_sb.stderr)
+        self.assertIn("missing cases: desktop-startup", ci_sb.stderr)
 
-        # Truncated macOS window carrying only the known limit (1 case instead of 5)
+        # Truncated macOS window carrying only the known limit
         m_win = make_all_reports("macos", REV_A, smoke_baseline=True, macos_window_limit=True)
         m_win["window"]["cases"] = [c for c in m_win["window"]["cases"] if c["id"] == "req06_no_window_server"]
         comb_mw = self._build_combined(make_all_reports("linux", REV_A, smoke_baseline=True), m_win)
         ci_mw = self._run_gate("ci-verdict", "--report", str(comb_mw), "--revision", REV_A, "--issues", str(issues), "--allow-smoke-baseline")
         self.assertEqual(ci_mw.returncode, 1)
-        self.assertIn("incomplete report", ci_mw.stderr)
+        self.assertIn("missing cases:", ci_mw.stderr)
 
-    def test_forged_combined_report_with_low_case_total_is_refused(self):
+    def test_forged_combined_report_case_ids_and_not_applicable_refused(self):
         issues = self._write_issues([])
         comb_full = self._build_combined(make_all_reports("linux", REV_A), make_all_reports("macos", REV_A))
         full_data = json.loads(comb_full.read_text())
 
-        # 1. Forged passed sandbox with total=1 (< 76)
+        # 1. Forged passed sandbox with missing case IDs
         f1 = json.loads(json.dumps(full_data))
+        f1["platforms"]["linux"]["checks"]["sandbox"]["case_ids"] = ["read"]
         f1["platforms"]["linux"]["checks"]["sandbox"]["case_counts"]["total"] = 1
         f1["platforms"]["linux"]["checks"]["sandbox"]["case_counts"]["passed"] = 1
         p1 = self.tmp / "forged_low_passed.json"
@@ -344,16 +346,35 @@ class ReleaseGateTests(unittest.TestCase):
         r1 = self._run_gate("simulate", "--report", str(p1), "--revision", REV_A, "--issues", str(issues))
         self.assertEqual(r1.returncode, 1)
         self.assertIn("check_contradictory", r1.stdout)
-        ci1 = self._run_gate("ci-verdict", "--report", str(p1), "--revision", REV_A, "--issues", str(issues), "--allow-smoke-baseline")
-        self.assertEqual(ci1.returncode, 1)
+        self.assertIn("missing cases:", r1.stdout)
 
-        # 2. Forged macOS known-limit window with total=1 (< 5)
+        # 2. Forged passed sandbox with swapped/unlisted case ID
+        f1b = json.loads(json.dumps(full_data))
+        f1b["platforms"]["linux"]["checks"]["sandbox"]["case_ids"][0] = "new_fake_case"
+        p1b = self.tmp / "forged_unlisted.json"
+        p1b.write_text(json.dumps(f1b))
+        r1b = self._run_gate("simulate", "--report", str(p1b), "--revision", REV_A, "--issues", str(issues))
+        self.assertEqual(r1b.returncode, 1)
+        self.assertIn("unlisted cases: new_fake_case", r1b.stdout)
+
+        # 3. Forged passed sandbox with disallowed not_applicable
+        f1c = json.loads(json.dumps(full_data))
+        f1c["platforms"]["linux"]["checks"]["sandbox"]["not_applicable_cases"] = [{"id": "passwd", "reason": "skipped"}]
+        f1c["platforms"]["linux"]["checks"]["sandbox"]["case_counts"]["not_applicable"] = 1
+        p1c = self.tmp / "forged_na.json"
+        p1c.write_text(json.dumps(f1c))
+        r1c = self._run_gate("simulate", "--report", str(p1c), "--revision", REV_A, "--issues", str(issues))
+        self.assertEqual(r1c.returncode, 1)
+        self.assertIn("not_applicable not allowed: passwd", r1c.stdout)
+
+        # 4. Forged macOS known-limit window with missing case IDs
         comb_pr = self._build_combined(
             make_all_reports("linux", REV_A, smoke_baseline=True),
             make_all_reports("macos", REV_A, smoke_baseline=True, macos_window_limit=True),
         )
         pr_data = json.loads(comb_pr.read_text())
         f2 = json.loads(json.dumps(pr_data))
+        f2["platforms"]["macos"]["checks"]["window"]["case_ids"] = ["req06_no_window_server"]
         f2["platforms"]["macos"]["checks"]["window"]["case_counts"]["total"] = 1
         p2 = self.tmp / "forged_low_limit.json"
         p2.write_text(json.dumps(f2))
@@ -361,14 +382,23 @@ class ReleaseGateTests(unittest.TestCase):
         self.assertEqual(ci2.returncode, 1)
         self.assertIn("check_contradictory", ci2.stderr)
 
-        # 3. Forged smoke baseline with total=10 (< 11)
+        # 5. Forged smoke baseline missing desktop-startup
         f3 = json.loads(json.dumps(pr_data))
+        f3["platforms"]["linux"]["checks"]["baseline"]["case_ids"] = [
+            i for i in f3["platforms"]["linux"]["checks"]["baseline"]["case_ids"] if i != "desktop-startup"
+        ]
         f3["platforms"]["linux"]["checks"]["baseline"]["case_counts"]["total"] = 10
         p3 = self.tmp / "forged_low_smoke.json"
         p3.write_text(json.dumps(f3))
         ci3 = self._run_gate("ci-verdict", "--report", str(p3), "--revision", REV_A, "--issues", str(issues), "--allow-smoke-baseline")
         self.assertEqual(ci3.returncode, 1)
         self.assertIn("check_contradictory", ci3.stderr)
+
+        # 6. Missing expected_cases.json blocks gate cleanly
+        with mock.patch.object(rv, "EXPECTED_CASES_PATH", self.tmp / "missing_expected.json"):
+            verdict = rg.evaluate(comb_full, REV_A, issues)
+            self.assertFalse(verdict["allowed"])
+            self.assertTrue(any(r["kind"] == "expected_cases_unreadable" for r in verdict["blocking_reasons"]))
 
     def test_runs_under_faked_darwin_arm64_platform(self):
         with mock.patch.object(common, "os_key", return_value="macos"), mock.patch.object(

@@ -95,7 +95,29 @@ def _check_issues(issues_path):
     return reasons
 
 
-def _check_one_platform(os_name, plat, expected_revision, allow_smoke_baseline):
+def _check_ids_on_entry(os_name, check_name, entry, *, smoke_baseline=False, expected_table=None):
+    """Verify combined-report case_ids, not_applicable_cases and case_counts.total."""
+    if check_name == "toolchain":
+        return None
+    counts = entry.get("case_counts") if isinstance(entry.get("case_counts"), dict) else {}
+    case_ids = entry.get("case_ids")
+    total = counts.get("total")
+    if not isinstance(case_ids, list) or type(total) is not int or len(case_ids) != total:
+        return "missing or mismatched case_ids vs case_counts.total"
+    raw_na = entry.get("not_applicable_cases")
+    if raw_na is None:
+        raw_na = []
+    if not isinstance(raw_na, list) or any(not isinstance(x, dict) or not isinstance(x.get("id"), str) for x in raw_na):
+        return "malformed not_applicable_cases"
+    na_ids = [x["id"] for x in raw_na]
+    if counts.get("not_applicable", 0) != len(na_ids):
+        return "mismatched not_applicable count"
+    return pr.expected_case_ids_problem(
+        os_name, check_name, case_ids, na_ids, smoke_baseline=smoke_baseline, expected_table=expected_table
+    )
+
+
+def _check_one_platform(os_name, plat, expected_revision, allow_smoke_baseline, expected_table):
     reasons = []
     if not isinstance(plat, dict):
         return [_reason("platform_absent", f"{os_name}: platform entry missing", os=os_name)]
@@ -132,7 +154,7 @@ def _check_one_platform(os_name, plat, expected_revision, allow_smoke_baseline):
                 or counts.get("untested", 0) != 0
                 or counts.get("other", 0) != 0
             )
-            count_err = pr.case_count_problem(os_name, name, counts.get("total"))
+            ids_err = _check_ids_on_entry(os_name, name, c, smoke_baseline=False, expected_table=expected_table)
             if (
                 c.get("present") is not True
                 or c.get("revision") != expected_revision
@@ -148,11 +170,11 @@ def _check_one_platform(os_name, plat, expected_revision, allow_smoke_baseline):
                         check=name,
                     )
                 )
-            elif count_err:
+            elif ids_err:
                 reasons.append(
                     _reason(
                         "check_contradictory",
-                        f"{os_name}/{name}: claims passed with {count_err}",
+                        f"{os_name}/{name}: claims passed with {ids_err}",
                         os=os_name,
                         check=name,
                     )
@@ -198,12 +220,12 @@ def _check_one_platform(os_name, plat, expected_revision, allow_smoke_baseline):
                 and not failed_cases
                 and untested_ids == [pr.SMOKE_CASE_ID]
             ):
-                count_err = pr.case_count_problem(os_name, name, counts.get("total"), smoke_baseline=True)
-                if count_err:
+                ids_err = _check_ids_on_entry(os_name, name, c, smoke_baseline=True, expected_table=expected_table)
+                if ids_err:
                     reasons.append(
                         _reason(
                             "check_contradictory",
-                            f"{os_name}/{name}: claims smoke baseline with {count_err}",
+                            f"{os_name}/{name}: claims smoke baseline with {ids_err}",
                             os=os_name,
                             check=name,
                         )
@@ -226,12 +248,12 @@ def _check_one_platform(os_name, plat, expected_revision, allow_smoke_baseline):
                     for u in untested_cases
                 )
                 if all_known:
-                    count_err = pr.case_count_problem(os_name, name, counts.get("total"))
-                    if count_err:
+                    ids_err = _check_ids_on_entry(os_name, name, c, smoke_baseline=False, expected_table=expected_table)
+                    if ids_err:
                         reasons.append(
                             _reason(
                                 "check_contradictory",
-                                f"{os_name}/{name}: claims known-limit untested with {count_err}",
+                                f"{os_name}/{name}: claims known-limit untested with {ids_err}",
                                 os=os_name,
                                 check=name,
                             )
@@ -293,6 +315,12 @@ def evaluate(report_path, expected_revision, issues_path, *, allow_smoke_baselin
     if not pr.valid_sha(expected_revision):
         reasons.append(_reason("invalid_revision", f"expected revision is not a 40-hex SHA: {expected_revision!r}"))
 
+    expected_table = None
+    try:
+        expected_table = pr.load_expected_cases()
+    except pr.ExpectedCasesError as exc:
+        reasons.append(_reason("expected_cases_unreadable", f"expected cases table unreadable: {exc}"))
+
     rpath = Path(report_path)
     report = None
     if not rpath.is_file():
@@ -323,10 +351,17 @@ def evaluate(report_path, expected_revision, issues_path, *, allow_smoke_baselin
             if not isinstance(platforms, dict):
                 reasons.append(_reason("report_malformed", "combined report missing platforms map"))
             else:
-                for os_name in pr.VALID_OS:
-                    reasons.extend(
-                        _check_one_platform(os_name, platforms.get(os_name), expected_revision, allow_smoke_baseline)
-                    )
+                if expected_table is not None:
+                    for os_name in pr.VALID_OS:
+                        reasons.extend(
+                            _check_one_platform(
+                                os_name,
+                                platforms.get(os_name),
+                                expected_revision,
+                                allow_smoke_baseline,
+                                expected_table,
+                            )
+                        )
             if not any(r["kind"] != "invalid_revision" for r in reasons) and report.get("outcome") != "passed":
                 reasons.append(
                     _reason("report_not_passed", f"combined report outcome is {report.get('outcome')!r}")

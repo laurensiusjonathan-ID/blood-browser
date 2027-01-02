@@ -23,22 +23,23 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import common  # noqa: E402
 import report_evidence as ev  # noqa: E402
 from report_validate import (  # noqa: E402, F401
+    EXPECTED_CASES_PATH,
     EXPECTED_PLATFORM_OS,
     EXPECTED_TOOLCHAIN_OUTPUT,
+    ExpectedCasesError,
     HEX64_RE,
     KNOWN_LIMITS,
     MANDATORY_CHECKS,
-    MIN_CASES,
     SCHEMA_VERSION,
     SHA_RE,
     SMOKE_CASE_ID,
     VALID_CASE_OUTCOMES,
     VALID_OS,
     VALID_REPORT_OUTCOMES,
-    case_count_problem,
     compute_platform_outcome,
+    expected_case_ids_problem,
     is_known_limit,
-    min_cases,
+    load_expected_cases,
     platform_reason as _platform_reason,
     valid_sha,
     validate_check,
@@ -51,6 +52,7 @@ def build_platform_report(target_os, expected_revision, in_dir, baseline_path=No
         raise ValueError(f"unsupported os: {target_os!r}")
     if not valid_sha(expected_revision):
         raise ValueError(f"invalid revision SHA: {expected_revision!r}")
+    expected_table = load_expected_cases()
 
     in_dir = Path(in_dir)
     checks = {}
@@ -59,7 +61,9 @@ def build_platform_report(target_os, expected_revision, in_dir, baseline_path=No
 
     for name in MANDATORY_CHECKS:
         report_path = Path(baseline_path) if (name == "baseline" and baseline_path) else (in_dir / f"{name}.json")
-        entry, parsed = validate_check(name, report_path, target_os, expected_revision)
+        entry, parsed = validate_check(
+            name, report_path, target_os, expected_revision, expected_table=expected_table
+        )
         checks[name] = entry
         if parsed is not None:
             valid_reports[name] = parsed
@@ -104,7 +108,7 @@ def _absent_platform(os_name, expected_revision):
     }
 
 
-def _load_and_verify_platform_report(os_name, path, expected_revision):
+def _load_and_verify_platform_report(os_name, path, expected_revision, expected_table):
     if path is None or not Path(path).is_file():
         return _absent_platform(os_name, expected_revision)
 
@@ -152,9 +156,18 @@ def _load_and_verify_platform_report(os_name, path, expected_revision):
             if c.get("revision") != expected_revision:
                 return fail(f"check {name} claims passed on wrong revision")
             counts = c.get("case_counts") if isinstance(c.get("case_counts"), dict) else {}
-            count_err = case_count_problem(os_name, name, counts.get("total"))
-            if count_err:
-                return fail(f"check {name} claims passed with {count_err}")
+            case_ids = c.get("case_ids")
+            na_ids = [
+                na.get("id") for na in (c.get("not_applicable_cases") or [])
+                if isinstance(na, dict) and isinstance(na.get("id"), str)
+            ]
+            if name != "toolchain" and (not isinstance(case_ids, list) or len(case_ids) != counts.get("total")):
+                return fail(f"check {name} claims passed with mismatched case_ids and case_counts.total")
+            ids_err = expected_case_ids_problem(
+                os_name, name, case_ids, na_ids, smoke_baseline=False, expected_table=expected_table
+            )
+            if ids_err:
+                return fail(f"check {name} claims passed with {ids_err}")
 
     recomputed = compute_platform_outcome(checks)
     if data.get("outcome") != recomputed:
@@ -169,10 +182,11 @@ def combine_platform_reports(expected_revision, linux_path=None, macos_path=None
     """Combine Linux and macOS platform reports for one revision."""
     if not valid_sha(expected_revision):
         raise ValueError(f"invalid revision SHA: {expected_revision!r}")
+    expected_table = load_expected_cases()
 
     platforms = {
-        "linux": _load_and_verify_platform_report("linux", linux_path, expected_revision),
-        "macos": _load_and_verify_platform_report("macos", macos_path, expected_revision),
+        "linux": _load_and_verify_platform_report("linux", linux_path, expected_revision, expected_table),
+        "macos": _load_and_verify_platform_report("macos", macos_path, expected_revision, expected_table),
     }
     outcomes = [platforms[k]["outcome"] for k in VALID_OS]
     if any(o not in ("passed", "untested") for o in outcomes):
