@@ -134,7 +134,7 @@ pub fn Channel.open(
         exit: "",
         decisions: Vec.new(),
     }
-    let ready: std.Result<Vec<u8>, Fault> = try channel.drive(0, ready_ns)
+    let ready: std.Result<Vec<u8>, Fault> = try channel.drive(0, ready_ns, false)
     launch.cause = match ready {
         .Ok(claim) => {
             launch.claim = try browser.ipc.decode_ready(claim.view_of())
@@ -202,7 +202,14 @@ priv fn Channel.drop_pending(mut channel: Channel, at: u64) {
 
 /// Queues a request and returns its id. Only one request may be live at a time.
 pub fn Channel.begin(mut channel: Channel, op: u8, payload: [u8]) -> u64
-    needs { std.sys.Process, std.sys.Clock, std.sys.Stdio, ControllerSys }
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Stdio, ControllerSys }
+    fails { Fault }
+{
+    channel.start_request(op, payload, std.time.Timer.start(), std.u64.MAX)?
+}
+
+priv fn Channel.start_request(mut channel: Channel, op: u8, payload: [u8], timer: std.time.Timer, deadline_ns: u64) -> u64
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Stdio, ControllerSys }
     fails { Fault }
 {
     if channel.child.is_none() {
@@ -214,17 +221,25 @@ pub fn Channel.begin(mut channel: Channel, op: u8, payload: [u8]) -> u64
         channel.end(.Expired)
         fail .Expired
     }
-    let cancelled: u64 = 0
     for p in channel.pending {
         if !p.cancelled {
             channel.record("controller", op, false, "busy")
             fail .Busy
         }
-        cancelled += 1
     }
-    if cancelled >= CANCELLED_MAX {
-        channel.record("controller", op, false, "busy")
-        fail .Busy
+    if channel.pending.len() >= CANCELLED_MAX {
+        // No live request. Process only what is available now, using the same
+        // header checks and cancellation denials as wait, before assigning an id.
+        let spent = std.num.min<u64>(std.time.Timer.elapsed_ns(timer), deadline_ns)
+        let drained: std.Result<Vec<u8>, Fault> = try channel.drive(channel.next_request, deadline_ns - spent, true)
+        if drained is .Err(fault) {
+            channel.record("controller", op, false, fault.reason())
+            fail fault
+        }
+        if channel.pending.len() >= CANCELLED_MAX {
+            channel.record("controller", op, false, "busy")
+            fail .Busy
+        }
     }
     let width: u32 = 0
     let height: u32 = 0
@@ -244,6 +259,11 @@ pub fn Channel.begin(mut channel: Channel, op: u8, payload: [u8]) -> u64
     if !fits || (op == browser.ipc.OP_RENDER && expect == 0) {
         channel.record("controller", op, false, "limit")
         fail .Limit
+    }
+    if std.time.Timer.elapsed_ns(channel.age) >= channel.session.lifetime_ns || std.time.Timer.elapsed_ns(timer) >= deadline_ns {
+        channel.record("controller", op, false, "timeout")
+        channel.end(.Timeout)
+        fail .Timeout
     }
     let id = channel.next_request
     channel.next_request += 1
@@ -299,7 +319,7 @@ pub fn Channel.wait(mut channel: Channel, id: u64, deadline_ns: u64) -> Vec<u8>
         channel.record("controller", browser.ipc.OP_NONE, false, "limit")
         fail .Limit
     }
-    let reply: std.Result<Vec<u8>, Fault> = try channel.drive(id, deadline_ns)
+    let reply: std.Result<Vec<u8>, Fault> = try channel.drive(id, deadline_ns, false)
     match move reply {
         .Ok(payload) => {
             channel.record("controller", op, true, "ok")
@@ -317,8 +337,10 @@ pub fn Channel.call(mut channel: Channel, op: u8, payload: [u8], deadline_ns: u6
     needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Stdio, ControllerSys }
     fails { Fault }
 {
-    let id = channel.begin(op, payload)?
-    channel.wait(id, deadline_ns)?
+    let timer = std.time.Timer.start()
+    let id = channel.start_request(op, payload, timer, deadline_ns)?
+    let spent = std.num.min<u64>(std.time.Timer.elapsed_ns(timer), deadline_ns)
+    channel.wait(id, deadline_ns - spent)?
 }
 
 /// Returns a borrowed-out child to the channel. The slot is empty at that point;
@@ -334,14 +356,14 @@ priv fn Channel.put_back(mut channel: Channel, move child: std.sys.IoChild) need
 
 /// Runs the exchange for `target` (0: the Ready message) and ends the child on a
 /// fatal fault.
-priv fn Channel.drive(mut channel: Channel, target: u64, deadline_ns: u64) -> Vec<u8>
+priv fn Channel.drive(mut channel: Channel, target: u64, deadline_ns: u64, poll_only: bool) -> Vec<u8>
     needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Stdio, ControllerSys }
     fails { Fault }
 {
     // `IoChild` is linear: take it out, borrow it, then put it back or consume it.
     let taken = std.mem.replace(mut channel.child, .None)
     let .Some(child) = move taken else { fail .Ended }
-    let result: std.Result<Vec<u8>, Fault> = try channel.pump(mut child, target, deadline_ns)
+    let result: std.Result<Vec<u8>, Fault> = try channel.pump(mut child, target, deadline_ns, poll_only)
     match move result {
         .Ok(payload) => {
             channel.put_back(move child)
@@ -358,7 +380,7 @@ priv fn Channel.drive(mut channel: Channel, target: u64, deadline_ns: u64) -> Ve
     }
 }
 
-priv fn Channel.pump(mut channel: Channel, mut child: std.sys.IoChild, target: u64, deadline_ns: u64) -> Vec<u8>
+priv fn Channel.pump(mut channel: Channel, mut child: std.sys.IoChild, target: u64, deadline_ns: u64, poll_only: bool) -> Vec<u8>
     needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio }
     fails { Fault }
 {
@@ -366,13 +388,19 @@ priv fn Channel.pump(mut channel: Channel, mut child: std.sys.IoChild, target: u
     let age = std.time.Timer.elapsed_ns(channel.age)
     if age >= channel.session.lifetime_ns { fail .Expired }
     let budget = std.num.min<u64>(deadline_ns, channel.session.lifetime_ns - age)
+    let polls: u64 = 0
     loop {
-        let spent = std.time.Timer.elapsed_ns(timer)
-        if spent >= budget { fail .Timeout }
+        if std.time.Timer.elapsed_ns(timer) >= budget { fail .Timeout }
         channel.bound_stderr(mut child)?
         if channel.take_messages(target, timer, budget)? is .Some(payload) { return payload.clone() }
+        let spent = std.time.Timer.elapsed_ns(timer)
+        if spent >= budget { fail .Timeout }
+        if poll_only {
+            if channel.pending.len() < CANCELLED_MAX || polls >= CANCELLED_MAX { return [] }
+            polls += 1
+        }
         let wrote = channel.flush(mut child)?
-        let slice = if wrote > 0 {
+        let slice = if poll_only || wrote > 0 {
             0u64
         } else if channel.sent < channel.outbox.len() {
             WRITE_SLICE_NS
@@ -386,7 +414,11 @@ priv fn Channel.pump(mut channel: Channel, mut child: std.sys.IoChild, target: u
         )
         let ended = match read {
             .Ok(n) => n == 0,
-            .Err(e) => if e.kind is .TimedOut { false } else { fail .Io },
+            .Err(e) => {
+                if !(e.kind is .TimedOut) { fail .Io }
+                if poll_only { return [] }
+                false
+            },
         }
         if ended {
             channel.bound_stderr(mut child)?
@@ -506,6 +538,7 @@ priv fn Channel.take_messages(mut channel: Channel, target: u64, timer: std.time
     fails { Fault }
 {
     loop {
+        if std.time.Timer.elapsed_ns(timer) >= budget { fail .Timeout }
         if channel.inbox.len() < browser.ipc.HEADER_LEN { return .None }
         let decoded: std.Result<browser.ipc.Header, browser.ipc.DecodeError> =
             try browser.ipc.decode(channel.inbox.view_of()[0..browser.ipc.HEADER_LEN])

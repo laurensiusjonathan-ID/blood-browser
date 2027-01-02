@@ -23,8 +23,7 @@ def observed(**changes):
         "replies": [""],
         "exit": "",
         "stderr_bytes": 0,
-        "elapsed_ms": 700,
-        "deadline_ms": 700,
+        "timings": [{"elapsed_ms": 700, "deadline_ms": 700}],
     }
     line.update(changes)
     return line
@@ -124,7 +123,8 @@ class Judging(unittest.TestCase):
             ({"alive": True}, "alive"),
             ({"replies": ["00"]}, "replies"),
             ({"stderr_bytes": 1}, "stderr"),
-            ({"elapsed_ms": 1701}, "deadline"),
+            ({"timings": [{"elapsed_ms": 1701, "deadline_ms": 700}]}, "deadline"),
+            ({"timings": []}, "timing"),
         ):
             problems = checks.judge(TIMEOUT, observed(**changes))
             self.assertTrue(any(word in p for p in problems), (changes, problems))
@@ -132,6 +132,14 @@ class Judging(unittest.TestCase):
     def test_an_allowed_flag_that_contradicts_its_reason_is_caught(self):
         wrong = {"by": "controller", "op": "ping", "allowed": True, "reason": "timeout"}
         self.assertTrue(checks.judge(TIMEOUT, observed(decisions=[wrong])))
+
+    def test_fast_last_operation_cannot_hide_first_overrun(self):
+        line = observed(replies=["", ""], timings=[
+            {"elapsed_ms": 1701, "deadline_ms": 700},
+            {"elapsed_ms": 1, "deadline_ms": 10000},
+        ])
+        problems = checks.judge(TIMEOUT, line)
+        self.assertTrue(any("operation 1" in p and "deadline" in p for p in problems))
 
     def test_deadline_grace_is_one_second(self):
         self.assertTrue(checks.within_deadline(1700, 700))

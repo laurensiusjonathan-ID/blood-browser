@@ -15,7 +15,15 @@ const OK_NS: u64 = 10000000000
 const FAIL_NS: u64 = 700000000
 /// Session lifetime where expiry is not under test.
 const LIFE_NS: u64 = 120000000000
+/// Allow inspection at announce, but expire well before OK_NS.
+const SHORT_LIFE_MS: u64 = 4000
 const ALLOWED_ENV: str = "BBI_ALLOWED=synthetic-allowed"
+
+@derive(std.Json, Copy)
+priv struct Timing {
+    deadline_ms: u64,
+    elapsed_ms: u64,
+}
 
 @derive(std.Json)
 priv struct Event {
@@ -23,8 +31,8 @@ priv struct Event {
     case: str,
     pid: u64,
     fds: u64,
-    deadline_ms: u64,
-    elapsed_ms: u64,
+    /// In reply order, including denials and cancellations.
+    timings: Vec<Timing>,
     alive: bool,
     effects: u64,
     discarded: u64,
@@ -63,8 +71,7 @@ priv fn event(kind: str, case: str) -> Event {
         case: case.clone(),
         pid: 0,
         fds: 0,
-        deadline_ms: 0,
-        elapsed_ms: 0,
+        timings: Vec.new(),
         alive: false,
         effects: 0,
         discarded: 0,
@@ -207,14 +214,17 @@ priv fn announce(case: str, channel: browser.controller.Channel) needs { std.sys
     checkpoint()
 }
 
+priv fn record_time(mut out: Event, timer: std.time.Timer, deadline_ns: u64) needs { std.sys.Clock } {
+    out.timings.push(Timing { elapsed_ms: std.time.Timer.elapsed_ms(timer), deadline_ms: deadline_ns / MS })
+}
+
 /// Runs one step and records its reply and time.
 priv fn attempt(mut channel: browser.controller.Channel, step: Step, deadline_ns: u64, mut out: Event)
     needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Stdio, browser.controller.ControllerSys }
 {
     let timer = std.time.Timer.start()
     let result: std.Result<Vec<u8>, browser.controller.Fault> = try channel.call(step.op, step.payload.view_of(), deadline_ns)
-    out.elapsed_ms = std.time.Timer.elapsed_ms(timer)
-    out.deadline_ms = deadline_ns / MS
+    record_time(mut out, timer, deadline_ns)
     match result {
         .Ok(payload) => out.replies.push(describe(step.op, payload.view_of())),
         .Err(_) => out.replies.push(""),
@@ -262,8 +272,7 @@ priv fn plain_case(paths: Paths, s: Setup, steps: Vec<Step>, deadline_ns: u64)
             take_summary(move channel, mut out)
         },
         .Err(_) => {
-            out.elapsed_ms = std.time.Timer.elapsed_ms(timer)
-            out.deadline_ms = FAIL_NS / MS
+            record_time(mut out, timer, FAIL_NS)
         },
     }
     end_case(mut out)
@@ -271,7 +280,7 @@ priv fn plain_case(paths: Paths, s: Setup, steps: Vec<Step>, deadline_ns: u64)
 
 /// Begins `first`, cancels it at once and runs `second`: the late reply must not
 /// be mistaken for the second one.
-priv fn cancel_case(paths: Paths, s: Setup, first: Step, second: Step)
+priv fn cancel_case(paths: Paths, s: Setup, first: Step, second: Step, count: u64)
     needs { std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, browser.controller.ControllerSys }
 {
     begin_case(s.name)
@@ -280,11 +289,17 @@ priv fn cancel_case(paths: Paths, s: Setup, first: Step, second: Step)
     match move opened {
         .Ok(channel) => {
             announce(s.name, channel)
-            let begun: std.Result<u64, browser.controller.Fault> = try channel.begin(first.op, first.payload.view_of())
-            if begun is .Ok(id) {
-                channel.cancel(id)
-                out.replies.push("")
+            for _ in 0..count {
+                let timer = std.time.Timer.start()
+                let begun: std.Result<u64, browser.controller.Fault> = try channel.begin(first.op, first.payload.view_of())
+                if begun is .Ok(id) {
+                    channel.cancel(id)
+                    record_time(mut out, timer, FAIL_NS)
+                    out.replies.push("")
+                }
             }
+            // Let the renderer reply to the burst before the next begin.
+            if count > 1 { std.time.sleep(std.time.millis(200)) }
             attempt(mut channel, second, OK_NS, mut out)
             out.alive = channel.alive()
             take_summary(move channel, mut out)
@@ -299,7 +314,7 @@ priv fn expiry_case(paths: Paths)
     needs { std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, browser.controller.ControllerSys }
 {
     let s = granting("expired", "", "granted")
-    s.lifetime_ns = 1500 * MS
+    s.lifetime_ns = SHORT_LIFE_MS * MS
     begin_case(s.name)
     let out = event("job_end", s.name)
     let opened: std.Result<browser.controller.Channel, browser.controller.Fault> = try open_child(paths, s, 7, mut out)
@@ -307,7 +322,7 @@ priv fn expiry_case(paths: Paths)
         .Ok(channel) => {
             announce(s.name, channel)
             attempt(mut channel, hello(), OK_NS, mut out)
-            std.time.sleep(std.time.millis(1600))
+            std.time.sleep(std.time.millis(SHORT_LIFE_MS.to_i64() + 100))
             attempt(mut channel, read("granted"), OK_NS, mut out)
             out.alive = channel.alive()
             take_summary(move channel, mut out)
@@ -323,10 +338,13 @@ priv fn interleave(mut a: browser.controller.Channel, mut b: browser.controller.
 {
     let first = read("granted")
     let second = read("other")
+    let timer_a = std.time.Timer.start()
     let ida: std.Result<u64, browser.controller.Fault> = try a.begin(first.op, first.payload.view_of())
+    let timer_b = std.time.Timer.start()
     let idb: std.Result<u64, browser.controller.Fault> = try b.begin(second.op, second.payload.view_of())
     if idb is .Ok(id) {
         let got: std.Result<Vec<u8>, browser.controller.Fault> = try b.wait(id, OK_NS)
+        record_time(mut out_b, timer_b, OK_NS)
         match got {
             .Ok(payload) => out_b.replies.push(std.enc.hex_str(payload.view_of())),
             .Err(_) => out_b.replies.push(""),
@@ -334,6 +352,7 @@ priv fn interleave(mut a: browser.controller.Channel, mut b: browser.controller.
     }
     if ida is .Ok(id) {
         let got: std.Result<Vec<u8>, browser.controller.Fault> = try a.wait(id, OK_NS)
+        record_time(mut out_a, timer_a, OK_NS)
         match got {
             .Ok(payload) => out_a.replies.push(std.enc.hex_str(payload.view_of())),
             .Err(_) => out_a.replies.push(""),
@@ -378,6 +397,7 @@ priv fn sessions_case(paths: Paths)
         .Err(_) => (),
     }
     // One line for the case: session A's records, then session B's.
+    for timing in out_b.timings { out_a.timings.push(timing) }
     for r in out_b.replies { out_a.replies.push(r.clone()) }
     for d in out_b.decisions {
         out_a.decisions.push(browser.controller.Decision { by: d.by.clone(), op: d.op.clone(), allowed: d.allowed, reason: d.reason.clone() })
@@ -400,12 +420,19 @@ priv fn request_state_case(paths: Paths)
         .Ok(channel) => {
             announce(s.name, channel)
             let first = hello()
+            let timer = std.time.Timer.start()
             let begun: std.Result<u64, browser.controller.Fault> = try channel.begin(first.op, first.payload.view_of())
             if begun is .Ok(id) {
+                let busy = std.time.Timer.start()
                 let second: std.Result<u64, browser.controller.Fault> = try channel.begin(first.op, first.payload.view_of())
-                if second is .Err(_) { out.replies.push("") }
+                if second is .Err(_) {
+                    record_time(mut out, busy, FAIL_NS)
+                    out.replies.push("")
+                }
                 for _ in 0..2 {
                     let got: std.Result<Vec<u8>, browser.controller.Fault> = try channel.wait(id, OK_NS)
+                    record_time(mut out, timer, OK_NS)
+                    timer = std.time.Timer.start()
                     match got {
                         .Ok(payload) => out.replies.push(std.enc.hex_str(payload.view_of())),
                         .Err(_) => out.replies.push(""),
@@ -459,8 +486,10 @@ priv fn renderer_cases(paths: Paths)
     plain_case(paths, granting("read_too_large", "", "large"), one(read("large")), OK_NS)
     let odd = Step { op: 9, payload: Vec.new() }
     plain_case(paths, setup("unknown_op", ""), two(move odd, hello()), OK_NS)
-    cancel_case(paths, granting("cancel_read", "", "granted"), read("granted"), hello())
-    cancel_case(paths, setup("cancel_render", ""), render(1024, 1024), hello())
+    cancel_case(paths, granting("cancel_read", "", "granted"), read("granted"), hello(), 1)
+    cancel_case(paths, setup("cancel_render", ""), render(1024, 1024), hello(), 1)
+    cancel_case(paths, setup("cancel_full", ""), ping([1]), hello(), 8)
+    cancel_case(paths, setup("cancel_busy", "hang"), ping([1]), hello(), 8)
     request_state_case(paths)
     expiry_case(paths)
     let absent = Paths { renderer: "${paths.dir}/no-such-program", testchild: paths.testchild.clone(), dir: paths.dir.clone() }
@@ -487,10 +516,11 @@ priv fn hostile_cases(paths: Paths)
         setup("late_reply", "late_reply"),
         ping(std.bytes.of_str("first").view_of()),
         ping(std.bytes.of_str("second").view_of()),
+        1,
     )
     plain_case(paths, setup("hang", "hang"), one(hello()), FAIL_NS)
     let deadline = setup("session_deadline", "hang")
-    deadline.lifetime_ns = 1500 * MS
+    deadline.lifetime_ns = SHORT_LIFE_MS * MS
     plain_case(paths, deadline, one(hello()), OK_NS)
     plain_case(paths, setup("dribble", "dribble"), one(hello()), FAIL_NS)
     plain_case(paths, setup("grandchild", "grandchild"), one(hello()), OK_NS)

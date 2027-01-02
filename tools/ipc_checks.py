@@ -154,10 +154,12 @@ def judge(expected, observed):
     low, high = expected.get("stderr", (0, 0))
     if not low <= observed["stderr_bytes"] <= high:
         problems.append(f"stderr bytes {observed['stderr_bytes']} outside {low}..{high}")
-    if observed["deadline_ms"] and not within_deadline(observed["elapsed_ms"], observed["deadline_ms"]):
-        problems.append(
-            f"took {observed['elapsed_ms']} ms against a {observed['deadline_ms']} ms deadline"
-        )
+    if len(observed["timings"]) != len(observed["replies"]):
+        problems.append("expected one timing per operation")
+    for index, timing in enumerate(observed["timings"], 1):
+        elapsed, deadline = timing["elapsed_ms"], timing["deadline_ms"]
+        if deadline <= 0 or elapsed < 0 or not within_deadline(elapsed, deadline):
+            problems.append(f"operation {index} took {elapsed} ms against a {deadline} ms deadline")
     return problems
 
 
@@ -217,6 +219,12 @@ def expected_cases(reference, files, linux=True):
         ),
         "cancel_render": case(
             r17, ["controller:render:cancelled", ping_ok], ["", hello], discarded=1
+        ),
+        "cancel_full": case(
+            r17, ["controller:ping:cancelled"] * 8 + [ping_ok], [""] * 8 + [hello], discarded=8
+        ),
+        "cancel_busy": case(
+            r17, ["controller:ping:busy"], [""] * 9, exit="", bound_ms=1500
         ),
         "request_state": case(
             r17,
@@ -282,7 +290,7 @@ def expected_cases(reference, files, linux=True):
             effects=27,
             alive=False,
         ),
-        "session_deadline": broken("timeout", r16, bound_ms=1500),
+        "session_deadline": broken("timeout", r16, bound_ms=4000),
         "stop_reading": broken("timeout", r16),
         "crash": broken("closed", r16, exit="code 101", stderr=(1, 65536)),
         "close_channel": broken("closed", r16),

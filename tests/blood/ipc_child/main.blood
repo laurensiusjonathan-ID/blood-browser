@@ -154,7 +154,8 @@ priv fn traced() needs { std.sys.Process, ChildSys } fails { Stop } {
         options.stderr = .Null
         let spawned: std.Result<std.sys.IoChild, std.sys.IoError> = try std.sys.spawn_io(command, options)
         let .Ok(child) = move spawned else { fail .Protocol }
-        let allowed = ChildSys.prctl(PR_SET_PTRACER, std.sys.IoChild.pid(child).to_u64(), 0, 0, 0)
+        // Without Yama this can fail even when the tracer attaches. Only its acknowledgement counts.
+        let _ = ChildSys.prctl(PR_SET_PTRACER, std.sys.IoChild.pid(child).to_u64(), 0, 0, 0)
         let told = std.bytes.Bytes.new()
         let n = std.sys.IoChild.read_stdout_within(mut child, mut told, 2000000000) ?? 0
         let left: std.Result<u32, std.sys.IoDetachError> = std.sys.IoChild.detach(move child)
@@ -162,7 +163,7 @@ priv fn traced() needs { std.sys.Process, ChildSys } fails { Stop } {
             let std.sys.IoDetachError { child, .. } = move failed
             std.sys.IoChild.abort(move child)
         }
-        if allowed != 0 || n == 0 { fail .Protocol }
+        if n == 0 { fail .Protocol }
     } else {
         fail .Protocol
     }

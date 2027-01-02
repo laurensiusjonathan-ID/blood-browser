@@ -19,6 +19,7 @@ import json
 import os
 import queue
 import secrets
+import select
 import signal
 import struct
 import subprocess
@@ -26,6 +27,7 @@ import sys
 import tempfile
 import threading
 import time
+from contextlib import contextmanager, suppress
 from pathlib import Path
 
 import common
@@ -62,6 +64,7 @@ PROGRAMS = (
     ("probe", "browser.controller.probe.main", "ipc-probe"),
 )
 LINE_TIMEOUT_S = 60
+RENDERER_TIMEOUT_S = 20
 
 
 # ---- looking at processes --------------------------------------------------
@@ -83,11 +86,11 @@ def process_table():
     return parse_ps(done.stdout.decode("ascii", "replace"))
 
 
-def descriptors(pid):
+def descriptors(pid, timeout=60):
     if common.os_key() == "linux":
         return sorted(int(name) for name in os.listdir(f"/proc/{pid}/fd"))
     done = subprocess.run(
-        ["lsof", "-a", "-p", str(pid), "-d", "0-65535", "-F", "f"], capture_output=True, timeout=60
+        ["lsof", "-a", "-p", str(pid), "-d", "0-65535", "-F", "f"], capture_output=True, timeout=timeout
     )
     return parse_lsof_fds(done.stdout.decode("ascii", "replace"))
 
@@ -180,13 +183,41 @@ class Probe:
         self.process.stdin.write(b"go\n")
         self.process.stdin.flush()
 
+    def _stop_children(self):
+        # Wait for an actual stop before checking parentage. The controller
+        # cannot reap (and release a pid) between the snapshot and the kills.
+        controller = self.process.pid
+        self.process.send_signal(signal.SIGSTOP)
+        end = time.monotonic() + 2
+        while True:
+            pid, status = os.waitpid(controller, os.WUNTRACED | os.WNOHANG)
+            if pid:
+                if not os.WIFSTOPPED(status):
+                    self.process.returncode = os.waitstatus_to_exitcode(status)
+                    return
+                break
+            if time.monotonic() >= end:
+                raise RuntimeError("controller did not stop for child cleanup")
+            time.sleep(0.01)
+        # Include children still starting up, before their first announcement.
+        for pid, parent, _, _ in process_table():
+            if parent == controller:
+                with suppress(ProcessLookupError):
+                    os.killpg(pid, signal.SIGKILL)  # helpers in the original group
+                with suppress(ProcessLookupError):
+                    os.kill(pid, signal.SIGKILL)  # even if it moved groups
+
     def stop(self):
-        if self.process.poll() is None:
+        try:
+            if self.process.poll() is None:
+                with suppress(ChildProcessError, ProcessLookupError):
+                    self._stop_children()
+        finally:
             self.process.kill()
-        self.process.wait()
-        self.reader.join(timeout=10)
-        self.process.stdin.close()
-        self.process.stdout.close()
+            self.process.wait()
+            self.reader.join(timeout=10)
+            self.process.stdin.close()
+            self.process.stdout.close()
 
 
 # ---- the run ---------------------------------------------------------------
@@ -315,7 +346,9 @@ def run_cases(binaries, data_dir, expected, marker, extra_fd, stderr):
                 problems.append(f"controller descriptors went from {before} to {after}")
             if line["fds"] != own_count:
                 problems.append("the controller's own descriptor count changed")
-            deadline = want.get("bound_ms", line["deadline_ms"])
+            # Keep the original last-step summary for existing report readers.
+            last = line["timings"][-1] if line["timings"] else {}
+            deadline = want.get("bound_ms", last.get("deadline_ms"))
             if (not want["alive"] or "bound_ms" in want) and deadline and name != "expired":
                 if not within_deadline(wall_ms, deadline):
                     problems.append(f"ended after {wall_ms} ms, deadline {deadline} ms")
@@ -333,8 +366,8 @@ def run_cases(binaries, data_dir, expected, marker, extra_fd, stderr):
                     "operations": operations(line["decisions"]),
                     "problems": problems,
                     "not_checked": untested,
-                    "elapsed_ms": line["elapsed_ms"],
-                    "deadline_ms": line["deadline_ms"],
+                    "timings": line["timings"],
+                    **last,
                     "controller_fds": [len(before), len(after)],
                 }
             )
@@ -457,14 +490,58 @@ def orphan_cases(binaries, data_dir, stderr):
     return cases
 
 
-def read_exact(stream, count):
+def remaining(end):
+    seconds = end - time.monotonic()
+    if seconds <= 0:
+        raise TimeoutError("direct renderer exchange timed out")
+    return seconds
+
+
+def read_exact(stream, count, end):
     data = bytearray()
     while len(data) < count:
+        if not select.select([stream], [], [], remaining(end))[0]:
+            raise TimeoutError(f"direct renderer read timed out after {len(data)} of {count} bytes")
         part = stream.read(count - len(data))
         if not part:
             break
         data += part
     return bytes(data)
+
+
+def low_limit_command(extra_fd, *argv):
+    # Only the launcher changes its limit. exec preserves its pid and fd 128.
+    launcher = """
+import os, resource, sys
+os.dup2(int(sys.argv[1]), 128, inheritable=True)
+_, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+resource.setrlimit(resource.RLIMIT_NOFILE, (64, hard))
+if resource.getrlimit(resource.RLIMIT_NOFILE)[0] != 64 or not os.get_inheritable(128):
+    sys.exit(1)
+os.execv(sys.argv[2], sys.argv[2:])
+"""
+    return [sys.executable, "-I", "-S", "-c", launcher, str(extra_fd), *map(str, argv)]
+
+
+def high_fd_case(binaries, data_dir, extra_fd, stderr):
+    """The fd_list child deliberately does no descriptor cleanup of its own."""
+    argv = low_limit_command(extra_fd, binaries["probe"], "hold", binaries["testchild"], data_dir, "fd_list")
+    probe = Probe(argv, common.child_env(), (extra_fd,), stderr)
+    problems = []
+    try:
+        line = probe.next()
+        if 128 not in descriptors(probe.process.pid):
+            problems.append("calibration failed: controller lacks fd 128 above RLIMIT_NOFILE 64")
+        if line["replies"] != [b"0\n1\n2\n".hex()] or descriptors(line["pid"]) != [0, 1, 2]:
+            problems.append("controller leaked descriptors to fd_list with fd 128 above RLIMIT_NOFILE 64")
+        probe.go()
+        if probe.process.wait(timeout=10) != 0:
+            problems.append("controller failed to close the low-limit channel")
+    except (RuntimeError, OSError, subprocess.SubprocessError) as error:
+        problems.append(f"controller with fd 128 above RLIMIT_NOFILE 64: {error}")
+    finally:
+        probe.stop()
+    return check_case("controller_high_fd", "E00-REQ-14", "sealed", "failed" if problems else "sealed", problems)
 
 
 def renderer_cases(renderer, reference, marker, extra_fd):
@@ -476,49 +553,57 @@ def renderer_cases(renderer, reference, marker, extra_fd):
     ids = (0x1122334455667788, 42, 9)
     cases = []
 
-    def start(parent):
-        return subprocess.Popen(
-            [str(renderer), str(parent)],
+    @contextmanager
+    def start(parent, low_limit=False):
+        end = time.monotonic() + RENDERER_TIMEOUT_S
+        argv = [str(renderer), str(parent)]
+        with subprocess.Popen(
+            low_limit_command(extra_fd, *argv) if low_limit else argv,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             env={"SYNTHETIC_SECRET": marker},
             pass_fds=(extra_fd,),
             bufsize=0,
-        )
+        ) as process:
+            try:
+                yield process, end
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                    process.wait()
 
-    def finish(process, data=b""):
-        try:
-            out, err = process.communicate(data, timeout=20)
-        finally:
-            if process.poll() is None:
-                process.kill()
-                process.wait()
-        return process.returncode, out, err
+    with start(os.getpid()) as (process, end):
+        problems = []
+        ready = read_exact(process.stdout, HEADER.size + 12, end)
+        if len(ready) != HEADER.size + 12:
+            status = process.wait(timeout=remaining(end))  # a short read means its stdout is closed
+            raise RuntimeError(f"renderer did not send a complete Ready (exit {status})")
+        _, _, abi = struct.unpack(">III", ready[HEADER.size:])
+        linux = common.os_key() == "linux"
+        expected = struct.pack(">III", 1, 31, max(1, abi)) if linux else struct.pack(">III", 2, 41, 0)
+        if ready != message(KIND_READY, 0, 0, 0, 0, expected):
+            problems.append("the Ready message differs from the layout")
+        held = descriptors(process.pid, timeout=remaining(end))
+        if held != [0, 1, 2]:
+            problems.append(f"the renderer still holds descriptors {held}")
+        # Both requests fit in PIPE_BUF. Even a stalled reader must not block us.
+        os.set_blocking(process.stdin.fileno(), False)
+        def send(data):
+            remaining(end)
+            if process.stdin.write(data) != len(data):
+                raise RuntimeError("direct renderer pipe rejected a short request")
 
-    process = start(os.getpid())
-    problems = []
-    ready = read_exact(process.stdout, HEADER.size + 12)
-    if len(ready) != HEADER.size + 12:
-        status, _, _ = finish(process)
-        raise RuntimeError(f"renderer did not send a complete Ready (exit {status})")
-    _, _, abi = struct.unpack(">III", ready[HEADER.size:])
-    linux = common.os_key() == "linux"
-    expected = struct.pack(">III", 1, 31, max(1, abi)) if linux else struct.pack(">III", 2, 41, 0)
-    if ready != message(KIND_READY, 0, 0, 0, 0, expected):
-        problems.append("the Ready message differs from the layout")
-    held = descriptors(process.pid)
-    if held != [0, 1, 2]:
-        problems.append(f"the renderer still holds descriptors {held}")
-    process.stdin.write(message(KIND_REQUEST, OP_PING, *ids, b"abc"))
-    if read_exact(process.stdout, HEADER.size + 3) != message(KIND_REPLY, OP_PING, *ids, b"abc"):
-        problems.append("the ping reply does not echo session, origin and request")
-    process.stdin.write(message(KIND_REQUEST, OP_RENDER, *ids, struct.pack(">III", 1, 5, 3)))
-    frame = frame_desc(5, 3) + expected_pixels(reference, 5, 3)
-    want = message(KIND_REPLY, OP_RENDER, *ids, frame)
-    if read_exact(process.stdout, len(want)) != want:
-        problems.append("the rendered frame differs from the independent reference")
-    status, out, err = finish(process)
+        send(message(KIND_REQUEST, OP_PING, *ids, b"abc"))
+        if read_exact(process.stdout, HEADER.size + 3, end) != message(KIND_REPLY, OP_PING, *ids, b"abc"):
+            problems.append("the ping reply does not echo session, origin and request")
+        send(message(KIND_REQUEST, OP_RENDER, *ids, struct.pack(">III", 1, 5, 3)))
+        frame = frame_desc(5, 3) + expected_pixels(reference, 5, 3)
+        want = message(KIND_REPLY, OP_RENDER, *ids, frame)
+        if read_exact(process.stdout, len(want), end) != want:
+            problems.append("the rendered frame differs from the independent reference")
+        out, err = process.communicate(timeout=remaining(end))
+        status = process.returncode
     if (status, out, err) != (0, b"", b""):
         problems.append(f"end of input: status {status}")
     cases.append(check_case("renderer_direct", "E00-REQ-14", "allowed", "allowed", problems))
@@ -527,19 +612,16 @@ def renderer_cases(renderer, reference, marker, extra_fd):
         # 16 descriptor bytes + 4094 * 4098 RGBA pixels fill the 64 MiB
         # reply limit exactly. Read the limits while that reply is in flight.
         import resource
-        import select
 
         width, height = 4094, 4098
         size = 64 * 1024 * 1024
         problems = []
-        process = start(os.getpid())
-        try:
-            if read_exact(process.stdout, len(ready)) != ready:
+        with start(os.getpid()) as (process, end):
+            if read_exact(process.stdout, len(ready), end) != ready:
                 raise RuntimeError("missing confinement claim for maximum render")
-            request = struct.pack(">III", 1, width, height)
-            process.stdin.write(message(KIND_REQUEST, OP_RENDER, *ids, request))
-            if not select.select([process.stdout], [], [], 20)[0]:
-                raise RuntimeError("maximum render timed out")
+            process.stdin.write(message(KIND_REQUEST, OP_RENDER, *ids, struct.pack(">III", 1, width, height)))
+            if not select.select([process.stdout], [], [], remaining(end))[0]:
+                raise TimeoutError("maximum render timed out")
             limits = {
                 name: resource.prlimit(process.pid, getattr(resource, "RLIMIT_" + name))
                 for name in ("CORE", "NOFILE", "AS")
@@ -548,21 +630,31 @@ def renderer_cases(renderer, reference, marker, extra_fd):
                 problems.append("the kernel limits differ from the renderer policy")
             lines = Path(f"/proc/{process.pid}/status").read_text().splitlines()
             peak = next(int(line.split()[1]) for line in lines if line.startswith("VmPeak:"))
-            status, out, err = finish(process)
+            out, err = process.communicate(timeout=remaining(end))
             head = message(KIND_REPLY, OP_RENDER, *ids, length=size) + frame_desc(width, height)
-            if status or err or len(out) != HEADER.size + size or not out.startswith(head):
+            if process.returncode or err or len(out) != HEADER.size + size or not out.startswith(head):
                 problems.append("the largest allowed frame did not complete under the address space limit")
-            case = check_case("renderer_limits", "E00-REQ-19", size, len(out) - HEADER.size, problems)
-            case.update(limits=limits, peak_virtual_kib=peak)
-            cases.append(case)
-        finally:
-            if process.poll() is None:
-                process.kill()
-                process.wait()
+        case = check_case("renderer_limits", "E00-REQ-19", size, len(out) - HEADER.size, problems)
+        case.update(limits=limits, peak_virtual_kib=peak)
+        cases.append(case)
+
+    problems = []
+    with start(os.getpid(), low_limit=True) as (process, end):
+        if read_exact(process.stdout, len(ready), end) != ready:
+            problems.append("renderer failed before Ready with fd 128 above RLIMIT_NOFILE 64")
+        else:
+            held = descriptors(process.pid, timeout=remaining(end))
+            if held != [0, 1, 2]:
+                problems.append(f"renderer holds {held} with fd 128 above RLIMIT_NOFILE 64")
+        out, err = process.communicate(timeout=remaining(end))
+        if (process.returncode, out, err) != (0, b"", b""):
+            problems.append(f"low-limit renderer exchange failed, status {process.returncode}")
+    cases.append(check_case("renderer_high_fd", "E00-REQ-14", "closed", "failed" if problems else "closed", problems))
 
     def refused(ident, parent, data, status_wanted, code):
-        process = start(parent)
-        status, out, err = finish(process, data)
+        with start(parent) as (process, end):
+            out, err = process.communicate(data, timeout=remaining(end))
+            status = process.returncode
         problems = []
         if status != status_wanted:
             problems.append(f"status {status}, expected {status_wanted}")
@@ -619,6 +711,7 @@ def run_check(out_path):
                     if not linux:
                         reason = "only Linux lets a child choose its tracer (PR_SET_PTRACER)"
                         cases += [untested_case(name, "E00-REQ-16", reason) for name in LINUX_ONLY]
+                    cases.append(high_fd_case(binaries, data_dir, extra_fd, log))
                     cases += orphan_cases(binaries, data_dir, log)
                     cases += renderer_cases(binaries["renderer"], reference, marker, extra_fd)
                 except (RuntimeError, OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
