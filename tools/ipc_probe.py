@@ -545,6 +545,44 @@ def high_fd_case(binaries, data_dir, extra_fd, stderr):
     return check_case("controller_high_fd", "E00-REQ-14", "sealed", "failed" if problems else "sealed", problems)
 
 
+def maximum_render(start, ready, ids):
+    """A dead renderer may still have a /proc entry but no address space."""
+    # 16 descriptor bytes + 4094 * 4098 RGBA pixels fill the 64 MiB
+    # reply limit exactly. Read the limits while that reply is in flight.
+    import resource
+
+    width, height = 4094, 4098
+    size = 64 * 1024 * 1024
+    problems = []
+    limits, peak, out = {}, None, b""
+    try:
+        with start(os.getpid()) as (process, end):
+            if read_exact(process.stdout, len(ready), end) != ready:
+                raise RuntimeError("missing confinement claim for maximum render")
+            process.stdin.write(message(KIND_REQUEST, OP_RENDER, *ids, struct.pack(">III", 1, width, height)))
+            if not select.select([process.stdout], [], [], remaining(end))[0]:
+                raise TimeoutError("maximum render timed out")
+            limits = {
+                name: resource.prlimit(process.pid, getattr(resource, "RLIMIT_" + name))
+                for name in ("CORE", "NOFILE", "AS")
+            }
+            if limits != {"CORE": (0, 0), "NOFILE": (16, 16), "AS": (268435456, 268435456)}:
+                problems.append("the kernel limits differ from the renderer policy")
+            lines = Path(f"/proc/{process.pid}/status").read_text().splitlines()
+            peak = next((int(line.split()[1]) for line in lines if line.startswith("VmPeak:")), None)
+            if peak is None:
+                problems.append("VmPeak unavailable during maximum render")
+            out, err = process.communicate(timeout=remaining(end))
+            head = message(KIND_REPLY, OP_RENDER, *ids, length=size) + frame_desc(width, height)
+            if process.returncode or err or len(out) != HEADER.size + size or not out.startswith(head):
+                problems.append("the largest allowed frame did not complete under the address space limit")
+    except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+        problems.append(f"maximum render stopped ({type(error).__name__})")
+    case = check_case("renderer_limits", "E00-REQ-19", size, max(0, len(out) - HEADER.size), problems)
+    case.update(limits=limits, peak_virtual_kib=peak)
+    return case
+
+
 def renderer_cases(renderer, reference, marker, extra_fd):
     """The renderer spoken to directly, with bytes this file builds itself.
 
@@ -610,34 +648,7 @@ def renderer_cases(renderer, reference, marker, extra_fd):
     cases.append(check_case("renderer_direct", "E00-REQ-14", "allowed", "allowed", problems))
 
     if linux:
-        # 16 descriptor bytes + 4094 * 4098 RGBA pixels fill the 64 MiB
-        # reply limit exactly. Read the limits while that reply is in flight.
-        import resource
-
-        width, height = 4094, 4098
-        size = 64 * 1024 * 1024
-        problems = []
-        with start(os.getpid()) as (process, end):
-            if read_exact(process.stdout, len(ready), end) != ready:
-                raise RuntimeError("missing confinement claim for maximum render")
-            process.stdin.write(message(KIND_REQUEST, OP_RENDER, *ids, struct.pack(">III", 1, width, height)))
-            if not select.select([process.stdout], [], [], remaining(end))[0]:
-                raise TimeoutError("maximum render timed out")
-            limits = {
-                name: resource.prlimit(process.pid, getattr(resource, "RLIMIT_" + name))
-                for name in ("CORE", "NOFILE", "AS")
-            }
-            if limits != {"CORE": (0, 0), "NOFILE": (16, 16), "AS": (268435456, 268435456)}:
-                problems.append("the kernel limits differ from the renderer policy")
-            lines = Path(f"/proc/{process.pid}/status").read_text().splitlines()
-            peak = next(int(line.split()[1]) for line in lines if line.startswith("VmPeak:"))
-            out, err = process.communicate(timeout=remaining(end))
-            head = message(KIND_REPLY, OP_RENDER, *ids, length=size) + frame_desc(width, height)
-            if process.returncode or err or len(out) != HEADER.size + size or not out.startswith(head):
-                problems.append("the largest allowed frame did not complete under the address space limit")
-        case = check_case("renderer_limits", "E00-REQ-19", size, len(out) - HEADER.size, problems)
-        case.update(limits=limits, peak_virtual_kib=peak)
-        cases.append(case)
+        cases.append(maximum_render(start, ready, ids))
 
     problems = []
     with start(os.getpid(), low_limit=True) as (process, end):
