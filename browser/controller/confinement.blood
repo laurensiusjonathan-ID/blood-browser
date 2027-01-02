@@ -16,6 +16,8 @@ const SANDBOX_FILTER_PATH: i32 = 1
 
 /// What `Channel.open` learned, also when it fails.
 pub struct Launch {
+    /// The one-shot document client emits a single code after cleanup.
+    priv document: bool = false,
     pub pid: u32,
     /// Why the child was refused, or "" if it was accepted. A fixed code.
     pub cause: str,

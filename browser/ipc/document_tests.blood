@@ -1,0 +1,44 @@
+namespace browser.ipc
+
+test "transfer requires contiguous data and an explicit matching end" {
+    let h = sample()
+    h.op = OP_DOCUMENT_BEGIN
+    assert (try Transfer.start(h, [0, 16, 0, 1, 'n'])) is .Err(.TooLarge)
+    assert (try Transfer.start(h, [0, 0, 0, 0])) is .Err(.BadLength)
+    assert (try Transfer.start(h, [0, 0, 0, 0, 255])) is .Err(.BadFrame)
+    let t = Transfer.start(h, [0, 0, 0, 2, 'n'])?
+    assert (try t.accept(h, [0, 0, 0, 1, 'n'])) is .Err(_)
+    h.op = OP_DOCUMENT_END
+    assert (try t.accept(h, [])) is .Err(.BadLength)
+    h.op = OP_DOCUMENT_CHUNK
+    assert (try t.accept(h, [0, 0, 0, 0])) is .Err(_)
+    assert (try t.accept(h, [0, 0, 0, 1, 'b'])) is .Err(_)
+    assert !t.accept(h, [0, 0, 0, 0, 'a'])?
+    assert (try t.accept(h, [0, 0, 0, 0, 'b'])) is .Err(_)
+    assert (try t.accept(h, [0, 0, 0, 1, 'b', 'c'])) is .Err(_)
+    assert !t.accept(h, [0, 0, 0, 1, 'b'])?
+    h.op = OP_DOCUMENT_END
+    assert (try t.accept(h, [0])) is .Err(_)
+    assert (try t.accept(Header { request: 2, ..h }, [])) is .Err(_)
+    assert (try t.accept(Header { origin: 2, ..h }, [])) is .Err(_)
+    assert (try t.accept(Header { session: 2, ..h }, [])) is .Err(_)
+    assert t.accept(h, [])?
+    assert t.bytes.to_str()? == "ab"
+}
+
+test "content rejects truncation, excess, malformed strings, kinds and counts" {
+    let data: Vec<u8> = [
+        0, 0, 0, 1, 't', 0, 0, 0, 2, 1, 0, 0, 0, 1, 'x', 2, 0, 0, 0, 1, 'y', 0, 0, 0, 1, 'z',
+    ]
+    let content = decode_content(data)?
+    assert content.title == "t" && content.items[0].text == "x" && content.items[1].href == "z"
+    for i in 0..data.len() { assert (try decode_content(data.view_of()[0..i])) is .Err(_) }
+    for at in [0u64, 4, 5, 8, 9, 10, 14, 15, 16, 20, 21, 25] {
+        let bad = data.clone()
+        bad[at] = 255
+        assert (try decode_content(bad)) is .Err(_)
+    }
+    assert (try decode_content([0, 0, 0, 0, 0, 0, 195, 81])) is .Err(.TooLarge)
+    data.push(0)
+    assert (try decode_content(data)) is .Err(.BadLength)
+}

@@ -1,0 +1,15 @@
+namespace browser.controller
+
+test "a document name has only ordinary nonempty components" {
+    for name in ["", "/", "/x", ".", "..", "./a", "a/.", "a/..", "a/../b", "a//b", "a/", "a\\b"] {
+        assert !valid_name(name)
+    }
+    let nul: Vec<u8> = ['a', 0, 'b']
+    assert !valid_name(std.text.from_utf8_slice(nul)?)
+    assert valid_name("é/.../b")
+    let long = ""
+    for _ in 0..512 { long.push("é") }
+    assert valid_name(long)
+    long.push("a")
+    assert !valid_name(long)
+}

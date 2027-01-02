@@ -140,6 +140,11 @@ priv fn serve(
         if !(message.header.kind is .Request) { fail .Protocol }
         if message.header.op == browser.ipc.OP_PING {
             send(message.header, .Reply, message.payload.view_of())?
+        } else if message.header.op == browser.ipc.OP_DOCUMENT_BEGIN {
+            if !queue.is_empty() { fail .Protocol }
+            document(message)?
+        } else if message.header.op == browser.ipc.OP_DOCUMENT_CHUNK || message.header.op == browser.ipc.OP_DOCUMENT_END {
+            fail .Protocol
         } else if message.header.op == browser.ipc.OP_RENDER {
             render(message, make_frame)?
         } else if message.header.op == browser.ipc.OP_READ_RESOURCE {

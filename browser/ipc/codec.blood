@@ -12,7 +12,7 @@ namespace browser.ipc
 
 pub const HEADER_LEN: u64 = 40
 
-/// Largest payload of any message except a Render reply.
+/// Largest payload of any message except Render and Document replies.
 pub const DEFAULT_MAX: u64 = 65536
 /// Largest Render reply payload, frame descriptor included.
 pub const RENDER_MAX: u64 = 67108864

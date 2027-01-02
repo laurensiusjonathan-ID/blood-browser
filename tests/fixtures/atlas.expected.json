@@ -3,5 +3,25 @@
   "title": "Panduan Atlas",
   "link": "Instalasi",
   "destination": "instalasi.html",
-  "firstCommand": "atlas init peta-pertama"
+  "firstCommand": "atlas init peta-pertama",
+  "pages": {
+    "index.html": {
+      "title": "Panduan Atlas",
+      "items": [
+        {"kind": "text", "text": "Panduan Atlas"},
+        {"kind": "text", "text": "Buat peta pertama dari data lokal."},
+        {"kind": "link", "text": "Instalasi", "href": "instalasi.html"}
+      ]
+    },
+    "instalasi.html": {
+      "title": "Instalasi Atlas",
+      "items": [
+        {"kind": "text", "text": "Instalasi Atlas"},
+        {"kind": "text", "text": "Contoh fiktif untuk pengujian. Baca perintah ini tanpa menjalankannya."},
+        {"kind": "text", "text": "atlas init peta-pertama"},
+        {"kind": "text", "text": "atlas show peta-pertama"},
+        {"kind": "link", "text": "Kembali ke panduan", "href": "index.html"}
+      ]
+    }
+  }
 }
