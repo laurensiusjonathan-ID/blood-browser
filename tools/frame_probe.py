@@ -54,10 +54,15 @@ def box(rect):
 
 
 def grab_until_match(conn, rect, expected, deadline_s=2.0):
-    """Poll the compositor. Return the very grab that was compared."""
-    end = time.monotonic() + deadline_s
+    """Poll the compositor. Return the very grab that was compared, the
+    result, the number of grabs, and the milliseconds from entry to the grab
+    that matched (the whole call when nothing matched)."""
+    entered = time.monotonic()
+    end = entered + deadline_s
     tries = 0
     result = None
+    grab = None
+    settled = None
     while not tries or time.monotonic() < end:
         grab = conn.grab()
         tries += 1
@@ -65,19 +70,38 @@ def grab_until_match(conn, rect, expected, deadline_s=2.0):
             result = fc.compare_rect(grab.rgb, grab.width, box(rect), expected,
                                      tol=conn.tolerance, convert=fc.profile_converter(grab.profile))
             if result["matches"]:
+                settled = (time.monotonic() - entered) * 1000
                 break
         else:
             result = None
         time.sleep(min(0.05, max(0, end - time.monotonic())))
     if result is None:
         raise ValueError("capture smaller than expected rectangle")
-    return grab, result, tries
+    if settled is None:
+        settled = (time.monotonic() - entered) * 1000
+    return grab, result, tries, settled
 
 
 def changes(before, after, rect):
     if (before.width, before.height) != (after.width, after.height):
         raise ValueError("capture size changed")
     return fc.diff_pixels(before.rgb, after.rgb, after.width, box(rect))
+
+
+def watched_changes(first_frame, before, rect):
+    """Positions where the watch's first frame differs from `before` in rect."""
+    x, y, w, h = rect
+    stride = before.width
+    positions = []
+    for row in range(h):
+        start = row * w * 3
+        watched = first_frame[start:start + w * 3]
+        other = before.rgb[((y + row) * stride + x) * 3:((y + row) * stride + x + w) * 3]
+        if watched == other:
+            continue
+        positions.extend((x + col, y + row) for col in range(w)
+                         if watched[col * 3:col * 3 + 3] != other[col * 3:col * 3 + 3])
+    return positions
 
 
 class Scenario:
@@ -115,7 +139,7 @@ class Scenario:
 
     def compare(self, rect, expected, ev, description, requirement=REQ, before=None,
                 extra_ok=True, **details):
-        shot, result, tries = grab_until_match(self.conn, rect, expected)
+        shot, result, tries, settled_ms = grab_until_match(self.conn, rect, expected)
         sha = fc.fnv1a64(expected)
         if before is not None:
             changed = changes(before, shot, rect)
@@ -135,6 +159,7 @@ class Scenario:
             "profile": shot.profile, "corners": result["corners"],
             "capture_px": [shot.width, shot.height],
             "reference_corners": fc.corner_case(expected, rect[2]), "grabs": tries,
+            "settled_ms": round(settled_ms, 1),
             "screen": self.save(shot), **details,
         }, requirement)
         return shot
@@ -145,27 +170,49 @@ class Scenario:
         self.overrides.append(override)
         return self.app.event("present", "pixel")
 
+    def refused(self, line, event, action):
+        """Send one command and wait for its event, inside the caller's watch."""
+        self.app.send(line)
+        return self.app.event(event, action)
+
     def resize(self, w, h):
         self.conn.resize(w * self.native, h * self.native)
         rect = self.page(w, h)
         ev = self.app.event("present", "resize")
         return rect, ev
 
-    def unchanged(self, before, rect, ev, previous, reason, diagnostic=lambda: True):
-        # An early grab could still contain the previous drawable.
-        time.sleep(0.3)
+    def unchanged(self, before, rect, previous, reason, send_and_wait, diagnostic=lambda: True):
+        """A refused edit must never reach the screen, not even briefly.
+
+        The command is sent inside the watch, so recording has begun before
+        the app can react. The watch keeps running for 0.3 s after the event —
+        an early grab could still contain the previous drawable — then the
+        final grab and stderr are read as before.
+        """
+        min_frames = self.conn.watch_min_frames
+        with self.conn.watch(rect) as watch:
+            ev = send_and_wait()
+            time.sleep(0.3)
         after = self.conn.grab()
-        # Read stderr only now: its reader thread can lag behind stdout.
-        diagnostic = diagnostic()
+        ok_diagnostic = diagnostic()
         changed = changes(before, after, rect)
+        first_diff = watched_changes(watch.first, before, rect)
         same_frame = all(ev[k] == previous[k] for k in ("frame_id", "frame_sha", "rect"))
         alive = self.app.proc.poll() is None
+        steady = watch.frames >= min_frames and watch.changed_frames == 0 and not first_diff
+        observed = {
+            "changed_pixels": len(changed), "sample_changes": changed[:fc.MAX_REPORTED],
+            "frames_watched": watch.frames, "changed_frames": watch.changed_frames,
+            "min_frames": min_frames, "first_frame_changes": first_diff[:fc.MAX_REPORTED],
+            "same_frame": same_frame, "reason": ev["reason"], "alive": alive,
+            "diagnostic": ok_diagnostic, "profile": after.profile, "screen": self.save(after),
+        }
+        if watch.max_gap_ms:
+            observed["max_gap_ms"] = round(watch.max_gap_ms, 1)
         self.record("unchanged page, same frame and responsive window",
-                    not changed and same_frame and alive and ev["reason"] == reason and diagnostic,
-                    {"changed_pixels": len(changed), "sample_changes": changed[:fc.MAX_REPORTED],
-                     "same_frame": same_frame, "reason": ev["reason"], "alive": alive,
-                     "diagnostic": diagnostic, "profile": after.profile, "screen": self.save(after)},
-                    INVALID)
+                    not changed and same_frame and alive
+                    and ev["reason"] == reason and ok_diagnostic and steady,
+                    observed, INVALID)
 
     def run(self):
         rect = self.page(*platforms.OPEN)
@@ -200,12 +247,12 @@ class Scenario:
         for kind, reason in REJECTIONS.items():
             self.step = f"bad_{kind}"
             self.rejections.add(reason)
-            self.app.send(f"bad {kind}")
-            self.unchanged(before, rect, self.app.event("rejected", "bad"), ev, reason)
+            self.unchanged(before, rect, ev, reason,
+                           lambda k=kind: self.refused(f"bad {k}", "rejected", "bad"))
 
         self.step = "pixel_rejected"
-        self.app.send("pixel 3 1 00ffff80")
-        self.unchanged(before, rect, self.app.event("rejected", "pixel"), ev, "not_opaque")
+        self.unchanged(before, rect, ev, "not_opaque",
+                       lambda: self.refused("pixel 3 1 00ffff80", "rejected", "pixel"))
         self.step = "rejected_resize"
         rect, ev = self.resize(464, 348)
         self.compare(rect, fc.expected_alpha_bytes(*rect[2:], True), ev,
@@ -215,11 +262,14 @@ class Scenario:
         ev = self.pixel(PIXEL_TWO)
         before = self.compare(rect, self.pattern(rect), ev, "next opaque edit excludes the rejected edit", INVALID)
         self.step = "bad_command"
-        self.app.send("pixel 3 1 zzzz")
-        self.app.send("pixel 4294967296 1 00ffffff")
-        self.app.send("release")
-        response = self.app.event("released")
-        self.unchanged(before, rect, response, ev, "",
+
+        def bad_command():
+            self.app.send("pixel 3 1 zzzz")
+            self.app.send("pixel 4294967296 1 00ffffff")
+            self.app.send("release")
+            return self.app.event("released")
+
+        self.unchanged(before, rect, ev, "", bad_command,
                        lambda: self.app.err_lines.count("desktop: bad_command") == 2)
 
         self.hold_release()
@@ -264,7 +314,9 @@ class Scenario:
         sizes = [(360 + 2 * i, 288 + 2 * (i % 11)) for i in range(49)] + [platforms.OPEN]
         trimmed = True
         observed = set()
-        for w, h in sizes:
+        sizes_compared = 0
+        storm_grabs_matched = True
+        for index, (w, h) in enumerate(sizes):
             rect, ev = self.resize(w, h)
             observed.add(tuple(ev["rect"]))
             c = ev["counters"]
@@ -272,12 +324,20 @@ class Scenario:
             trimmed &= (rect == ev["rect"] and c["live_bytes"] == size
                         and 1 <= c["buffers"] <= 2 and c["pool_bytes"] == size * c["buffers"]
                         and c["peak_pool_bytes"] >= c["pool_bytes"])
+            # Every tenth size also gets a full-pixel grab comparison: only
+            # checking the final size would miss a redraw bug mid-storm.
+            if index in (9, 19, 29, 39):
+                _, result, _, _ = grab_until_match(self.conn, rect, self.pattern(rect))
+                storm_grabs_matched &= result["matches"]
+                sizes_compared += 1
         self.compare(rect, self.pattern(rect), ev, "50 distinct resizes, bounded pool and original live bytes",
-                     extra_ok=trimmed and len(observed) == 50 and c["live_bytes"] == baseline,
+                     extra_ok=(trimmed and len(observed) == 50 and c["live_bytes"] == baseline
+                               and storm_grabs_matched),
                      resizes_done=len(sizes), distinct_sizes=len(observed), baseline_live_bytes=baseline,
                      final_live_bytes=c["live_bytes"], peak_live_bytes=c["peak_bytes"],
                      pool_bytes=c["pool_bytes"], peak_pool_bytes=c["peak_pool_bytes"],
-                     pool_within_two_frames=trimmed, returned_to_baseline=c["live_bytes"] == baseline)
+                     pool_within_two_frames=trimmed, returned_to_baseline=c["live_bytes"] == baseline,
+                     sizes_compared=sizes_compared, storm_grabs_matched=storm_grabs_matched)
 
 
 def run_scenario(app, conn, opened, tag, screens_dir):

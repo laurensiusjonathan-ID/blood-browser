@@ -3,6 +3,8 @@
 import os
 import subprocess
 import sys
+import threading
+import time
 from contextlib import contextmanager
 from dataclasses import dataclass
 
@@ -21,6 +23,44 @@ class Capture:
     height: int
     rgb: bytes
     profile: str = "none"
+
+
+@dataclass
+class Watch:
+    """Screen recording accumulated while a refused frame could be visible.
+
+    frames counts the recorded frames, changed_frames those that differ from
+    the first one. Only the first and the first changed frame are kept, so a
+    long watch never stores every frame. macOS grabs so slowly that a shorter
+    flash can fall between two of them; max_gap_ms reports the largest
+    interval between two grabs.
+    """
+    frames: int = 0
+    changed_frames: int = 0
+    first: bytes = b""
+    first_changed: bytes = b""
+    max_gap_ms: float = 0.0
+    error: object = None
+
+    def add_frame(self, frame):
+        if self.frames == 0:
+            self.first = frame
+        elif frame != self.first:
+            self.changed_frames += 1
+            if not self.first_changed:
+                self.first_changed = frame
+        self.frames += 1
+
+
+def rect_bytes(capture, rect):
+    """The rgb24 bytes of `rect` inside a full-screen capture."""
+    x, y, w, h = rect
+    if x + w > capture.width or y + h > capture.height:
+        raise ValueError("capture smaller than watched rectangle")
+    return b"".join(
+        capture.rgb[(row * capture.width + x) * 3:(row * capture.width + x + w) * 3]
+        for row in range(y, y + h)
+    )
 
 
 class FrameApp(window_probe.App):
@@ -67,6 +107,7 @@ def application(args, env):
 class LinuxGrabber:
     tolerance = 0
     ui_scale = 1
+    watch_min_frames = 10
 
     def __init__(self, conn, pid, scale):
         self.conn = conn
@@ -78,6 +119,65 @@ class LinuxGrabber:
     def grab(self):
         rgb = x11.grab_rgb(os.environ["DISPLAY"], self.width, self.height)
         return Capture(self.width, self.height, rgb)
+
+    @contextmanager
+    def watch(self, rect):
+        """Record the image area while the body runs (E00-REQ-08).
+
+        ffmpeg x11grab writes raw rgb24 frames of exactly the rectangle at
+        60 fps. Recording has begun before the body's first statement: the
+        context is entered only once the first frame has arrived. The reader
+        thread keeps the first and the first changed frame only.
+        """
+        x, y, w, h = rect
+        size = w * h * 3
+        watch = Watch()
+        first_frame = threading.Event()
+        cmd = [
+            "ffmpeg", "-loglevel", "error", "-nostdin",
+            "-f", "x11grab", "-draw_mouse", "0", "-framerate", "60",
+            "-video_size", f"{w}x{h}",
+            "-i", f"{os.environ['DISPLAY']}+{x},{y}",
+            "-f", "rawvideo", "-pix_fmt", "rgb24", "-",
+        ]
+        proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL,
+                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+
+        def record():
+            try:
+                while True:
+                    frame = proc.stdout.read(size)
+                    if len(frame) < size:
+                        break
+                    watch.add_frame(frame)
+                    if watch.frames == 1:
+                        first_frame.set()
+            except Exception as error:  # noqa: BLE001
+                watch.error = error
+            finally:
+                first_frame.set()
+
+        reader = threading.Thread(target=record, name="frame-watch", daemon=True)
+        reader.start()
+        try:
+            if not first_frame.wait(5.0):
+                raise RuntimeError("watch: no frame within 5 s")
+            yield watch
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+            reader.join(timeout=5)
+            proc.stdout.close()
+            if reader.is_alive():
+                raise RuntimeError("watch: reader thread did not stop")
+        if watch.frames == 0:
+            raise RuntimeError("watch: recorder produced no frame")
+        if watch.error is not None:
+            raise RuntimeError("watch: recorder stopped early")
 
     def resize(self, w, h):
         self.conn.resize_window(self.wid, w, h)
@@ -92,10 +192,13 @@ class MacGrabber:
     points and the same physical pixel count. Never resample the capture.
     """
     tolerance = 2
+    watch_min_frames = 2
 
     def __init__(self, macwin, pid, screens_dir, tag, ui_scale=1):
         self.m = macwin
         self.pid = pid
+        self.screens_dir = screens_dir
+        self.tag = tag
         self.path = screens_dir / f"{tag}_grab.png"
         self.ui_scale = ui_scale
         _, _, w, h = macwin.window_bounds(pid)
@@ -109,17 +212,67 @@ class MacGrabber:
         self.scale = self.display_scale * ui_scale
 
     def grab(self):
+        return self.grab_to(self.path)
+
+    def grab_to(self, path):
         x, y, w, h = self.m.window_bounds(self.pid)
         h -= self.extra
-        self.path.unlink(missing_ok=True)
-        self.m.capture_region(x, y + self.extra, w, h, self.path)
-        gw, gh, rgb = read_png(self.path)
+        path.unlink(missing_ok=True)
+        self.m.capture_region(x, y + self.extra, w, h, path)
+        gw, gh, rgb = read_png(path)
         ratio = gw // w
         if (ratio not in (1, 2) or (gw, gh) != (w * ratio, h * ratio)
                 or self.display_scale not in (None, ratio)):
             raise CaptureScaleError()
         self.display_scale = ratio
-        return Capture(gw, gh, rgb, fc.png_profile_name(self.path.read_bytes()))
+        return Capture(gw, gh, rgb, fc.png_profile_name(path.read_bytes()))
+
+    @contextmanager
+    def watch(self, rect):
+        """Record the image area with repeated grabs while the body runs.
+
+        screencapture is slow, so a shorter flash can fall between two grabs;
+        the largest interval between two grabs is reported as max_gap_ms so
+        that residual risk stays visible. Only this thread uses screencapture
+        while the watch runs, and the watch png is deleted afterwards.
+        """
+        path = self.screens_dir / f"{self.tag}_watch.png"
+        watch = Watch()
+        first_frame = threading.Event()
+        stop = threading.Event()
+
+        def record():
+            try:
+                last = None
+                while not stop.is_set():
+                    now = time.monotonic()
+                    if last is not None:
+                        watch.max_gap_ms = max(watch.max_gap_ms, (now - last) * 1000)
+                    last = now
+                    watch.add_frame(rect_bytes(self.grab_to(path), rect))
+                    if watch.frames == 1:
+                        first_frame.set()
+            except Exception as error:  # noqa: BLE001
+                watch.error = error
+            finally:
+                first_frame.set()
+
+        reader = threading.Thread(target=record, name="frame-watch", daemon=True)
+        reader.start()
+        try:
+            if not first_frame.wait(5.0):
+                raise RuntimeError("watch: no frame within 5 s")
+            yield watch
+        finally:
+            stop.set()
+            reader.join(timeout=10)
+            path.unlink(missing_ok=True)
+            if reader.is_alive():
+                raise RuntimeError("watch: grab thread did not stop")
+        if watch.frames == 0:
+            raise RuntimeError("watch: recorder produced no frame")
+        if watch.error is not None:
+            raise RuntimeError("watch: recorder stopped early")
 
     def resize(self, w, h):
         if w % self.display_scale or h % self.display_scale:
