@@ -142,7 +142,7 @@ jobs:
         run: |
           mkdir -p ci-tmp
           rm -f ci-tmp/issues.json ci-tmp/issues.tmp.json
-          if gh issue list --repo "${{ github.repository }}" --label critical --state open --json number,labels,state --limit 200 > ci-tmp/issues.tmp.json; then
+          if gh issue list --repo "${{ github.repository }}" --label critical --state open --json number,labels,state --limit 1000 > ci-tmp/issues.tmp.json; then
             mv ci-tmp/issues.tmp.json ci-tmp/issues.json
           else
             rm -f ci-tmp/issues.tmp.json ci-tmp/issues.json
@@ -215,6 +215,7 @@ jobs:
         if: ${{ !cancelled() && steps.build_report.outcome == 'success' }}
         env:
           FULL_BASELINE: ${{ github.event_name == 'workflow_dispatch' && inputs.full_baseline }}
+          EVENT_NAME: ${{ github.event_name }}
           REV: ${{ steps.build_report.outputs.revision }}
           PLATFORM_JOBS_RESULT: ${{ needs.toolchain.result }}
         run: |
@@ -227,4 +228,5 @@ jobs:
             --revision "$REV" \
             --issues ci-tmp/issues.json \
             --platform-jobs-result "$PLATFORM_JOBS_RESULT" \
+            --event "$EVENT_NAME" \
             "${CI_FLAGS[@]}"

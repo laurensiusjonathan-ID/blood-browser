@@ -30,6 +30,7 @@ import common  # noqa: E402
 import platform_report as pr  # noqa: E402
 
 SIMULATION_OK_LINE = "simulation only: nothing was published"
+ISSUE_LIST_LIMIT = 1000
 
 
 def _reason(kind, message, *, expected_in_ci=False, **meta):
@@ -38,7 +39,7 @@ def _reason(kind, message, *, expected_in_ci=False, **meta):
     return item
 
 
-def _check_issues(issues_path):
+def _check_issues(issues_path, *, event=None):
     """Validate local issues JSON exported by `gh issue list` and find open unmitigated critical issues."""
     path = Path(issues_path)
     if not path.is_file():
@@ -55,6 +56,13 @@ def _check_issues(issues_path):
         return [_reason("issues_malformed", "issue list must be a JSON array")]
 
     reasons = []
+    if len(data) >= ISSUE_LIST_LIMIT:
+        reasons.append(
+            _reason(
+                "issues_truncated",
+                f"issue list has {len(data)} entries (limit {ISSUE_LIST_LIMIT}): issue list may be truncated",
+            )
+        )
     for idx, item in enumerate(data):
         if not isinstance(item, dict):
             reasons.append(_reason("issues_malformed", f"issue entry at index {idx} is not an object"))
@@ -89,6 +97,7 @@ def _check_issues(issues_path):
                 _reason(
                     "critical_issue",
                     f"open critical issue #{number} is unresolved (missing label mitigated)",
+                    expected_in_ci=(event == "pull_request"),
                     issue_number=number,
                 )
             )
@@ -328,6 +337,7 @@ def evaluate(
     *,
     allow_smoke_baseline=False,
     platform_jobs_result=None,
+    event=None,
 ):
     """Evaluate release gate rules offline. Returns a structured verdict dict."""
     reasons = []
@@ -406,7 +416,7 @@ def evaluate(
                     _reason("report_not_passed", f"combined report outcome is {report.get('outcome')!r}")
                 )
 
-    reasons.extend(_check_issues(issues_path))
+    reasons.extend(_check_issues(issues_path, event=event))
 
     allowed = len(reasons) == 0
     expected_reasons = [r for r in reasons if r["expected_in_ci"]]
@@ -458,6 +468,7 @@ def cmd_ci_verdict(args):
         args.issues,
         allow_smoke_baseline=bool(args.allow_smoke_baseline),
         platform_jobs_result=args.platform_jobs_result,
+        event=args.event,
     )
     if args.json_out:
         _write_json(args.json_out, verdict)
@@ -494,6 +505,7 @@ def main(argv=None):
     ci.add_argument("--revision", required=True, help="expected 40-hex git commit SHA")
     ci.add_argument("--issues", required=True, help="local JSON file saved from gh issue list")
     ci.add_argument("--platform-jobs-result", help="needs.toolchain.result from CI (must be 'success')")
+    ci.add_argument("--event", help="CI event name (pull_request treats open critical_issue as expected)")
     ci.add_argument("--allow-smoke-baseline", action="store_true", help="treat a clean smoke baseline as expected in CI")
     ci.add_argument("--json-out", help="optional JSON output path")
     ci.set_defaults(func=cmd_ci_verdict)

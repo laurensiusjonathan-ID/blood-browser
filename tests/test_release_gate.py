@@ -465,6 +465,50 @@ class ReleaseGateTests(unittest.TestCase):
         self.assertEqual(r2.returncode, 1)
         self.assertIn("platform_mismatch", r2.stdout)
 
+    def test_truncated_issue_list_at_limit_is_refused(self):
+        comb = self._build_combined(make_all_reports("linux", REV_A), make_all_reports("macos", REV_A))
+        mitigated_1000 = self._write_issues([
+            {"number": i + 1, "state": "OPEN", "labels": [{"name": "critical"}, {"name": "mitigated"}]}
+            for i in range(1000)
+        ])
+        r_sim = self._run_gate("simulate", "--report", str(comb), "--revision", REV_A, "--issues", str(mitigated_1000))
+        self.assertEqual(r_sim.returncode, 1)
+        self.assertIn("issue list may be truncated", r_sim.stdout)
+        r_pr = self._run_gate("ci-verdict", "--report", str(comb), "--revision", REV_A, "--issues", str(mitigated_1000), "--event", "pull_request")
+        self.assertEqual(r_pr.returncode, 1)
+
+        mitigated_999 = self._write_issues([
+            {"number": i + 1, "state": "OPEN", "labels": [{"name": "critical"}, {"name": "mitigated"}]}
+            for i in range(999)
+        ])
+        r_ok = self._run_gate("simulate", "--report", str(comb), "--revision", REV_A, "--issues", str(mitigated_999))
+        self.assertEqual(r_ok.returncode, 0)
+
+    def test_ci_verdict_critical_issue_policy_by_event(self):
+        comb = self._build_combined(make_all_reports("linux", REV_A), make_all_reports("macos", REV_A))
+        open_iss = self._write_issues([{"number": 42, "state": "OPEN", "labels": [{"name": "critical"}]}])
+
+        # simulate always refuses
+        r_sim = self._run_gate("simulate", "--report", str(comb), "--revision", REV_A, "--issues", str(open_iss))
+        self.assertEqual(r_sim.returncode, 1)
+        self.assertIn("#42", r_sim.stdout)
+
+        # pull_request treats critical_issue as expected refusal
+        r_pr = self._run_gate("ci-verdict", "--report", str(comb), "--revision", REV_A, "--issues", str(open_iss), "--event", "pull_request")
+        self.assertEqual(r_pr.returncode, 0)
+        self.assertIn("EXPECTED_SIMULATION_REFUSAL [critical_issue]", r_pr.stdout)
+
+        # push, workflow_dispatch, and omitted event keep critical_issue unexpected
+        for extra in (("--event", "push"), ("--event", "workflow_dispatch"), ()):
+            r_other = self._run_gate("ci-verdict", "--report", str(comb), "--revision", REV_A, "--issues", str(open_iss), *extra)
+            self.assertEqual(r_other.returncode, 1)
+            self.assertIn("UNEXPECTED_REFUSAL [critical_issue]", r_other.stderr)
+
+        # unreadable issues stay unexpected even on pull_request
+        r_bad = self._run_gate("ci-verdict", "--report", str(comb), "--revision", REV_A, "--issues", str(self.tmp / "absent.json"), "--event", "pull_request")
+        self.assertEqual(r_bad.returncode, 1)
+        self.assertIn("issues_unreadable", r_bad.stderr)
+
     def test_runs_under_faked_darwin_arm64_platform(self):
         with mock.patch.object(common, "os_key", return_value="macos"), mock.patch.object(
             common, "platform_info", return_value={"os": "darwin", "arch": "arm64", "os_version": "15.8.3"}
