@@ -429,6 +429,7 @@ def run_png_once(attempt, bins, width, height, expected_bytes, env, external_san
                 code, out, err, dur_s, _ = png_system.run_once(argv, env)
                 duration_ms = round(dur_s * 1000.0, 3)
         except subprocess.TimeoutExpired:
+            leftover = bsys.live_processes_of([bins["headless"], bins["renderer"]])
             return {
                 "attempt": attempt,
                 "exit_code": -1,
@@ -438,8 +439,9 @@ def run_png_once(attempt, bins, width, height, expected_bytes, env, external_san
                 "output_written": False,
                 "pixels_matched": False,
                 "mismatched_pixels": width * height,
-                "no_leftover_processes": True,
+                "no_leftover_processes": leftover == [],
             }
+        no_leftover = bsys.live_processes_of([bins["headless"], bins["renderer"]]) == []
 
         out_lines = [l for l in out.decode("utf-8", "replace").splitlines() if l.strip()]
         err_lines = [l for l in err.decode("utf-8", "replace").splitlines() if l.strip()]
@@ -461,7 +463,7 @@ def run_png_once(attempt, bins, width, height, expected_bytes, env, external_san
             "pixels_matched": False,
             "mismatched_pixels": width * height,
             "decoded_png_sha": None,
-            "no_leftover_processes": True,
+            "no_leftover_processes": no_leftover,
         }
         if memory:
             sample["peak_rss_bytes"] = peak_rss

@@ -194,6 +194,31 @@ def discover_run_pids(root_pid, mark, os_key):
     return sorted(found), direct_children
 
 
+def live_processes_of(paths):
+    """Pids of live processes whose command starts with one of the given
+    absolute binary paths, followed by a space or the end of the line.
+
+    Zombies never count. Returns None when `ps` fails. The isolated PNG
+    renderer starts with an empty environment, so an environment mark cannot
+    find it; the command line is the only trace left outside the app.
+    """
+    rc, out = _run_text(["ps", "-axo", "pid=,stat=,command="])
+    if rc != 0:
+        return None
+    wanted = [str(p) for p in paths]
+    found = []
+    for line in out.splitlines():
+        parts = line.split(None, 2)
+        if len(parts) < 3 or not parts[0].isdigit():
+            continue
+        pid, state, command = int(parts[0]), parts[1], parts[2]
+        if state.startswith("Z"):
+            continue
+        if any(command == w or command.startswith(w + " ") for w in wanted):
+            found.append(pid)
+    return found
+
+
 def verify_desktop_renderer_external(desktop_pid, renderer_pid, expected_frame_bytes, os_key):
     """Independently verify renderer confinement and frame delivery from outside."""
     all_pids, direct_children = discover_run_pids(desktop_pid, None, os_key)

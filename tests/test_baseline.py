@@ -625,6 +625,62 @@ class PngAuditEvidenceTest(unittest.TestCase):
         self.assertEqual(by_id["png-memory"]["sandbox_evidence"], "controller_only")
 
 
+class LiveProcessesOfTest(unittest.TestCase):
+    PS_SAMPLE = (
+        "  100 Ss   /usr/bin/sleep 30\n"
+        "  101 Z    /usr/bin/sleeper 30\n"
+        "  102 S    /tmp/dir/tool --flag value\n"
+        "  103 S    /tmp/dir/tool-longer arg\n"
+        "  104 RN   /tmp/dir/tool\n"
+        "  105 S    /tmp/other/tool arg\n"
+    )
+
+    def test_parser_live_zombie_prefix_and_failure(self):
+        with mock.patch.object(bsys, "_run_text", return_value=(0, self.PS_SAMPLE)):
+            self.assertEqual(bsys.live_processes_of(["/tmp/dir/tool"]), [102, 104])
+            self.assertEqual(bsys.live_processes_of(["/tmp/dir/tool", "/tmp/other/tool"]), [102, 104, 105])
+            self.assertEqual(bsys.live_processes_of(["/usr/bin/sleep"]), [100])
+            # The zombie is skipped even when it is the only match.
+            self.assertEqual(bsys.live_processes_of(["/usr/bin/sleeper"]), [])
+        with mock.patch.object(bsys, "_run_text", return_value=(1, "")):
+            self.assertIsNone(bsys.live_processes_of(["/tmp/dir/tool"]))
+        with mock.patch.object(bsys, "_run_text", return_value=(-1, "")):
+            self.assertIsNone(bsys.live_processes_of(["/tmp/dir/tool"]))
+
+    def test_copied_executable_reported_while_running_not_after(self):
+        source = shutil.which("sleep")
+        if not source:
+            self.skipTest("no sleep binary available")
+        with tempfile.TemporaryDirectory(prefix="baseline-leftover-") as tmp:
+            exe = Path(tmp) / "sleeper"
+            shutil.copyfile(source, exe)
+            exe.chmod(0o755)
+            proc = subprocess.Popen(
+                [str(exe), "10"], stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            try:
+                found = []
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline:
+                    found = bsys.live_processes_of([str(exe)]) or []
+                    if proc.pid in found:
+                        break
+                    time.sleep(0.05)
+                self.assertEqual(found, [proc.pid])
+            finally:
+                proc.kill()
+                proc.wait()
+            gone = ["still there"]
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                gone = bsys.live_processes_of([str(exe)]) or []
+                if not gone:
+                    break
+                time.sleep(0.05)
+            self.assertEqual(gone, [])
+
+
 class RealHarnessUnconfinedRendererTest(unittest.TestCase):
     """Real end-to-end negative test: substituted unconfined renderer -> 0 valid runs."""
 
