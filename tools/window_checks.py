@@ -232,32 +232,48 @@ def parse_event_line(line):
     return obj
 
 
+def _count(value):
+    return type(value) is int and value >= 0
+
+
+# Every key an event may have, with a check of its value: text never passes.
 EVENT_KEYS = {
-    "open": {"w", "h", "scale_milli"},
-    "first_frame": {"focused", "gpu_us", "field_pt"},
-    "first_char": {"len"},
-    "resize": {"w", "h", "scale_milli"},
-    "close": {"reason"},
+    "open": {"w": _count, "h": _count, "scale_milli": _count},
+    "first_frame": {
+        "focused": lambda v: type(v) is bool,
+        "gpu_us": _count,
+        "field_pt": lambda v: isinstance(v, list) and len(v) == 4 and all(map(_count, v)),
+    },
+    "first_char": {"len": _count},
+    "resize": {"w": _count, "h": _count, "scale_milli": _count},
+    "close": {"reason": lambda v: v in ("closed", "display_lost")},
 }
 
 
-CLOSE_REASONS = {"closed", "display_lost"}
+# The ui library and, without a GPU, Mesa write these to stderr. The report never keeps their text.
+LIBRARY_PREFIXES = ("ui ", "libEGL warning: ")
+
+
+def event_is_safe(line):
+    obj = parse_event_line(line)
+    checks = EVENT_KEYS.get(obj["event"]) if obj else None
+    return checks is not None and all(
+        key in ("event", "t_ms") or (key in checks and checks[key](value))
+        for key, value in obj.items())
 
 
 def log_leaks_typed_text(lines, typed):
     """Reject unexpected output before copying anything into a report.
 
-    After typing, the app has nothing to say on stderr, so any line of its own fails.
+    After typing, the app may print only events and known library diagnostics.
     """
     leaks = []
     for line in lines:
         s = line.strip()
-        if typed and (s == typed or s.startswith("desktop:") or (len(typed) > 1 and typed in line)):
+        if s.startswith("{"):
+            bad = not event_is_safe(s)
+        else:
+            bad = bool(typed) and bool(s) and not s.startswith(LIBRARY_PREFIXES)
+        if bad or (len(typed) > 1 and typed in line):
             leaks.append(line)
-        elif s.startswith("{"):
-            obj = parse_event_line(s)
-            if (not obj or obj["event"] not in EVENT_KEYS
-                    or obj.keys() - {"event", "t_ms"} - EVENT_KEYS[obj["event"]]
-                    or obj.get("reason", "closed") not in CLOSE_REASONS):
-                leaks.append(line)
     return leaks

@@ -81,11 +81,16 @@ priv fn draw(s: WinState, mut v: ui.View<Msg>) {
     }
 }
 
-priv fn emit_line(line: str) needs { std.sys.Stdio } {
+/// False when stdout did not take the line; the caller then closes and fails.
+priv fn emit_line(line: str) -> bool needs { std.sys.Stdio } {
     let out = line.clone()
     out.push("\n")
-    std.sys.Stdio.write_out(out) catch {
-        std.sys.IoError { .. } => std.sys.Stdio.eprintln("desktop: stdout_write_failed")
+    match try std.sys.Stdio.write_out(out) {
+        .Ok(_) => true
+        .Err(_) => {
+            std.sys.Stdio.eprintln("desktop: stdout_write_failed")
+            false
+        }
     }
 }
 
@@ -147,17 +152,19 @@ priv fn run_window_probe() -> u8 needs { ui.WindowHost, std.sys.Stdio } {
     }
     let opened = false
     let display_lost = false
+    let output_ok = true
     let close_reason = "exit"
     let running = true
     while running {
         if !opened && vw_pt > 0.0 && vh_pt > 0.0 {
             opened = true
-            emit_line("{\"event\":\"open\",\"t_ms\":${elapsed_ms(std.perf.now_ns(), start_ns)},\"w\":${(vw_pt + 0.5).to_i64()},\"h\":${(vh_pt + 0.5).to_i64()},\"scale_milli\":${to_milli(scale)}}")
+            output_ok = output_ok && emit_line("{\"event\":\"open\",\"t_ms\":${elapsed_ms(std.perf.now_ns(), start_ns)},\"w\":${(vw_pt + 0.5).to_i64()},\"h\":${(vh_pt + 0.5).to_i64()},\"scale_milli\":${to_milli(scale)}}")
             let focused = w.focused() == field_id
             let fr = w.rect_of(field_id) ?? ui.Rect.new(0.0, 0.0, 0.0, 0.0)
             let ff_ns = std.perf.now_ns()
-            emit_line("{\"event\":\"first_frame\",\"t_ms\":${elapsed_ms(ff_ns, start_ns)},\"focused\":${if focused { "true" } else { "false" }},\"gpu_us\":${gpu_us},\"field_pt\":[${fr.x.to_i64()},${fr.y.to_i64()},${fr.w.to_i64()},${fr.h.to_i64()}]}")
+            output_ok = output_ok && emit_line("{\"event\":\"first_frame\",\"t_ms\":${elapsed_ms(ff_ns, start_ns)},\"focused\":${if focused { "true" } else { "false" }},\"gpu_us\":${gpu_us},\"field_pt\":[${fr.x.to_i64()},${fr.y.to_i64()},${fr.w.to_i64()},${fr.h.to_i64()}]}")
         }
+        if !output_ok { break }
         let n = {
             let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev, 0u64, 16u64)
             sh.poll_window(16u64, mut into, mut w, text_sys)
@@ -192,13 +199,13 @@ priv fn run_window_probe() -> u8 needs { ui.WindowHost, std.sys.Stdio } {
 
         if app.first_char_pending {
             app.first_char_pending = false
-            emit_line("{\"event\":\"first_char\",\"t_ms\":${elapsed_ms(app.first_char_ns, start_ns)},\"len\":${app.first_char_len}}")
+            output_ok = output_ok && emit_line("{\"event\":\"first_char\",\"t_ms\":${elapsed_ms(app.first_char_ns, start_ns)},\"len\":${app.first_char_len}}")
         }
 
         if opened && resize_pending {
             let (_, _, s2) = effective_display_scale(sh)
             scale = s2
-            emit_line("{\"event\":\"resize\",\"t_ms\":${elapsed_ms(std.perf.now_ns(), start_ns)},\"w\":${vw_pt.to_i64()},\"h\":${vh_pt.to_i64()},\"scale_milli\":${to_milli(scale)}}")
+            output_ok = output_ok && emit_line("{\"event\":\"resize\",\"t_ms\":${elapsed_ms(std.perf.now_ns(), start_ns)},\"w\":${vw_pt.to_i64()},\"h\":${vh_pt.to_i64()},\"scale_milli\":${to_milli(scale)}}")
         }
 
         let kind = w.step_with(app, mut sh, text_sys, draw)
@@ -208,10 +215,10 @@ priv fn run_window_probe() -> u8 needs { ui.WindowHost, std.sys.Stdio } {
     }
 
     sh.close()
-    emit_line("{\"event\":\"close\",\"t_ms\":${elapsed_ms(std.perf.now_ns(), start_ns)},\"reason\":\"$close_reason\"}")
+    output_ok = output_ok && emit_line("{\"event\":\"close\",\"t_ms\":${elapsed_ms(std.perf.now_ns(), start_ns)},\"reason\":\"$close_reason\"}")
     if display_lost {
         std.sys.Stdio.eprintln("desktop: display_lost")
         return 1u8
     }
-    0u8
+    if output_ok { 0u8 } else { 1u8 }
 }

@@ -5,9 +5,9 @@ rejection, and the PNG round trip. Pure Python: no compiler, no display.
 """
 
 import os
-import signal
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -89,7 +89,11 @@ class TypedTextLeakTestCase(unittest.TestCase):
         self.assertEqual(window_probe.log_leaks_typed_text(lines, "secret"), [])
 
     def test_app_text_on_stderr_or_in_the_close_reason_is_rejected(self):
-        for line in ("desktop: field text is a", '{"event":"close","t_ms":1,"reason":"a"}'):
+        for line in ("desktop: field text is a", "typed: a",
+                     '{"event":"close","t_ms":1,"reason":"a"}',
+                     '{"event":"first_frame","t_ms":1,"gpu_us":"a"}',
+                     '{"event":"first_frame","t_ms":1,"field_pt":[1,2,3,"a"]}',
+                     '{"event":"first_char","t_ms":1,"len":true}'):
             self.assertEqual(window_probe.log_leaks_typed_text([line], TYPED_CHAR), [line])
         # The no-display case types nothing and needs this diagnostic.
         self.assertEqual(window_probe.log_leaks_typed_text(["desktop: window_unavailable"], ""), [])
@@ -167,6 +171,8 @@ class WindowCaseTests(unittest.TestCase):
                 mock.patch.object(window_probe.common, "exit_on_signals"), \
                 mock.patch.object(window_probe, "build_app"), \
                 mock.patch.object(window_probe, "App") as app, \
+                mock.patch.object(window_probe, "extra_argument", return_value={
+                    "id": "extra_argument", "outcome": "passed"}), \
                 mock.patch.object(macwin, "focus_app", side_effect=macwin.MacWinError(
                     "tcc_accessibility", "not allowed assistive access")), \
                 mock.patch("builtins.print"):
@@ -174,7 +180,8 @@ class WindowCaseTests(unittest.TestCase):
             self.assertEqual(window_probe.main(["--out", d]), 3)
             report = json.loads((Path(d) / "window.json").read_text())
             self.assertEqual(report["outcome"], "untested")
-            self.assertEqual([case["outcome"] for case in report["cases"]], ["untested"] * 4)
+            self.assertEqual([case["outcome"] for case in report["cases"]],
+                             ["untested"] * 3 + ["passed", "untested"])
             self.assertEqual(app.return_value.kill.call_count, 2)
 
     def test_build_failure_removes_only_previous_window_evidence(self):
@@ -200,17 +207,36 @@ class WindowCaseTests(unittest.TestCase):
                 window_probe.App.wait_exit(app)
 
 
-    @unittest.skipUnless(sys.platform == "linux", "reads /proc")
-    def test_detached_child_without_our_output_fails(self):
-        script = "setsid sleep 30 >/dev/null 2>&1 </dev/null & exit 2"
-        app = window_probe.App(["/bin/sh", "-c", script], window_probe.common.child_env())
+    def test_failed_xvfb_run_leaves_no_old_evidence(self):
+        with tempfile.TemporaryDirectory() as d:
+            out = Path(d)
+            (out / "screens").mkdir()
+            files = [out / "window.json", out / "screens/old.png"]
+            for path in files:
+                path.touch()
+            with mock.patch.object(window_probe.common, "os_key", return_value="linux"), \
+                    mock.patch.object(window_probe.common, "exit_on_signals"), \
+                    mock.patch.dict(os.environ, {window_probe.XVFB_GUARD: ""}), \
+                    mock.patch.object(window_probe, "reexec_under_xvfb", return_value=3):
+                self.assertEqual(window_probe.main(["--out", d]), 3)
+            self.assertEqual([path.exists() for path in files], [False, False])
+
+    def test_detached_child_without_our_output_fails_and_is_stopped(self):
+        # Python, because macOS hides the environment of its own /bin/sleep.
+        script = ("import subprocess, sys; n = subprocess.DEVNULL; subprocess.Popen([sys.executable, '-c', "
+                  "'import time; time.sleep(30)'], stdin=n, stdout=n, stderr=n, start_new_session=True)")
+        app = window_probe.App([sys.executable, "-c", script], window_probe.common.child_env())
         try:
             with self.assertRaisesRegex(RuntimeError, "still running"):
                 app.wait_exit()
         finally:
-            for pid in window_probe.processes_with_mark(app.mark):
-                os.kill(pid, signal.SIGKILL)
             app.kill()
+            app.proc.stdout.close()
+            app.proc.stderr.close()
+        deadline = time.monotonic() + 5
+        while window_probe.processes_with_mark(app.mark) and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertEqual(window_probe.processes_with_mark(app.mark), [])
 
 
 class ChangedColumnBandTestCase(unittest.TestCase):

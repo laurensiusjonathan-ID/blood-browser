@@ -22,7 +22,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError
         std.sys.Stdio.write_out(dump(f).view_of())?
         return 0
     }
-    if !a.is_empty() && a[0] != "--window-probe" {
+    if !a.is_empty() && !(a.len() == 1 && a[0] == "--window-probe") {
         std.sys.Stdio.eprintln("usage: browser.desktop [--dump-pattern | --window-probe]")
         return 2
     }

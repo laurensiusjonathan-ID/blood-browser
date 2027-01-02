@@ -74,8 +74,16 @@ def processes_in_group(pgid):
 
 
 def processes_with_mark(mark, proc=Path("/proc")):
-    """Live process ids started with `mark` in their environment (Linux), in any session."""
+    """Live process ids started with `mark` in their environment, in any session.
+
+    macOS hides the environment of Apple's own protected programs, so a
+    detached /bin/sleep, for example, is not found there.
+    """
     found = []
+    if common.os_key() == "macos":
+        listing = subprocess.run(["ps", "-A", "-E", "-ww", "-o", "pid=,command="],
+                                 capture_output=True, timeout=10, check=True)
+        return [int(line.split()[0]) for line in listing.stdout.splitlines() if mark.encode() in line]
     for entry in proc.iterdir():
         try:
             if entry.name.isdigit() and mark.encode() in (entry / "environ").read_bytes().split(b"\0"):
@@ -131,7 +139,7 @@ class App:
         self._t_err.join(timeout=2.0)
         if self._t_out.is_alive() or self._t_err.is_alive():
             raise RuntimeError("a process still holds the app's output")
-        if common.os_key() == "linux" and processes_with_mark(self.mark):
+        if processes_with_mark(self.mark):
             raise RuntimeError("a process started by the app is still running")
         leaks = log_leaks_typed_text(self.lines + self.err_lines, typed)
         if leaks:
@@ -139,11 +147,17 @@ class App:
         return rc
 
     def kill(self):
+        """Stop the app, its group and any child that left the group."""
         try:
             os.killpg(self.proc.pid, signal.SIGKILL)
         except ProcessLookupError:
             pass
         self.proc.wait()
+        for pid in processes_with_mark(self.mark):
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
 
 
 def sizes_match(open_ev, window_size, resized_size, scale):
@@ -349,6 +363,42 @@ def linux_no_display(name, env_overrides, display_present):
         app.kill()
 
 
+def extra_argument():
+    """A second argument must be refused, not ignored."""
+    app = App([str(BIN_PATH), "--window-probe", "--dump-pattern"], common.child_env())
+    case = {"id": "extra_argument", "requirement": "E00-REQ-06", "expected": "exit 2 with the usage line",
+            "outcome": "failed"}
+    try:
+        rc = app.wait_exit()
+        usage = len(app.err_lines) == 1 and app.err_lines[0].startswith("usage: ")
+        case["observed"] = {"exit_rc": rc, "usage": usage, "stdout_lines": len(app.lines)}
+        if rc == 2 and usage and not app.lines:
+            case["outcome"] = "passed"
+    except Exception as e:
+        case["observed"] = {"error": str(e)}
+    finally:
+        app.kill()
+    return case
+
+
+def linux_stdout_full():
+    """Events that cannot be written close the window and fail."""
+    case = {"id": "stdout_full", "requirement": "E00-REQ-06",
+            "expected": "stdout on /dev/full: exit 1 with 'desktop: stdout_write_failed'", "outcome": "failed"}
+    env = common.child_env({k: os.environ[k] for k in ("DISPLAY", "XAUTHORITY") if os.environ.get(k)})
+    try:
+        with open("/dev/full", "wb") as full:
+            done = subprocess.run([str(BIN_PATH), "--window-probe"], stdout=full, stderr=subprocess.PIPE,
+                                  env=env, timeout=10)
+        lines = done.stderr.decode("utf-8", "replace").splitlines()
+        case["observed"] = {"exit_rc": done.returncode, "diagnostic": "desktop: stdout_write_failed" in lines}
+        if done.returncode == 1 and case["observed"]["diagnostic"]:
+            case["outcome"] = "passed"
+    except (OSError, subprocess.SubprocessError) as e:
+        case["observed"] = {"error": type(e).__name__}
+    return case
+
+
 def linux_display_lost():
     import x11
 
@@ -390,6 +440,8 @@ def run_linux(out_dir, screens_dir):
             cases.append(case)
             events.extend({"run": tag, **e} for e in evs)
         cases.append(typed_characters_differ(cases, glyphs))
+        cases.append(extra_argument())
+        cases.append(linux_stdout_full())
         cases.append(linux_no_display("display_unset", {}, display_present=False))
         cases.append(linux_no_display("display_bad", {"DISPLAY": ":9999"}, display_present=True))
     finally:
@@ -545,6 +597,7 @@ def run_macos(out_dir, screens_dir):
         cases.append(case)
         events.extend({"run": tag, **e} for e in evs)
     cases.append(typed_characters_differ(cases, glyphs))
+    cases.append(extra_argument())
     cases.append({
         "id": "req06_no_window_server",
         "requirement": "E00-REQ-06",
@@ -613,9 +666,6 @@ def main(argv=None):
     args = parser.parse_args(argv)
 
     os_key = common.os_key()
-    if os_key == "linux" and os.environ.get(XVFB_GUARD) != "1":
-        return reexec_under_xvfb(argv if argv is not None else sys.argv[1:])
-
     out_dir = Path(args.out) if args.out else common.ROOT / "out" / os_key
     screens_dir = out_dir / "screens"
     screens_dir.mkdir(parents=True, exist_ok=True)
@@ -623,6 +673,9 @@ def main(argv=None):
     (out_dir / "window.json").unlink(missing_ok=True)
     for path in screens_dir.glob("*.png"):
         path.unlink()
+    # After the cleanup, so that a failing xvfb-run leaves no old evidence.
+    if os_key == "linux" and os.environ.get(XVFB_GUARD) != "1":
+        return reexec_under_xvfb(argv if argv is not None else sys.argv[1:])
     build_app()
     if os_key == "linux":
         cases, events = run_linux(out_dir, screens_dir)
