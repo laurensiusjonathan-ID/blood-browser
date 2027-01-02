@@ -129,6 +129,10 @@ def _check_one_platform(os_name, plat, expected_revision, allow_smoke_baseline, 
 
     want_plat_os = pr.EXPECTED_PLATFORM_OS[os_name]
     pinfo = plat.get("platform")
+    if pinfo is None and plat.get("outcome") != "passed":
+        why = plat.get("reason")
+        if isinstance(why, str) and why.strip():
+            return [_reason("platform_not_passed", f"{os_name}: {why}", os=os_name)]
     if not isinstance(pinfo, dict) or pinfo.get("os") != want_plat_os:
         got_os = pinfo.get("os") if isinstance(pinfo, dict) else None
         return [_reason("platform_mismatch", f"{os_name}: platform.os is {got_os!r}, expected {want_plat_os!r}", os=os_name)]

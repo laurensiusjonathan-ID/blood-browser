@@ -756,6 +756,32 @@ class PlatformReportTests(unittest.TestCase):
             rep = pr.build_platform_report("linux", REV_A, d)
             self.assertEqual(rep["checks"]["baseline"]["outcome"], "failed", f"full {label} did not fail")
 
+    def test_malformed_case_after_untested_resets_lists_and_combine_keeps_other_checks(self):
+        reports = make_all_reports("linux", REV_A)
+        reports["window"]["cases"] = [
+            {"id": "window_open", "requirement": "E00-REQ-05", "expected": "ok", "observed": "no", "outcome": "untested"},
+            {"not_a_valid_case": True},
+        ]
+        reports["window"]["outcome"] = "untested"
+        write_report_dir(self.tmp / "mcase", reports)
+        rep = pr.build_platform_report("linux", REV_A, self.tmp / "mcase")
+        win = rep["checks"]["window"]
+        self.assertEqual(win["outcome"], "failed")
+        self.assertEqual(win["reason"], "malformed case at index 1")
+        self.assertEqual(win["case_counts"]["total"], 0)
+        self.assertEqual(win["case_ids"], [])
+        self.assertEqual(win["failed_cases"], [])
+        self.assertEqual(win["untested_cases"], [])
+        self.assertEqual(win["not_applicable_cases"], [])
+
+        lp = self.tmp / "mcase_l.json"
+        lp.write_text(json.dumps(rep))
+        comb = pr.combine_platform_reports(REV_A, linux_path=lp, platform_jobs_result="success")
+        self.assertEqual(len(comb["platforms"]["linux"]["checks"]), len(pr.MANDATORY_CHECKS))
+        self.assertEqual(comb["platforms"]["linux"]["checks"]["sandbox"]["outcome"], "passed")
+        self.assertEqual(comb["platforms"]["linux"]["checks"]["window"]["outcome"], "failed")
+        self.assertEqual(comb["platforms"]["linux"]["checks"]["window"]["reason"], "malformed case at index 1")
+
     def test_runs_under_faked_darwin_arm64_platform(self):
         with mock.patch.object(common, "os_key", return_value="macos"), mock.patch.object(
             common, "platform_info", return_value={"os": "darwin", "arch": "arm64", "os_version": "15.8.3"}

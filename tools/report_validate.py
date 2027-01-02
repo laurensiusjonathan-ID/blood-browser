@@ -484,6 +484,11 @@ def _validate_check_inner(check_name, path, target_os, expected_revision, *, exp
         ):
             entry["outcome"] = "failed"
             entry["reason"] = f"malformed case at index {idx}"
+            entry["case_counts"] = _empty_counts()
+            entry["case_ids"] = []
+            entry["failed_cases"] = []
+            entry["untested_cases"] = []
+            entry["not_applicable_cases"] = []
             return entry, None
         cid = case["id"]
         if cid in seen_ids and dup_id is None:

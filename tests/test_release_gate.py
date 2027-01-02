@@ -639,6 +639,24 @@ class ReleaseGateTests(unittest.TestCase):
                 f"gate {label}: {verdict['blocking_reasons']}",
             )
 
+    def test_missing_platform_metadata_reports_platforms_own_reason(self):
+        issues = self._write_issues([])
+        # Every Linux check is stale -> platform is None, outcome is untested, reason mentions stale revision.
+        comb = self._build_combined(make_all_reports("linux", REV_B), make_all_reports("macos", REV_A))
+        res = self._run_gate("simulate", "--report", str(comb), "--revision", REV_A, "--issues", str(issues))
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("stale revision", res.stdout)
+        self.assertNotIn("platform.os is None", res.stdout)
+
+        # Forged outcome=passed with platform=None must still be refused as platform_mismatch.
+        data = json.loads(comb.read_text())
+        data["platforms"]["linux"]["outcome"] = "passed"
+        forged = self.tmp / "forged_no_plat.json"
+        forged.write_text(json.dumps(data))
+        res_f = self._run_gate("simulate", "--report", str(forged), "--revision", REV_A, "--issues", str(issues))
+        self.assertEqual(res_f.returncode, 1)
+        self.assertIn("platform_mismatch", res_f.stdout)
+
     def test_runs_under_faked_darwin_arm64_platform(self):
         with mock.patch.object(common, "os_key", return_value="macos"), mock.patch.object(
             common, "platform_info", return_value={"os": "darwin", "arch": "arm64", "os_version": "15.8.3"}
