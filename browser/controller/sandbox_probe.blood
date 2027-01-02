@@ -27,7 +27,7 @@ priv fn observe(program: str, arg: str, mode: str, origin: u64)
     )
     let out = Observation {
         mode: mode.clone(), cause: launch.cause.clone(), fault: "", sent: launch.bytes_sent,
-        dispatched: launch.dispatched, pid: 0, exit: launch.exit.clone(), abi: 0, layers: 0, reply: "",
+        dispatched: launch.dispatched, pid: launch.pid, exit: launch.exit.clone(), abi: 0, layers: 0, reply: "",
     }
     if launch.claim is .Some(c) { out.abi = c.abi; out.layers = c.layers }
     match move opened {

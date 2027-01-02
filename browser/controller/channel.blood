@@ -113,6 +113,7 @@ pub fn Channel.open(
         fail .Spawn
     }
     let child_pid = std.sys.IoChild.pid(child)
+    launch.pid = child_pid
     let channel = Channel {
         child_pid,
         child: .Some(move child),

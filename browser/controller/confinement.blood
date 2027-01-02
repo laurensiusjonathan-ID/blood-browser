@@ -16,6 +16,7 @@ const SANDBOX_FILTER_PATH: i32 = 1
 
 /// What `Channel.open` learned, also when it fails.
 pub struct Launch {
+    pub pid: u32,
     /// Why the child was refused, or "" if it was accepted. A fixed code.
     pub cause: str,
     /// Requests handed to the child while it was being opened. Always 0.
@@ -29,7 +30,7 @@ pub struct Launch {
 }
 
 pub fn Launch.new() -> Launch {
-    Launch { cause: "", dispatched: 0, bytes_sent: 0, claim: .None, exit: "" }
+    Launch { pid: 0, cause: "", dispatched: 0, bytes_sent: 0, claim: .None, exit: "" }
 }
 
 /// The running system as an `OS_*` code, or 0 if nothing here can confine on it.
