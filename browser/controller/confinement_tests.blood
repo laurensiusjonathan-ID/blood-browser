@@ -41,3 +41,10 @@ test "only the three pipes may be open" {
     assert !only_stdio(["0", "1", "3"])
     assert !only_stdio(["0", "0", "1"])
 }
+
+test "an inherited filter cannot vouch for a child that only claims confinement" {
+    assert !added_filter(CONFINED, CONFINED)
+    assert added_filter(CONFINED, "Seccomp_filters:\t0\n")
+    assert !added_filter(CONFINED, "Seccomp_filters:\tbad\n")
+    assert !added_filter("Seccomp_filters:\t1\nSeccomp_filters:\t2\n", CONFINED)
+}

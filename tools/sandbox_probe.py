@@ -3,7 +3,6 @@
 import argparse
 import errno
 import json
-import os
 import re
 import shlex
 import shutil
@@ -62,7 +61,7 @@ def operation(op, confined, control, linux):
     if linux and op not in ALLOWED:
         required = (errno.EACCES,) if op in LANDLOCK else (errno.EPERM,)
     ok = (confined["status"] == 0 and code in required and confined["live_peer"]
-          and not confined["connected"] and confined["clean"] and confined["unchanged"])
+          and confined.get("stage") != "attach" and not confined["connected"] and confined["clean"] and confined["unchanged"])
     calibrated = (control["status"] == 0 and control["errno"] == 0 and control["live_peer"]
                   and control["clean"] and control["connected"] == (op == "connect")
                   and control["unchanged"] == (op not in MUTATIONS))
@@ -97,7 +96,7 @@ def controller(bins, program, root, mode):
     rows = [json.loads(line) for line in result.stdout.splitlines()]
     for row in rows:
         pid = row["pid"]
-        row["gone"] = pid > 1 and not Path(f"/proc/{pid}").exists() if common.os_key() == "linux" else None
+        row["gone"] = row["reaped"] and not Path(f"/proc/{pid}").exists() if common.os_key() == "linux" else None
     return rows, result
 
 

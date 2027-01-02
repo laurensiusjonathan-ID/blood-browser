@@ -92,6 +92,15 @@ priv fn unconfined_cause(pid: u32, claim: [u8]) -> str needs { std.sys.Fs, Contr
     }
 }
 
+/// A container can give even our negative control Seccomp=2 and NoNewPrivs=1.
+/// Require a new filter relative to the spawning thread (Linux 5.9+, before
+/// Landlock). The count still cannot identify the contents of that filter.
+priv fn added_filter(child: str, parent: str) -> bool {
+    let before = status_field(parent, "Seccomp_filters:") ?? std.u64.MAX
+    let after = status_field(child, "Seccomp_filters:") ?? 0
+    after > before
+}
+
 priv fn linux_cause(pid: u32) -> str needs { std.sys.Fs } {
     let status = try { std.sys.Fs.read_text("/proc/$pid/status")? } catch {
         std.sys.IoError { .. } => return "status",
@@ -102,6 +111,11 @@ priv fn linux_cause(pid: u32) -> str needs { std.sys.Fs } {
     if view.no_new_privs != 1 { return "no_new_privs" }
     // 2 is SECCOMP_MODE_FILTER.
     if view.seccomp != 2 { return "seccomp" }
+    let parent = try { std.sys.Fs.read_text("/proc/thread-self/status")? } catch {
+        std.sys.IoError { .. } => return "status",
+        std.Malformed { .. } => return "status",
+    }
+    if !added_filter(status, parent) { return "seccomp" }
     let names: Vec<str> = Vec.new()
     let entries = std.sys.Fs.list("/proc/$pid/fd") catch { std.sys.IoError { .. } => return "descriptors" }
     for e in entries { names.push(e.name.clone()) }

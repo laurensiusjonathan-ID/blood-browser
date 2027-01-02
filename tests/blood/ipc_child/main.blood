@@ -221,7 +221,7 @@ priv fn never_read(h: browser.ipc.Header, body: [u8])
 
 /// One answer per request, each mode breaking exactly one rule.
 priv fn answer(mode: str, message: Message, served: u64, inherited: std.bytes.Bytes, helper: u32) -> bool
-    needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Process, ChildSys }
+    needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, ChildSys }
     fails { std.sys.IoError, browser.ipc.DecodeError, browser.ipc.LimitError, Stop }
 {
     let h = message.header

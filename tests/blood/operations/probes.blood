@@ -55,6 +55,11 @@ priv fn helper(op: str) -> i32 needs { Raw } fails { std.os.Errno } {
     }
     let status = std.sys.SpawnStatus { value: 0 }
     let _ = Raw.waitpid(pid, mut status, 0)?
+    if op == "helper_attach" && status.value != 0 {
+        // A failed attach by a helper that did start is a failed control.
+        // Keep its errno distinct from a refusal of fork itself.
+        if (status.value & 127) == 0 { return 256 + (status.value >> 8) }
+    }
     if status.value == 0 { 0 } else { -1 }
 }
 

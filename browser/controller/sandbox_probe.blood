@@ -11,6 +11,7 @@ priv struct Observation {
     dispatched: u64,
     pid: u32,
     exit: str,
+    reaped: bool,
     abi: u32,
     layers: u32,
     reply: str,
@@ -27,7 +28,7 @@ priv fn observe(program: str, arg: str, mode: str, origin: u64)
     )
     let out = Observation {
         mode: mode.clone(), cause: launch.cause.clone(), fault: "", sent: launch.bytes_sent,
-        dispatched: launch.dispatched, pid: launch.pid, exit: launch.exit.clone(), abi: 0, layers: 0, reply: "",
+        dispatched: launch.dispatched, pid: launch.pid, exit: launch.exit.clone(), abi: 0, layers: 0, reply: "", reaped: false,
     }
     if launch.claim is .Some(c) { out.abi = c.abi; out.layers = c.layers }
     match move opened {
@@ -47,6 +48,11 @@ priv fn observe(program: str, arg: str, mode: str, origin: u64)
             out.exit = summary.exit.clone()
             out.dispatched = summary.dispatched
         },
+    }
+    // Check while this controller is still alive. Reparenting on its exit
+    // could otherwise hide a zombie from the outside observer.
+    if std.os.target() is .Linux && out.pid > 1 {
+        out.reaped = !(std.sys.Fs.exists("/proc/${out.pid}") ?? true)
     }
     std.sys.Stdio.write_out(std.bytes.of_str("${std.json.encode(out)}\n").view_of()) catch {
         std.sys.IoError { .. } => std.sys.Stdio.eprintln("probe: the harness is gone"),

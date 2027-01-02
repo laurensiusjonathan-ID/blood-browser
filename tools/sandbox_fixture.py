@@ -61,6 +61,10 @@ def run(binary, op, peer, root):
         match = re.fullmatch(op.encode() + rb" (-?\d+)\n", result.stdout)
         if match:
             record["errno"] = int(match[1])
+            if op == "helper_attach":
+                record["stage"] = "fork" if 0 < record["errno"] < 256 else "attach"
+                if record["errno"] >= 256:
+                    record["errno"] -= 256
         elif op == "exec" and not result.stdout and result.stderr == b"probe: exec\n":
             # Successful exec replaces the process with /usr/bin/true.
             record["errno"] = 0

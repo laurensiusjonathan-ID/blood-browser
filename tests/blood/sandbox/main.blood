@@ -14,7 +14,7 @@ priv fn serve(c: browser.ipc.Confined, grant: str) needs { std.sys.Stdio, std.sy
             if std.sys.Stdio.read_in_max(mut buf, n)? == 0 { return }
         }
         let h = browser.ipc.decode(buf.view_of())?
-        if h.request == 2 && buf.view_of()[browser.ipc.HEADER_LEN] == 1 {
+        if h.request == 2 && h.len == 1 && buf.view_of()[browser.ipc.HEADER_LEN] == 1 {
             let empty: Vec<u8> = []
             h.op = empty[h.request]
         }
@@ -39,6 +39,6 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
             },
         }
         if a.len() == 5 { return testchild.operations.run(a) }
-        try { serve(c, a[1])?; 0 } catch { _ => 5 }
+        try { serve(c, a[1])?; 0 } catch { _ => { std.sys.Stdio.eprintln("probe: protocol failure"); 5 } }
     }
 }

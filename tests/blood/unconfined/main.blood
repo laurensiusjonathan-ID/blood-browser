@@ -13,5 +13,5 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
     try {
         testchild.operations.ready(c)?
         if std.sys.Stdio.read_in_max(mut buf, 1)? == 0 { 0 } else { 9 }
-    } catch { _ => 5 }
+    } catch { _ => { std.sys.Stdio.eprintln("probe: protocol failure"); 5 } }
 }
