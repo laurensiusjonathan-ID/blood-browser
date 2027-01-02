@@ -496,6 +496,41 @@ def read_exact(stream, count, end):
     return bytes(data)
 
 
+def low_limit_command(extra_fd, *argv):
+    # Only the launcher changes its limit. exec preserves its pid and fd 128.
+    launcher = """
+import os, resource, sys
+os.dup2(int(sys.argv[1]), 128, inheritable=True)
+_, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+resource.setrlimit(resource.RLIMIT_NOFILE, (64, hard))
+if resource.getrlimit(resource.RLIMIT_NOFILE)[0] != 64 or not os.get_inheritable(128):
+    sys.exit(1)
+os.execv(sys.argv[2], sys.argv[2:])
+"""
+    return [sys.executable, "-I", "-S", "-c", launcher, str(extra_fd), *map(str, argv)]
+
+
+def high_fd_case(binaries, data_dir, extra_fd, stderr):
+    """The fd_list child deliberately does no descriptor cleanup of its own."""
+    argv = low_limit_command(extra_fd, binaries["probe"], "hold", binaries["testchild"], data_dir, "fd_list")
+    probe = Probe(argv, common.child_env(), (extra_fd,), stderr)
+    problems = []
+    try:
+        line = probe.next()
+        if 128 not in descriptors(probe.process.pid):
+            problems.append("calibration failed: controller lacks fd 128 above RLIMIT_NOFILE 64")
+        if line["replies"] != [b"0\n1\n2\n".hex()] or descriptors(line["pid"]) != [0, 1, 2]:
+            problems.append("controller leaked descriptors to fd_list with fd 128 above RLIMIT_NOFILE 64")
+        probe.go()
+        if probe.process.wait(timeout=10) != 0:
+            problems.append("controller failed to close the low-limit channel")
+    except (RuntimeError, OSError, subprocess.SubprocessError) as error:
+        problems.append(f"controller with fd 128 above RLIMIT_NOFILE 64: {error}")
+    finally:
+        probe.stop()
+    return check_case("controller_high_fd", "E00-REQ-14", "sealed", "failed" if problems else "sealed", problems)
+
+
 def renderer_cases(renderer, reference, marker, extra_fd):
     """The renderer spoken to directly, with bytes this file builds itself.
 
@@ -507,10 +542,11 @@ def renderer_cases(renderer, reference, marker, extra_fd):
     cases = []
 
     @contextmanager
-    def start(parent):
+    def start(parent, low_limit=False):
         end = time.monotonic() + RENDERER_TIMEOUT_S
+        argv = [str(renderer), str(parent)]
         with subprocess.Popen(
-            [str(renderer), str(parent)],
+            low_limit_command(extra_fd, *argv) if low_limit else argv,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -552,6 +588,19 @@ def renderer_cases(renderer, reference, marker, extra_fd):
     if (status, out, err) != (0, b"", b""):
         problems.append(f"end of input: status {status}")
     cases.append(check_case("renderer_direct", "E00-REQ-14", "allowed", "allowed", problems))
+
+    problems = []
+    with start(os.getpid(), low_limit=True) as (process, end):
+        if read_exact(process.stdout, HEADER.size, end) != ready:
+            problems.append("renderer failed before Ready with fd 128 above RLIMIT_NOFILE 64")
+        else:
+            held = descriptors(process.pid, timeout=remaining(end))
+            if held != [0, 1, 2]:
+                problems.append(f"renderer holds {held} with fd 128 above RLIMIT_NOFILE 64")
+        out, err = process.communicate(timeout=remaining(end))
+        if (process.returncode, out, err) != (0, b"", b""):
+            problems.append(f"low-limit renderer exchange failed, status {process.returncode}")
+    cases.append(check_case("renderer_high_fd", "E00-REQ-14", "closed", "failed" if problems else "closed", problems))
 
     def refused(ident, parent, data, status_wanted, code):
         with start(parent) as (process, end):
@@ -613,6 +662,7 @@ def run_check(out_path):
                     if not linux:
                         reason = "only Linux lets a child choose its tracer (PR_SET_PTRACER)"
                         cases += [untested_case(name, "E00-REQ-16", reason) for name in LINUX_ONLY]
+                    cases.append(high_fd_case(binaries, data_dir, extra_fd, log))
                     cases += orphan_cases(binaries, data_dir, log)
                     cases += renderer_cases(binaries["renderer"], reference, marker, extra_fd)
                 except (RuntimeError, OSError, ValueError, KeyError, subprocess.SubprocessError) as error:

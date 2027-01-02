@@ -5,5 +5,5 @@ Package {
     entry: "browser.renderer.main"
     caps: [.Stdio, .Env]
     deps: [Dep { name: "engine" }, Dep { name: "browser.ipc" }]
-    ffi: Ffi { symbols: ["syscall", "prctl", "getppid", "close", "getdtablesize"] }
+    ffi: Ffi { symbols: ["syscall", "prctl", "getppid", "close", "proc_pidinfo", "getpid"] }
 }

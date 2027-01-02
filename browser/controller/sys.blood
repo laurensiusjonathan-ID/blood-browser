@@ -21,9 +21,10 @@ pub extern service ControllerSys {
     @target(os = "macos")
     fn ptrace(request: i32, pid: i32, addr: u64, data: i32) -> i32 = "ptrace";
     @target(os = "macos")
-    fn getdtablesize() -> i32 = "getdtablesize";
+    fn proc_pidinfo(pid: i32, flavor: i32, arg: u64, @ptr mut entries: [i32], size: i32) -> i32 = "proc_pidinfo";
 }
 
+const PROC_PIDLISTFDS: i32 = 1
 const SYS_CLOSE_RANGE: i64 = 436
 const CLOSE_RANGE_CLOEXEC: u32 = 4
 const F_SETFD: i32 = 2
@@ -42,9 +43,25 @@ priv fn seal_descriptors() needs { ControllerSys } fails { Fault } {
         }
         if marked != 0 { fail .Spawn }
     } else if std.os.target() is .MacOs {
-        // Most numbers are not open, so EBADF is expected.
-        for fd in 3..ControllerSys.getdtablesize() {
-            let _ = ControllerSys.fcntl(fd, F_SETFD, FD_CLOEXEC)
+        // An inherited fd can exceed even the current hard limit. Each
+        // proc_fdinfo is an i32 fd and a u32 type. A full list may be truncated.
+        let capacity: u64 = 64
+        loop {
+            let entries: Vec<i32> = Vec.filled(capacity * 2, 0)
+            let size = (capacity * 8).to_i32()
+            let n = ControllerSys.proc_pidinfo(
+                ControllerSys.getpid(), PROC_PIDLISTFDS, 0, mut entries.items.slice_mut(0, capacity * 2), size,
+            )
+            if n <= 0 || n > size || n % 8 != 0 { fail .Spawn }
+            if n < size {
+                for i in 0..(n.to_u64() / 8) {
+                    let fd = entries[i * 2]
+                    if fd < 0 || (fd >= 3 && ControllerSys.fcntl(fd, F_SETFD, FD_CLOEXEC) != 0) { fail .Spawn }
+                }
+                break
+            }
+            if capacity >= 1048576 { fail .Spawn }
+            capacity *= 2
         }
     } else {
         fail .Spawn
