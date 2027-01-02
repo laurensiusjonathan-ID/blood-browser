@@ -330,7 +330,8 @@ def _safe_detail(detail):
 
 
 def failed_case(tag, error):
-    # Never echo process output, commands or arbitrary exception text.
+    # The report holds the helper's first output line, cut and with absolute
+    # paths removed; the probe's own log line holds only names.
     observed = {"error": type(error).__name__}
     errclass = getattr(error, "errclass", None)
     if isinstance(errclass, str):

@@ -129,6 +129,36 @@ class PlatformReportTests(unittest.TestCase):
         self.assertEqual(len(win_lines), 1)
         self.assertLessEqual(len(ev.sanitize_markdown_text(hostile)), 200)
 
+    def test_failed_macos_frame_case_names_helper_and_hides_detail(self):
+        reports = make_all_reports("macos", REV_A)
+        reports["frame"]["cases"][0]["outcome"] = "failed"
+        reports["frame"]["cases"][0]["observed"] = {
+            "error": "MacWinError", "error_class": "capture_failed", "error_detail": "SECRETDETAIL"}
+        reports["frame"]["outcome"] = "failed"
+        write_report_dir(self.tmp / "macos", reports)
+        rep = pr.build_platform_report("macos", REV_A, self.tmp / "macos")
+        failed = rep["checks"]["frame"]["failed_cases"][0]
+        self.assertIn("MacWinError capture_failed", failed["reason"])
+        self.assertNotIn("SECRETDETAIL", failed["reason"])
+        self.assertEqual(rep["checks"]["frame"]["reason"],
+                         "frame_display_open_pattern: MacWinError capture_failed")
+        mpath = self.tmp / "macos.json"
+        mpath.write_text(json.dumps(rep))
+        comb = pr.combine_platform_reports(REV_A, macos_path=mpath)
+        import report_evidence as ev
+        md = ev.render_markdown_summary(comb, pr.MANDATORY_CHECKS)
+        self.assertIn("MacWinError capture_failed", md)
+        self.assertNotIn("SECRETDETAIL", md)
+
+    def test_failed_case_without_error_class_keeps_old_reason(self):
+        reports = make_all_reports("macos", REV_A)
+        reports["frame"]["cases"][0]["outcome"] = "failed"
+        reports["frame"]["cases"][0]["observed"] = {"error": "CaptureScaleError"}
+        reports["frame"]["outcome"] = "failed"
+        write_report_dir(self.tmp / "macos", reports)
+        rep = pr.build_platform_report("macos", REV_A, self.tmp / "macos")
+        self.assertEqual(rep["checks"]["frame"]["failed_cases"][0]["reason"], "CaptureScaleError")
+
     def test_dirty_tree_smoke_baseline_is_not_clean_smoke(self):
         reports = make_all_reports("linux", REV_A, smoke_baseline=True)
         reports["baseline"] = make_baseline_report("linux", REV_A, smoke=True, git_dirty=True)

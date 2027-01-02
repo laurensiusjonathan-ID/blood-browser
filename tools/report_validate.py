@@ -257,6 +257,9 @@ def _case_reason(case):
         for key in ("untested_reason", "reason", "error"):
             val = obs.get(key)
             if isinstance(val, str) and val.strip():
+                errclass = obs.get("error_class") if key == "error" else None
+                if isinstance(errclass, str) and errclass.strip():
+                    return f"{val.strip()} {errclass.strip()}"[:300]
                 return val.strip()[:300]
         probs = obs.get("problems")
         if isinstance(probs, list) and probs:
