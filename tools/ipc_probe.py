@@ -11,7 +11,8 @@ written here without using any Blood code.
 
 Synthetic data only. Nothing here shows isolation: there is no sandbox before S7.
 
-Exit codes: 0 every case passed or is marked untested, 1 otherwise.
+Exit codes: 0 passed, 1 failed, 3 untested. A case that the OS makes impossible is
+not_applicable, with the reason in `observed`; it does not count against the outcome.
 """
 
 import argparse
@@ -393,14 +394,28 @@ def check_case(ident, requirement, expected, observed, problems, effects=0):
     }
 
 
-def untested_case(ident, requirement, reason):
+EXIT_CODES = {"passed": 0, "failed": 1, "untested": 3}
+
+
+def summary(cases):
+    kinds = ("passed", "failed", "untested", "not_applicable")
+    return ", ".join(f"{sum(c['outcome'] == kind for c in cases)} {kind}" for kind in kinds)
+
+
+def finish(out_path, cases):
+    outcome = common.overall(cases)
+    common.write_report(out_path, "ipc", outcome, cases, sandbox="none (S7): synthetic data only")
+    print(f"ipc: {summary(cases)}")
+    return EXIT_CODES[outcome]
+
+
+def not_applicable_case(ident, requirement, expected, reason):
     return {
         "id": ident,
         "requirement": requirement,
-        "expected": "denied",
-        "observed": "not run",
-        "outcome": "untested",
-        "reason": reason,
+        "expected": expected,
+        "observed": f"not run: {reason}",
+        "outcome": "not_applicable",
         "privileged_effects": 0,
     }
 
@@ -446,11 +461,12 @@ def orphan_cases(binaries, data_dir, stderr):
     )
     if not linux:
         cases.append(
-            untested_case(
+            not_applicable_case(
                 "sigkill_controller_hung",
                 "E00-REQ-16",
-                "macOS has no parent-death signal: end of input is the only one, "
-                "so a hung renderer outlives a killed controller",
+                "child gone",
+                "macOS has no parent-death signal. Known limit, not measured: "
+                "a hung renderer outlives a killed controller",
             )
         )
         return cases
@@ -662,7 +678,7 @@ def run_check(out_path):
                     )
                     if not linux:
                         reason = "only Linux lets a child choose its tracer (PR_SET_PTRACER)"
-                        cases += [untested_case(name, "E00-REQ-16", reason) for name in LINUX_ONLY]
+                        cases += [not_applicable_case(name, "E00-REQ-16", "denied", reason) for name in LINUX_ONLY]
                     cases.append(high_fd_case(binaries, data_dir, extra_fd, log))
                     cases += orphan_cases(binaries, data_dir, log)
                     cases += renderer_cases(binaries["renderer"], reference, marker, extra_fd)
@@ -692,11 +708,7 @@ def run_check(out_path):
     for entry in failed:
         for problem in entry.get("problems", []):
             print(f"ipc: {entry['id']}: {problem}", file=sys.stderr)
-    outcome = "failed" if failed else "passed"
-    common.write_report(out_path, "ipc", outcome, cases, sandbox="none (S7): synthetic data only")
-    counts = {k: sum(c["outcome"] == k for c in cases) for k in ("passed", "failed", "untested")}
-    print(f"ipc: {counts['passed']} passed, {counts['failed']} failed, {counts['untested']} untested")
-    return 1 if failed else 0
+    return finish(out_path, cases)
 
 
 def main(argv=None):
