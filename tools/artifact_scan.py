@@ -77,7 +77,7 @@ SECRET_ENV_NAME_RE = re.compile(
 STATIC_RULES = (
     ("home_path", re.compile(r"(?<![A-Za-z0-9_])/(?:home|Users)/[A-Za-z0-9._-]+")),
     ("home_path", re.compile(r"(?<![A-Za-z0-9_])/root/[A-Za-z0-9._-]+")),
-    ("home_path", re.compile(r"(?<![A-Za-z0-9_])[A-Za-z]:[/\\]Users[/\\][A-Za-z0-9._-]+")),
+    ("home_path", re.compile(r"(?<![A-Za-z0-9_])[A-Za-z]:[/\\]+Users[/\\]+[A-Za-z0-9._-]+")),
     ("runner_path", re.compile(r"(?<![A-Za-z0-9_])/(?:private/)?var/folders/[A-Za-z0-9/_.-]+")),
     (
         "runner_env",

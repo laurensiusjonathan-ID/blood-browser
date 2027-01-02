@@ -1,0 +1,325 @@
+"""Offline unit tests for tools/release_gate.py (E00-S9, E00-REQ-28, E00-REQ-29)."""
+
+import ast
+import json
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "tools"))
+sys.path.insert(0, str(ROOT / "tests"))
+
+import common  # noqa: E402
+import platform_report as pr  # noqa: E402
+import release_gate as rg  # noqa: E402
+from test_platform_report import REV_A, REV_B, make_all_reports, write_report_dir  # noqa: E402
+
+
+class ReleaseGateTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="release-gate-test-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def _build_combined(self, linux_reports=None, macos_reports=None, *, revision=REV_A):
+        lpath = mpath = None
+        if linux_reports is not None:
+            ldir = self.tmp / "in_linux"
+            write_report_dir(ldir, linux_reports)
+            lpath = self.tmp / "linux.json"
+            pr.main(["build", "--os", "linux", "--revision", revision, "--in", str(ldir), "--out", str(lpath)])
+        if macos_reports is not None:
+            mdir = self.tmp / "in_macos"
+            write_report_dir(mdir, macos_reports)
+            mpath = self.tmp / "macos.json"
+            pr.main(["build", "--os", "macos", "--revision", revision, "--in", str(mdir), "--out", str(mpath)])
+        cpath = self.tmp / "combined.json"
+        cmd = ["combine", "--revision", revision, "--out", str(cpath)]
+        if lpath:
+            cmd += ["--linux", str(lpath)]
+        if mpath:
+            cmd += ["--macos", str(mpath)]
+        pr.main(cmd)
+        return cpath
+
+    def _write_issues(self, payload):
+        p = self.tmp / "issues.json"
+        if isinstance(payload, str):
+            p.write_text(payload, encoding="utf-8")
+        else:
+            p.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+        return p
+
+    def _run_gate(self, *args):
+        return subprocess.run(
+            [sys.executable, str(ROOT / "tools" / "release_gate.py"), *args],
+            capture_output=True,
+            text=True,
+        )
+
+    def test_release_gate_has_no_network_subprocess_or_token_code(self):
+        src = (ROOT / "tools" / "release_gate.py").read_text(encoding="utf-8")
+        tree = ast.parse(src)
+        forbidden = {"urllib", "http", "socket", "subprocess", "requests", "ssl", "ftplib", "smtplib"}
+        imported = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    imported.add(alias.name.split(".")[0])
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                imported.add(node.module.split(".")[0])
+        self.assertEqual(imported & forbidden, set())
+        self.assertNotIn("GITHUB_TOKEN", src)
+        self.assertNotIn("GH_TOKEN", src)
+
+    def test_everything_green_passes_gate(self):
+        combined = self._build_combined(make_all_reports("linux", REV_A), make_all_reports("macos", REV_A))
+        issues = self._write_issues([])
+        out_json = self.tmp / "sim.json"
+        res = self._run_gate(
+            "simulate", "--report", str(combined), "--revision", REV_A, "--issues", str(issues), "--json-out", str(out_json)
+        )
+        self.assertEqual(res.returncode, 0)
+        self.assertEqual(res.stdout.strip(), "simulation only: nothing was published")
+        data = json.loads(out_json.read_text())
+        self.assertTrue(data["allowed"])
+        self.assertFalse(data["published"])
+        self.assertEqual(data["blocking_reasons"], [])
+
+    def test_failing_sandbox_without_critical_issue_blocks_and_marks_failed(self):
+        linux = make_all_reports("linux", REV_A)
+        linux["sandbox"]["cases"][1]["observed"] = "allowed"
+        linux["sandbox"]["cases"][1]["outcome"] = "failed"
+        linux["sandbox"]["outcome"] = "failed"
+        combined = self._build_combined(linux, make_all_reports("macos", REV_A))
+        issues = self._write_issues([])
+
+        comb_data = json.loads(combined.read_text())
+        self.assertEqual(comb_data["platforms"]["linux"]["outcome"], "failed")
+
+        sim = self._run_gate("simulate", "--report", str(combined), "--revision", REV_A, "--issues", str(issues))
+        self.assertEqual(sim.returncode, 1)
+        self.assertIn("linux/sandbox", sim.stdout)
+        self.assertIn("failed", sim.stdout)
+
+        ci = self._run_gate("ci-verdict", "--report", str(combined), "--revision", REV_A, "--issues", str(issues), "--allow-smoke-baseline")
+        self.assertEqual(ci.returncode, 1)
+
+    def test_absent_macos_runner_blocks_and_marks_untested(self):
+        combined = self._build_combined(make_all_reports("linux", REV_A), None)
+        issues = self._write_issues([])
+
+        comb_data = json.loads(combined.read_text())
+        self.assertEqual(comb_data["platforms"]["macos"]["outcome"], "untested")
+        self.assertEqual(comb_data["platforms"]["macos"]["reason"], "runner absent")
+
+        sim = self._run_gate("simulate", "--report", str(combined), "--revision", REV_A, "--issues", str(issues))
+        self.assertEqual(sim.returncode, 1)
+        self.assertIn("macos", sim.stdout)
+        self.assertIn("runner absent", sim.stdout)
+
+        ci = self._run_gate("ci-verdict", "--report", str(combined), "--revision", REV_A, "--issues", str(issues), "--allow-smoke-baseline")
+        self.assertEqual(ci.returncode, 1)
+
+    def test_stale_revision_check_and_mismatched_combined_revision_block(self):
+        linux = make_all_reports("linux", REV_A)
+        linux["ipc"]["revision"] = REV_B
+        combined = self._build_combined(linux, make_all_reports("macos", REV_A))
+        issues = self._write_issues([])
+
+        sim = self._run_gate("simulate", "--report", str(combined), "--revision", REV_A, "--issues", str(issues))
+        self.assertEqual(sim.returncode, 1)
+        self.assertIn("stale revision", sim.stdout)
+
+        # Also test valid report for REV_A simulated against REV_B.
+        green = self._build_combined(make_all_reports("linux", REV_A), make_all_reports("macos", REV_A))
+        sim_wrong = self._run_gate("simulate", "--report", str(green), "--revision", REV_B, "--issues", str(issues))
+        self.assertEqual(sim_wrong.returncode, 1)
+        self.assertIn("revision_mismatch", sim_wrong.stdout)
+
+    def test_passed_report_with_untested_case_tampered_p95_and_skipped_check_block(self):
+        issues = self._write_issues([])
+
+        # Passed report with untested case inside
+        linux_u = make_all_reports("linux", REV_A)
+        linux_u["window"]["cases"].append({"id": "extra_untested", "requirement": "E00-REQ-06", "expected": "ok", "observed": "no", "outcome": "untested"})
+        comb_u = self._build_combined(linux_u, make_all_reports("macos", REV_A))
+        res_u = self._run_gate("simulate", "--report", str(comb_u), "--revision", REV_A, "--issues", str(issues))
+        self.assertEqual(res_u.returncode, 1)
+        self.assertIn("contradictory", res_u.stdout)
+
+        # Tampered p95
+        linux_p = make_all_reports("linux", REV_A)
+        linux_p["baseline"]["groups"]["linux_desktop"]["statistics"]["startup"]["p95_startup_to_input_ms"] = 0.5
+        comb_p = self._build_combined(linux_p, make_all_reports("macos", REV_A))
+        res_p = self._run_gate("simulate", "--report", str(comb_p), "--revision", REV_A, "--issues", str(issues))
+        self.assertEqual(res_p.returncode, 1)
+        self.assertIn("linux/baseline", res_p.stdout)
+
+        # Skipped check
+        linux_s = make_all_reports("linux", REV_A)
+        linux_s["pattern"]["outcome"] = "skipped"
+        comb_s = self._build_combined(linux_s, make_all_reports("macos", REV_A))
+        res_s = self._run_gate("simulate", "--report", str(comb_s), "--revision", REV_A, "--issues", str(issues))
+        self.assertEqual(res_s.returncode, 1)
+        self.assertIn("skipped", res_s.stdout)
+
+    def test_critical_issue_open_mitigated_and_closed(self):
+        combined = self._build_combined(make_all_reports("linux", REV_A), make_all_reports("macos", REV_A))
+
+        # Open unmitigated critical issue (gh dict label format) -> blocks with #42
+        open_iss = self._write_issues([
+            {"number": 42, "state": "OPEN", "labels": [{"name": "critical"}, {"name": "security"}]},
+        ])
+        res = self._run_gate("simulate", "--report", str(combined), "--revision", REV_A, "--issues", str(open_iss))
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("#42", res.stdout)
+        self.assertIn("critical_issue", res.stdout)
+        ci = self._run_gate("ci-verdict", "--report", str(combined), "--revision", REV_A, "--issues", str(open_iss), "--allow-smoke-baseline")
+        self.assertEqual(ci.returncode, 1)
+
+        # Open critical issue WITH mitigated label -> passes
+        mit_iss = self._write_issues([
+            {"number": 42, "state": "OPEN", "labels": [{"name": "critical"}, {"name": "mitigated"}]},
+        ])
+        res_mit = self._run_gate("simulate", "--report", str(combined), "--revision", REV_A, "--issues", str(mit_iss))
+        self.assertEqual(res_mit.returncode, 0)
+        self.assertEqual(res_mit.stdout.strip(), "simulation only: nothing was published")
+
+        # Closed critical issue without mitigated -> passes
+        closed_iss = self._write_issues([
+            {"number": 43, "state": "CLOSED", "labels": ["critical"]},
+        ])
+        res_closed = self._run_gate("simulate", "--report", str(combined), "--revision", REV_A, "--issues", str(closed_iss))
+        self.assertEqual(res_closed.returncode, 0)
+
+    def test_missing_empty_and_malformed_issue_list_block(self):
+        combined = self._build_combined(make_all_reports("linux", REV_A), make_all_reports("macos", REV_A))
+
+        # Missing file (simulates failed `gh issue list`)
+        res_missing = self._run_gate("simulate", "--report", str(combined), "--revision", REV_A, "--issues", str(self.tmp / "absent.json"))
+        self.assertEqual(res_missing.returncode, 1)
+        self.assertIn("issues_unreadable", res_missing.stdout)
+
+        # Empty file
+        empty = self._write_issues("")
+        res_empty = self._run_gate("simulate", "--report", str(combined), "--revision", REV_A, "--issues", str(empty))
+        self.assertEqual(res_empty.returncode, 1)
+        self.assertIn("issues_unreadable", res_empty.stdout)
+
+        # Corrupt JSON
+        bad = self._write_issues("{broken")
+        res_bad = self._run_gate("simulate", "--report", str(combined), "--revision", REV_A, "--issues", str(bad))
+        self.assertEqual(res_bad.returncode, 1)
+        self.assertIn("issues_unreadable", res_bad.stdout)
+
+        # Wrong JSON type (object instead of array)
+        wrong_type = self._write_issues({"issues": []})
+        res_wt = self._run_gate("simulate", "--report", str(combined), "--revision", REV_A, "--issues", str(wrong_type))
+        self.assertEqual(res_wt.returncode, 1)
+        self.assertIn("issues_malformed", res_wt.stdout)
+
+    def test_ci_verdict_distinguishes_known_limits_smoke_and_unexpected_untested(self):
+        issues = self._write_issues([])
+
+        # Normal PR run: smoke baseline on both OSes + macOS known window limit.
+        comb_pr = self._build_combined(
+            make_all_reports("linux", REV_A, smoke_baseline=True),
+            make_all_reports("macos", REV_A, smoke_baseline=True, macos_window_limit=True),
+        )
+        sim_pr = self._run_gate("simulate", "--report", str(comb_pr), "--revision", REV_A, "--issues", str(issues))
+        self.assertEqual(sim_pr.returncode, 1)
+        self.assertIn("baseline_smoke", sim_pr.stdout)
+        self.assertIn("known_limit", sim_pr.stdout)
+
+        ci_pr = self._run_gate("ci-verdict", "--report", str(comb_pr), "--revision", REV_A, "--issues", str(issues), "--allow-smoke-baseline")
+        self.assertEqual(ci_pr.returncode, 0)
+
+        # Dispatched full-baseline run does NOT allow smoke baseline.
+        ci_full_fail = self._run_gate("ci-verdict", "--report", str(comb_pr), "--revision", REV_A, "--issues", str(issues))
+        self.assertEqual(ci_full_fail.returncode, 1)
+
+        # Full baseline + macOS known window limit -> simulate refuses, ci-verdict passes.
+        comb_full = self._build_combined(
+            make_all_reports("linux", REV_A, smoke_baseline=False),
+            make_all_reports("macos", REV_A, smoke_baseline=False, macos_window_limit=True),
+        )
+        sim_full = self._run_gate("simulate", "--report", str(comb_full), "--revision", REV_A, "--issues", str(issues))
+        self.assertEqual(sim_full.returncode, 1)
+        ci_full_ok = self._run_gate("ci-verdict", "--report", str(comb_full), "--revision", REV_A, "--issues", str(issues))
+        self.assertEqual(ci_full_ok.returncode, 0)
+
+        # Unexpected macOS untested case (TCC refused window_open) -> ci-verdict MUST fail!
+        macos_tcc = make_all_reports("macos", REV_A, smoke_baseline=True, macos_window_limit=True)
+        macos_tcc["window"]["cases"][0]["outcome"] = "untested"
+        macos_tcc["window"]["cases"][0]["observed"] = {"untested_reason": "tcc_accessibility_denied"}
+        macos_tcc["window"]["outcome"] = "untested"
+        comb_tcc = self._build_combined(make_all_reports("linux", REV_A, smoke_baseline=True), macos_tcc)
+        ci_tcc = self._run_gate("ci-verdict", "--report", str(comb_tcc), "--revision", REV_A, "--issues", str(issues), "--allow-smoke-baseline")
+        self.assertEqual(ci_tcc.returncode, 1)
+        self.assertIn("window_open", ci_tcc.stderr)
+
+    def test_forged_combined_report_fields_are_rejected(self):
+        issues = self._write_issues([])
+        comb_path = self._build_combined(
+            make_all_reports("linux", REV_A, smoke_baseline=False),
+            make_all_reports("macos", REV_A, smoke_baseline=False, macos_window_limit=True),
+        )
+        base_data = json.loads(comb_path.read_text())
+
+        # 1. Forged known_limit=True on a non-known-limit untested case must fail ci-verdict.
+        forged_kl = json.loads(json.dumps(base_data))
+        forged_kl["platforms"]["macos"]["checks"]["window"]["untested_cases"].append({
+            "id": "window_open",
+            "requirement": "E00-REQ-05",
+            "reason": "forged",
+            "known_limit": True,
+        })
+        p1 = self.tmp / "forged_kl.json"
+        p1.write_text(json.dumps(forged_kl))
+        res1 = self._run_gate("ci-verdict", "--report", str(p1), "--revision", REV_A, "--issues", str(issues), "--allow-smoke-baseline")
+        self.assertEqual(res1.returncode, 1)
+
+        # 2. Forged baseline outcome=passed without stats_verified=True must block simulate.
+        forged_stat = json.loads(json.dumps(base_data))
+        forged_stat["platforms"]["macos"]["checks"]["window"]["outcome"] = "passed"
+        forged_stat["platforms"]["macos"]["checks"]["window"]["untested_cases"] = []
+        forged_stat["platforms"]["macos"]["checks"]["window"]["case_counts"]["untested"] = 0
+        forged_stat["platforms"]["macos"]["outcome"] = "passed"
+        forged_stat["outcome"] = "passed"
+        forged_stat["platforms"]["linux"]["checks"]["baseline"]["stats_verified"] = False
+        p2 = self.tmp / "forged_stat.json"
+        p2.write_text(json.dumps(forged_stat))
+        res2 = self._run_gate("simulate", "--report", str(p2), "--revision", REV_A, "--issues", str(issues))
+        self.assertEqual(res2.returncode, 1)
+        self.assertIn("check_contradictory", res2.stdout)
+
+        # 3. Forged smoke_only=True with stats_verified=False must fail ci-verdict.
+        forged_smoke = json.loads(json.dumps(base_data))
+        forged_smoke["platforms"]["linux"]["checks"]["baseline"]["outcome"] = "untested"
+        forged_smoke["platforms"]["linux"]["checks"]["baseline"]["smoke_only"] = True
+        forged_smoke["platforms"]["linux"]["checks"]["baseline"]["stats_verified"] = False
+        forged_smoke["platforms"]["linux"]["checks"]["baseline"]["untested_cases"] = [
+            {"id": "baseline-sample-requirement", "reason": "smoke"}
+        ]
+        p3 = self.tmp / "forged_smoke.json"
+        p3.write_text(json.dumps(forged_smoke))
+        res3 = self._run_gate("ci-verdict", "--report", str(p3), "--revision", REV_A, "--issues", str(issues), "--allow-smoke-baseline")
+        self.assertEqual(res3.returncode, 1)
+
+    def test_runs_under_faked_darwin_arm64_platform(self):
+        with mock.patch.object(common, "os_key", return_value="macos"), mock.patch.object(
+            common, "platform_info", return_value={"os": "darwin", "arch": "arm64", "os_version": "15.8.3"}
+        ):
+            combined = self._build_combined(make_all_reports("linux", REV_A), make_all_reports("macos", REV_A))
+            issues = self._write_issues([])
+            verdict = rg.evaluate(combined, REV_A, issues)
+            self.assertTrue(verdict["allowed"])
+
+
+if __name__ == "__main__":
+    unittest.main()
