@@ -7,6 +7,7 @@ import os
 import struct
 import sys
 import tempfile
+import time
 import unittest
 import zlib
 from pathlib import Path
@@ -63,18 +64,20 @@ class ReferenceTests(unittest.TestCase):
         conn.grab.side_effect = [platforms.Capture(1, 1, rgb, "display p3"),
                                  platforms.Capture(1, 1, rgb, "srgb")]
         with patch.object(probe.time, "sleep"):
-            shot, result, count = probe.grab_until_match(conn, [0, 0, 1, 1], rgb + b"\xff")
+            shot, result, count, settled = probe.grab_until_match(conn, [0, 0, 1, 1], rgb + b"\xff")
         self.assertEqual(count, 2)
         self.assertEqual(shot.profile, "srgb")
         self.assertEqual(result["max_diff"], 0)
+        self.assertGreaterEqual(settled, 0.0)
 
     def test_no_retry_after_deadline(self):
         conn = Mock(tolerance=0)
         conn.grab.return_value = platforms.Capture(1, 1, bytes(3))
-        with patch.object(probe.time, "monotonic", side_effect=[0, 2, 2]):
-            _, result, count = probe.grab_until_match(conn, [0, 0, 1, 1], b"\x01\0\0\xff")
+        with patch.object(probe.time, "monotonic", side_effect=[0, 2, 2, 2]):
+            _, result, count, settled = probe.grab_until_match(conn, [0, 0, 1, 1], b"\x01\0\0\xff")
         self.assertEqual(count, 1)
         self.assertEqual(result["bad_count"], 1)
+        self.assertEqual(settled, 2000.0)
 
 
 class FakeMacWin:
@@ -172,6 +175,162 @@ class FailureTests(unittest.TestCase):
             report = json.loads(data)
             self.assertEqual(report["outcome"], "failed")
             self.assertEqual([c["outcome"] for c in report["cases"]], ["failed", "passed"])
+
+
+class FakeWatchConn:
+    tolerance = 0
+    ui_scale = 1
+    scale = 1
+    watch_min_frames = 10
+
+    def __init__(self, watch, grab):
+        self.watch_result = watch
+        self.grab_shot = grab
+        self.watched_rect = None
+        self.watching = False
+
+    @contextlib.contextmanager
+    def watch(self, rect):
+        self.watched_rect = rect
+        self.watching = True
+        try:
+            yield self.watch_result
+        finally:
+            self.watching = False
+
+    def grab(self):
+        return self.grab_shot
+
+
+class FakeWatchApp:
+    def __init__(self, conn):
+        self.conn = conn
+        self.proc = Mock()
+        self.proc.poll.return_value = None
+        self.sent_during_watch = []
+
+    def send(self, line):
+        self.sent_during_watch.append(self.conn.watching)
+
+    def event(self, name, action=None, timeout=5):
+        return {"event": name, "action": action, "reason": "",
+                "frame_id": 7, "frame_sha": 11, "rect": [4, 4, 8, 8]}
+
+
+class UnchangedTests(unittest.TestCase):
+    """A refused frame visible for a moment must fail the case (E00-REQ-08)."""
+
+    SIZE = 20
+    RECT = [4, 4, 8, 8]
+
+    def make(self, watch):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        rgb = bytes(self.SIZE * self.SIZE * 3)
+        conn = FakeWatchConn(watch, platforms.Capture(self.SIZE, self.SIZE, rgb))
+        app = FakeWatchApp(conn)
+        scenario = probe.Scenario(app, conn, {"titlebar_milli": 0}, "t", Path(tmp.name))
+        scenario.step = "check"
+        return scenario, app
+
+    @staticmethod
+    def steady_watch(frames=40, changed=0):
+        first = bytes(8 * 8 * 3)
+        return platforms.Watch(frames=frames, changed_frames=changed, first=first,
+                               first_changed=b"\x09" * len(first) if changed else b"")
+
+    def run_unchanged(self, watch):
+        scenario, app = self.make(watch)
+        before = platforms.Capture(self.SIZE, self.SIZE, bytes(self.SIZE * self.SIZE * 3))
+        previous = app.event("present")
+
+        def send_and_wait():
+            app.send("bad short")
+            return app.event("rejected")
+
+        with patch.object(probe.time, "sleep"):
+            scenario.unchanged(before, self.RECT, previous, "", send_and_wait)
+        return scenario, app
+
+    def test_command_is_sent_inside_the_watch(self):
+        scenario, app = self.run_unchanged(self.steady_watch())
+        conn = scenario.conn
+        self.assertEqual(conn.watched_rect, self.RECT)
+        self.assertTrue(app.sent_during_watch)
+        self.assertFalse(conn.watching)
+
+    def test_one_changed_frame_among_many_fails(self):
+        scenario, _ = self.run_unchanged(self.steady_watch(changed=1))
+        case = scenario.cases[-1]
+        self.assertEqual(case["outcome"], "failed")
+        self.assertEqual(case["observed"]["frames_watched"], 40)
+        self.assertEqual(case["observed"]["changed_frames"], 1)
+
+    def test_no_change_passes(self):
+        scenario, _ = self.run_unchanged(self.steady_watch())
+        case = scenario.cases[-1]
+        self.assertEqual(case["outcome"], "passed")
+        self.assertEqual(case["observed"]["frames_watched"], 40)
+        self.assertEqual(case["observed"]["changed_frames"], 0)
+        self.assertEqual(case["observed"]["first_frame_changes"], [])
+
+    def test_too_few_frames_fails(self):
+        scenario, _ = self.run_unchanged(self.steady_watch(frames=5))
+        case = scenario.cases[-1]
+        self.assertEqual(case["outcome"], "failed")
+        self.assertEqual(case["observed"]["frames_watched"], 5)
+
+    def test_first_frame_differing_from_before_fails(self):
+        watch = self.steady_watch()
+        watch.first = b"\x01" * len(watch.first)
+        scenario, _ = self.run_unchanged(watch)
+        self.assertEqual(scenario.cases[-1]["outcome"], "failed")
+
+
+class BodyError(Exception):
+    pass
+
+
+class FakeRecorder:
+    """A process whose stdout already holds raw rgb24 frames."""
+
+    def __init__(self, frames):
+        self.stdout = io.BytesIO(frames)
+        self.terminated = False
+        self.killed = False
+
+    def terminate(self):
+        self.terminated = True
+
+    def wait(self, timeout=None):
+        return 0
+
+    def kill(self):
+        self.killed = True
+
+
+class LinuxWatchTests(unittest.TestCase):
+    def test_watch_stops_its_process_when_the_body_raises(self):
+        size = 4 * 4 * 3
+        recorder = FakeRecorder(bytes(size) + b"\x11" * size + bytes(size))
+        grabber = platforms.LinuxGrabber.__new__(platforms.LinuxGrabber)
+        with patch.dict(os.environ, {"DISPLAY": ":99"}), \
+                patch.object(platforms.subprocess, "Popen", return_value=recorder) as popen:
+            with self.assertRaises(BodyError):
+                with grabber.watch([0, 0, 4, 4]) as watch:
+                    deadline = time.monotonic() + 2
+                    while watch.frames < 3 and time.monotonic() < deadline:
+                        time.sleep(0.01)
+                    self.assertEqual(watch.frames, 3)
+                    self.assertEqual(watch.changed_frames, 1)
+                    self.assertEqual(watch.first_changed, b"\x11" * size)
+                    raise BodyError
+        self.assertTrue(recorder.terminated)
+        self.assertFalse(recorder.killed)
+        argv = popen.call_args[0][0]
+        self.assertIn("-video_size", argv)
+        self.assertIn("4x4", argv)
+        self.assertEqual(argv[argv.index("-i") + 1], ":99+0,0")
 
 
 if __name__ == "__main__":
