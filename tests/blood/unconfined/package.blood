@@ -1,0 +1,6 @@
+Package {
+    name: "testchild.unconfined"
+    entry: "testchild.unconfined.main"
+    caps: [.Env, .Stdio, .Fs]
+    deps: [Dep { name: "browser.ipc" }, Dep { name: "testchild.operations", caps: [.Fs, .Stdio], allow_ffi: true }]
+}

@@ -1,0 +1,17 @@
+/// Separate negative control. With a controller, lie in Ready and wait.
+namespace testchild.unconfined
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
+    let a = std.os.args()
+    if a.len() == 5 {
+        provide { testchild.operations.Raw } { return testchild.operations.run(a) }
+    }
+    let linux = std.os.target() is .Linux
+    let c = browser.ipc.Confined { os: if linux { 1 } else { 2 }, layers: if linux { 31 } else { 41 }, abi: if linux { 1 } else { 0 } }
+    if a.len() == 2 && a[1] == "wrong" { c.layers = 0 }
+    let buf = std.bytes.Bytes.new()
+    try {
+        testchild.operations.ready(c)?
+        if std.sys.Stdio.read_in_max(mut buf, 1)? == 0 { 0 } else { 9 }
+    } catch { _ => 5 }
+}

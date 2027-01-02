@@ -1,0 +1,6 @@
+Package {
+    name: "testchild.sandbox"
+    entry: "testchild.sandbox.main"
+    caps: [.Env, .Stdio, .Fs]
+    deps: [Dep { name: "browser.ipc" }, Dep { name: "browser.sandbox", allow_ffi: true }, Dep { name: "testchild.operations", caps: [.Fs, .Stdio], allow_ffi: true }]
+}

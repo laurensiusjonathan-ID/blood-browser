@@ -1,0 +1,44 @@
+namespace testchild.sandbox
+
+/// In session tests reply with only the results of reading this grant and
+/// the old grant. Wait for the next request to crash or for EOF.
+priv fn serve(c: browser.ipc.Confined, grant: str) needs { std.sys.Stdio, std.sys.Fs }
+    fails { std.sys.IoError, browser.ipc.LimitError, browser.ipc.DecodeError }
+{
+    testchild.operations.ready(c)?
+    loop {
+        let buf = std.bytes.Bytes.new()
+        loop {
+            let n = browser.ipc.missing(buf.view_of())?
+            if n == 0 { break }
+            if std.sys.Stdio.read_in_max(mut buf, n)? == 0 { return }
+        }
+        let h = browser.ipc.decode(buf.view_of())?
+        if h.request == 2 {
+            let empty: Vec<u8> = []
+            h.op = empty[h.request]
+        }
+        let own = std.sys.Fs.read_text("$grant/hello") ?? ""
+        let old = std.sys.Fs.read_text("$grant/../old/hello") ?? ""
+        let reply: Vec<u8> = [if own == "fixture" { 1 } else { 0 }, if old == "fixture" { 1 } else { 0 }]
+        h.kind = .Reply
+        std.sys.Stdio.write_out(browser.ipc.encode(h, reply.view_of())?.view_of())?
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
+    let a = std.os.args()
+    if a.len() != 2 && a.len() != 5 { return 2 }
+    provide { browser.sandbox.SandboxSys, testchild.operations.Raw } {
+        let policy = browser.sandbox.Policy { parent: std.num.parse_u64(a[0]) ?? 0, grant: .Some(a[1].clone()) }
+        let c = browser.sandbox.confine(policy) catch {
+            browser.sandbox.ConfineError { layer, errno, detail } => {
+                std.sys.Stdio.eprintln("${browser.ipc.CODE_CONFINE}$layer")
+                std.sys.Stdio.eprintln("errno=$errno $detail")
+                return 3
+            },
+        }
+        if a.len() == 5 { return testchild.operations.run(a) }
+        try { serve(c, a[1])?; 0 } catch { _ => 5 }
+    }
+}
