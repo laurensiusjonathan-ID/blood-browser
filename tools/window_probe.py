@@ -77,7 +77,8 @@ def processes_with_mark(mark, proc=Path("/proc")):
     """Live process ids started with `mark` in their environment, in any session.
 
     macOS hides the environment of Apple's own protected programs, so a
-    detached /bin/sleep, for example, is not found there.
+    detached /bin/sleep, for example, is not found there. On both systems a
+    child started with a cleared environment is not found either.
     """
     found = []
     if common.os_key() == "macos":
@@ -100,11 +101,11 @@ def processes_with_mark(mark, proc=Path("/proc")):
 class App:
     """The browser.desktop probe process with line-buffered capture."""
 
-    def __init__(self, argv, env):
+    def __init__(self, argv, env, stdout=subprocess.PIPE):
         # Inherited by every child, also by one that leaves the group and closes its output.
         self.mark = f"{RUN_MARK}={uuid.uuid4().hex}"
         self.proc = subprocess.Popen(
-            argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1,
+            argv, stdout=stdout, stderr=subprocess.PIPE, text=True, bufsize=1,
             env={**env, RUN_MARK: self.mark.split("=")[1]}, start_new_session=True,
         )
         self.lines = []
@@ -116,7 +117,7 @@ class App:
         self._t_err.start()
 
     def _read(self, stream, target):
-        for line in stream:
+        for line in stream or ():  # None when the caller gave its own stdout
             with self.lock:
                 target.append(line.rstrip("\n"))
 
@@ -381,22 +382,33 @@ def extra_argument():
     return case
 
 
-def linux_stdout_full():
-    """Events that cannot be written close the window and fail."""
-    case = {"id": "stdout_full", "requirement": "E00-REQ-06",
-            "expected": "stdout on /dev/full: exit 1 with 'desktop: stdout_write_failed'", "outcome": "failed"}
+def linux_stdout_broken(name, stdout):
+    """Events that cannot be written close the window and fail. Takes over `stdout`."""
+    case = {"id": name, "requirement": "E00-REQ-06",
+            "expected": "exit 1 with 'desktop: stdout_write_failed', no process left", "outcome": "failed"}
     env = common.child_env({k: os.environ[k] for k in ("DISPLAY", "XAUTHORITY") if os.environ.get(k)})
     try:
-        with open("/dev/full", "wb") as full:
-            done = subprocess.run([str(BIN_PATH), "--window-probe"], stdout=full, stderr=subprocess.PIPE,
-                                  env=env, timeout=10)
-        lines = done.stderr.decode("utf-8", "replace").splitlines()
-        case["observed"] = {"exit_rc": done.returncode, "diagnostic": "desktop: stdout_write_failed" in lines}
-        if done.returncode == 1 and case["observed"]["diagnostic"]:
+        app = App([str(BIN_PATH), "--window-probe"], env, stdout=stdout)
+    finally:
+        os.close(stdout)
+    try:
+        rc = app.wait_exit()
+        diagnostic = "desktop: stdout_write_failed" in app.err_lines
+        case["observed"] = {"exit_rc": rc, "diagnostic": diagnostic}
+        if rc == 1 and diagnostic:
             case["outcome"] = "passed"
-    except (OSError, subprocess.SubprocessError) as e:
-        case["observed"] = {"error": type(e).__name__}
+    except (RuntimeError, OSError, subprocess.SubprocessError) as e:
+        case["observed"] = {"error": str(e)}
+    finally:
+        app.kill()
     return case
+
+
+def pipe_without_reader():
+    """A write to this descriptor raises SIGPIPE, unlike /dev/full."""
+    read_end, write_end = os.pipe()
+    os.close(read_end)
+    return write_end
 
 
 def linux_display_lost():
@@ -411,7 +423,8 @@ def linux_display_lost():
                 app.wait_event("first_frame")
                 server.terminate()
                 server.wait(timeout=5)
-                rc = app.wait_exit()
+                # Mesa's swapchain code sometimes needs 15 s to notice the dead display.
+                rc = app.wait_exit(timeout=30)
                 closed = [e for e in out_events(app.lines) if e["event"] == "close"]
                 diagnostic = "desktop: display_lost" in app.err_lines
                 left = processes_in_group(app.proc.pid)
@@ -441,7 +454,8 @@ def run_linux(out_dir, screens_dir):
             events.extend({"run": tag, **e} for e in evs)
         cases.append(typed_characters_differ(cases, glyphs))
         cases.append(extra_argument())
-        cases.append(linux_stdout_full())
+        cases.append(linux_stdout_broken("stdout_full", os.open("/dev/full", os.O_WRONLY)))
+        cases.append(linux_stdout_broken("stdout_reader_gone", pipe_without_reader()))
         cases.append(linux_no_display("display_unset", {}, display_present=False))
         cases.append(linux_no_display("display_bad", {"DISPLAY": ":9999"}, display_present=True))
     finally:
