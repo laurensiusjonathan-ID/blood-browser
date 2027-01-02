@@ -223,7 +223,7 @@ jobs:
           name: foundation-report
           path: out/report/
       - name: Enforce CI report verdict
-        if: ${{ !cancelled() && steps.build_report.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.build_report.outcome == 'success' && steps.scan_report.outcome == 'success' }}
         env:
           FULL_BASELINE: ${{ github.event_name == 'workflow_dispatch' && inputs.full_baseline }}
           EVENT_NAME: ${{ github.event_name }}

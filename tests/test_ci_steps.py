@@ -151,6 +151,17 @@ class VerifyReportAndCiStepsTests(unittest.TestCase):
         self.assertIn("steps.scan_report.outcome", report_block)
         self.assertIn("withheld", report_block.lower())
 
+        # Enforce CI report verdict must run only after scan_report succeeded, and
+        # no step before scan_report may print report text (simulate redirects to a file).
+        verdict_pos = report_block.index("name: Enforce CI report verdict")
+        self.assertGreater(verdict_pos, scan_pos)
+        verdict_block = report_block[verdict_pos:]
+        self.assertIn("steps.scan_report.outcome == 'success'", verdict_block)
+        before_scan = report_block[:scan_pos]
+        self.assertIn("> out/report/release_simulation.txt", before_scan)
+        self.assertNotIn("cat out/report/", before_scan)
+        self.assertNotIn("ci-verdict", before_scan)
+
 
 if __name__ == "__main__":
     unittest.main()
