@@ -98,21 +98,36 @@ class FakeMacWin:
         write_png(path, width, height, bytes(width * height * 3))
 
 
+def pattern_row(width):
+    """Checkerboard columns: a one-pixel shift changes every pixel."""
+    return bytes(v for c in range(width) for v in ((c % 2) * 3,) * 3)
+
+
 class FakeWatchMacWin:
     """Bounds lookups are counted; grabs flip to a different image once gone.
 
     While gone is set, window_bounds raises (only reachable when the watch
     still looks up per grab) and capture_region returns different pixels
     (only reachable when the watch uses a fixed area), so exactly one of the
-    two code paths can observe the disappearance.
+    two code paths can observe the disappearance. While moved is set, a
+    capture that is not at the window's current position shows a
+    one-pixel-shifted pattern (first_moved_grab, then second_moved_grab):
+    the fixed-area watch always captures stale positions, while per-grab
+    lookups keep up with the move and can shift at most the one grab that
+    was already in flight.
     """
 
     def __init__(self):
         self.bounds = (50, 79, 480, 360)
+        self.home = (50, 79)
         self.density = 1
         self.gone = threading.Event()
         self.first_gone_grab = threading.Event()
         self.gone_raised = threading.Event()
+        self.moved = threading.Event()
+        self.first_moved_grab = threading.Event()
+        self.second_moved_grab = threading.Event()
+        self.arm_event = None  # set by a test to hold a watch capture until it is done
         self.settle = threading.Event()
         self.lookups = 0
         self.grabs = 0
@@ -126,10 +141,23 @@ class FakeWatchMacWin:
 
     def capture_region(self, x, y, w, h, path):
         self.grabs += 1
-        gone = self.gone.is_set()
-        pixels = b"\x09" * (w * h * 3) if gone else bytes(w * h * 3)
+        if self.arm_event is not None and self.grabs >= 2:
+            self.arm_event.wait(5)
+        row = pattern_row(w)
+        shifted = bytes(v for c in range(w) for v in (((c + 1) % 2) * 3,) * 3)
+        stale = self.moved.is_set() and (x, y) != tuple(self.bounds[:2])
+        if self.gone.is_set():
+            pixels = b"\x09" * (w * h * 3)
+        elif stale:
+            pixels = shifted * h
+            if self.first_moved_grab.is_set():
+                self.second_moved_grab.set()
+            else:
+                self.first_moved_grab.set()
+        else:
+            pixels = row * h
         write_png(path, w, h, pixels)
-        if gone:
+        if self.gone.is_set():
             self.first_gone_grab.set()
         if self.grabs >= 4:  # the construction grab is the first one
             self.settle.set()
@@ -147,16 +175,6 @@ class SimpleApp:
     def event(self, name, action=None, timeout=5):
         return {"event": name, "action": action, "reason": "",
                 "frame_id": 7, "frame_sha": 11, "rect": [4, 4, 8, 8]}
-
-
-class GoneApp(SimpleApp):
-    def __init__(self, mac):
-        super().__init__()
-        self.mac = mac
-
-    def send(self, line):
-        self.sent.append(line)
-        self.mac.gone.set()
 
 
 class MacTests(unittest.TestCase):
@@ -216,7 +234,7 @@ class MacTests(unittest.TestCase):
     def test_watch_reports_a_window_that_disappears(self):
         mac = FakeWatchMacWin()
         conn = platforms.MacGrabber(mac, 3, self.screens, "gone")
-        before = platforms.Capture(480, 360, bytes(480 * 360 * 3))
+        before = platforms.Capture(480, 360, pattern_row(480) * 360)
         with conn.watch([4, 4, 8, 8]) as watch:
             mac.gone.set()
             deadline = time.monotonic() + 5
@@ -251,11 +269,13 @@ class MacTests(unittest.TestCase):
         app = SimpleApp()
         scenario = probe.Scenario(app, conn, {"titlebar_milli": 0}, "t", self.screens)
         scenario.step = "check"
-        before = platforms.Capture(480, 360, bytes(480 * 360 * 3))
+        before = platforms.Capture(480, 360, pattern_row(480) * 360)
         previous = app.event("present")
 
         def send_and_wait():
             app.send("bad short")
+            if not mac.settle.wait(5):
+                raise AssertionError("recorder never made three grabs")
             return app.event("rejected")
 
         with patch.object(probe.time, "sleep"):
@@ -263,6 +283,20 @@ class MacTests(unittest.TestCase):
         self.assertEqual(scenario.cases[-1]["outcome"], "passed")
         # One lookup for the watch and one for the live grab unchanged makes afterwards.
         self.assertEqual(mac.lookups - lookups, 2)
+
+    def test_watch_reports_a_window_that_moves(self):
+        mac = FakeWatchMacWin()
+        conn = platforms.MacGrabber(mac, 3, self.screens, "moved")
+        with conn.watch([4, 4, 8, 8]) as watch:
+            mac.bounds = (51, 79, 480, 360)
+            mac.moved.set()
+            deadline = time.monotonic() + 5
+            while not mac.second_moved_grab.is_set():
+                if time.monotonic() >= deadline:
+                    raise AssertionError("recorder never grabbed the moved window twice")
+                time.sleep(0.01)
+        self.assertGreaterEqual(watch.frames, conn.watch_min_frames)
+        self.assertGreaterEqual(watch.changed_frames, 1)
 
 
 class FailureTests(unittest.TestCase):
