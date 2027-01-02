@@ -1,0 +1,13 @@
+namespace browser.desktop
+
+test "baseline probe options validate strictly" {
+    assert baseline_options_valid(["--baseline-probe"])
+    assert baseline_options_valid(["--baseline-probe", "--width", "480", "--height", "360", "--renderer", "/bin/r"])
+    assert !baseline_options_valid(["--baseline-probe", "--width"])
+    assert !baseline_options_valid(["--baseline-probe", "--width", "0"])
+    assert !baseline_options_valid(["--baseline-probe", "--height", "99999"])
+    assert !baseline_options_valid(["--baseline-probe", "--renderer", ""])
+    assert !baseline_options_valid(["--baseline-probe", "--width", "480", "--width", "480"])
+    assert !baseline_options_valid(["--baseline-probe", "--ui-scale", "2000"])
+    assert !baseline_options_valid(["--baseline-probe", "--bogus", "1"])
+}

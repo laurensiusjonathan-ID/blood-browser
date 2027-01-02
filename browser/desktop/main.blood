@@ -16,7 +16,7 @@ priv fn dump(f: engine.Frame) -> std.bytes.Bytes {
     out
 }
 
-pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, engine.FrameError } {
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, engine.FrameError } {
     let a = std.os.args()
     if a.len() == 1 && a[0] == "--dump-pattern" {
         let f = engine.pattern()?
@@ -24,15 +24,17 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError
         return 0
     }
     // No arguments means the window probe, as on origin/main. --window-probe
-    // takes no options; --frame-probe takes only known options with valid
-    // numbers. Anything else is refused with usage.
+    // takes no options; --frame-probe and --baseline-probe take only known
+    // options with valid values. Anything else is refused with usage.
     let mode = ""
     if a.is_empty() || (a.len() == 1 && a[0] == "--window-probe") {
         mode = "window"
     } else if !a.is_empty() && a[0] == "--frame-probe" && frame_options_valid(a) {
         mode = "frame"
+    } else if !a.is_empty() && a[0] == "--baseline-probe" && baseline_options_valid(a) {
+        mode = "baseline"
     } else {
-        std.sys.Stdio.eprintln("usage: browser.desktop [--dump-pattern | --window-probe | --frame-probe [--width N] [--height N] [--ui-scale N]]")
+        std.sys.Stdio.eprintln("usage: browser.desktop [--dump-pattern | --window-probe | --frame-probe [--width N] [--height N] [--ui-scale N] | --baseline-probe [--width N] [--height N] [--renderer PATH]]")
         return 2
     }
     provide {
@@ -41,8 +43,11 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError
         std.sys.SystemStdio
         std.sys.SystemProcess
         std.os.Libc
+        browser.controller.ControllerSys
     } {
-        if mode == "frame" {
+        if mode == "baseline" {
+            run_baseline_probe()
+        } else if mode == "frame" {
             run_frame_probe()
         } else {
             run_window_probe()
