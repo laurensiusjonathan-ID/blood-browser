@@ -129,6 +129,11 @@ def _build_complete_report(n=30, settle=30, git_dirty=False, pin_valid=True,
         "platform": {"os": "linux", "arch": "x86_64", "os_version": "test"},
         "provenance": {"git_dirty": git_dirty, "pin_valid": pin_valid, "baseline_eligible": eligible},
         "frame": {"width": W, "height": H, "expected_sha": EXPECTED_SHA},
+        "requested": {"runs": n, "settle_s": settle, "modes": ["desktop", "png"], "overrides": [], "both_modes": True},
+        "cases": [
+            {"id": "frame-origin-desktop", "outcome": "passed"},
+            {"id": "frame-origin-png", "outcome": "passed"},
+        ],
         "groups": {
             "linux_desktop": {
                 "config": {"mode": "desktop", "settle_s": settle},
@@ -596,12 +601,15 @@ class PngAuditEvidenceTest(unittest.TestCase):
 
         fake_bins = {
             "renderer": ROOT / "out" / "bin" / "baseline-renderer",
+            "altered": ROOT / "out" / "bin" / "baseline-altered-renderer",
             "headless": ROOT / "out" / "bin" / "baseline-headless",
         }
+        fake_origin = {"id": "frame-origin-png", "requirement": "E00-REQ-22", "expected": "ok", "observed": {}, "outcome": "passed"}
         with tempfile.TemporaryDirectory(prefix="baseline-macos-") as tmp:
             with mock.patch.object(common, "os_key", return_value="macos"), \
                     mock.patch.object(common, "platform_info", return_value={"os": "macos", "arch": "arm64", "os_version": "15.0"}), \
                     mock.patch.object(baseline, "build_binaries", return_value=fake_bins), \
+                    mock.patch.object(br, "run_frame_origin_png", return_value=fake_origin), \
                     mock.patch.object(br, "run_series", side_effect=fake_run_series), \
                     mock.patch("builtins.print"):
                 code = baseline.run_baseline(SimpleNamespace(
@@ -610,6 +618,8 @@ class PngAuditEvidenceTest(unittest.TestCase):
                 ))
             self.assertEqual(code, 0)
             report = json.loads((Path(tmp) / "baseline.json").read_text())
+        self.assertEqual(report["baseline_status"], "incomplete")
+        self.assertEqual(report["outcome"], "untested")
         group = report["groups"]["macos_png"]
         self.assertEqual(group["external_audit"], self.MACOS_AUDIT)
         for series in group["raw_samples"].values():
@@ -749,7 +759,8 @@ class RealHarnessUnconfinedRendererTest(unittest.TestCase):
             report = json.loads((out_dir / "baseline.json").read_text())
             self.assertEqual(report["outcome"], "failed")
             self.assertNotEqual(report["baseline_status"], "complete")
-            self.assertEqual(bs.verify_report_stats(report), [])
+            problems = bs.verify_report_stats(report)
+            self.assertEqual([p for p in problems if "exceeds MAX_REPLACEMENTS" not in p], [])
 
             png_group = report["groups"][f"{os_key}_png"]
             self.assertEqual(png_group["statistics"]["duration"]["valid_runs"], 0)

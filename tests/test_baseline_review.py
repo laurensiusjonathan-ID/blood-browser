@@ -1,0 +1,375 @@
+"""Unit and integration tests for PR #9 review fixes (E00-S8 Decisions 1-7, 10)."""
+
+import copy
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "tools"))
+sys.path.insert(0, str(ROOT / "tests"))
+
+import baseline  # noqa: E402
+import baseline_runs as br  # noqa: E402
+import baseline_stats as bs  # noqa: E402
+import baseline_sys as bsys  # noqa: E402
+import common  # noqa: E402
+import frame_checks as fc  # noqa: E402
+import test_baseline as tb  # noqa: E402
+
+W, H = tb.W, tb.H
+EXPECTED_BYTES = tb.EXPECTED_BYTES
+EXPECTED_SHA = tb.EXPECTED_SHA
+
+
+class FrameOriginTests(unittest.TestCase):
+    def test_altered_pixel_verification_for_grab_and_png(self):
+        alt_rgba = fc.expected_pattern_bytes(W, H, [bs.ALTERED_PIXEL])
+        ref_rgba = EXPECTED_BYTES
+
+        def to_rgb(rgba):
+            out = bytearray()
+            for i in range(0, len(rgba), 4):
+                out.extend(rgba[i:i + 3])
+            return bytes(out)
+
+        ok, details = bs.verify_frame_origin_grab(to_rgb(alt_rgba), W, [0, 0, W, H], W, H, tol=0)
+        self.assertTrue(ok, details)
+        self.assertEqual(details["ref_diff_count"], 1)
+
+        # Unchanged reference pattern (client ignored child frame) must fail.
+        ok_ref, _ = bs.verify_frame_origin_grab(to_rgb(ref_rgba), W, [0, 0, W, H], W, H, tol=0)
+        self.assertFalse(ok_ref)
+
+        # Extra pixel changed must fail.
+        extra = bytearray(alt_rgba)
+        extra[(2 * W + 5) * 4] ^= 0xFF
+        ok_extra, _ = bs.verify_frame_origin_grab(to_rgb(bytes(extra)), W, [0, 0, W, H], W, H, tol=0)
+        self.assertFalse(ok_extra)
+
+        # Wrong color at (3, 1) must fail.
+        wrong_col = bytearray(ref_rgba)
+        at = (1 * W + 3) * 4
+        wrong_col[at:at + 4] = bytes((0, 255, 0, 255))
+        ok_wrong, _ = bs.verify_frame_origin_grab(to_rgb(bytes(wrong_col)), W, [0, 0, W, H], W, H, tol=0)
+        self.assertFalse(ok_wrong)
+
+        # PNG RGBA check: exact altered passes; reference, extra diff, wrong color all fail.
+        self.assertTrue(bs.verify_frame_origin_png_bytes(alt_rgba, W, H)[0])
+        self.assertFalse(bs.verify_frame_origin_png_bytes(ref_rgba, W, H)[0])
+        self.assertFalse(bs.verify_frame_origin_png_bytes(bytes(extra), W, H)[0])
+        self.assertFalse(bs.verify_frame_origin_png_bytes(bytes(wrong_col), W, H)[0])
+
+    def test_failed_or_missing_frame_origin_blocks_complete_report(self):
+        report = tb._build_complete_report(n=30)
+        self.assertEqual(bs.verify_report_stats(report), [])
+        for bad_cases in (
+            [{"id": "frame-origin-desktop", "outcome": "failed"}, {"id": "frame-origin-png", "outcome": "passed"}],
+            [{"id": "frame-origin-desktop", "outcome": "passed"}, {"id": "frame-origin-png", "outcome": "failed"}],
+            [],
+        ):
+            bad = copy.deepcopy(report)
+            bad["cases"] = bad_cases
+            problems = bs.verify_report_stats(bad)
+            self.assertTrue(any("frame-origin" in p for p in problems), problems)
+
+
+class DesktopLeftoverAndCacheTests(unittest.TestCase):
+    def _mock_desktop_run(self, leftover_val, run_memory=False):
+        ready = {
+            "event": "ready", "t_ms": 1, "ready_us": 1000, "sandbox_us": 10, "window_us": 900,
+            "render_us": 40, "present_us": 45, "w": 480, "h": 360, "width": W, "height": H,
+            "rect": [16, 60, 448, 284], "field_pt": [16, 16, 448, 32], "scale_milli": 1000,
+            "titlebar_milli": 0, "focused": True, "frame_sha": EXPECTED_SHA,
+            "sandbox": "verified", "sandbox_os": 1, "sandbox_layers": 31, "sandbox_abi": 4,
+            "renderer_pid": 4321,
+        }
+        first_char = {"event": "first_char", "t_ms": 2, "t_us": 2000, "input_us": 100, "len": 1}
+
+        class FakeApp:
+            def __init__(self, argv, env):
+                self.proc = SimpleNamespace(pid=999_999, poll=lambda: None)
+                self.mark = "m"
+                self.lines = []
+                self.err_lines = []
+
+            def next_event(self, name, timeout=15.0, predicate=None):
+                return dict(ready) if name == "ready" else (dict(first_char) if name == "first_char" else None)
+
+            def finish(self, timeout=10.0, typed=""):
+                return 0, True, True
+
+            def kill(self):
+                pass
+
+        fake_x11 = SimpleNamespace(
+            wait_for_window=lambda pid, timeout=10.0: 77,
+            type_key=lambda ch: None,
+            screen_size=lambda: (1280, 800),
+            grab_rgb=lambda *a: b"\x00" * (W * H * 3),
+        )
+        fake_conn = SimpleNamespace(move_window=lambda *a: None, focus_window=lambda *a: None, send_wm_delete=lambda *a: None)
+        bins = {"desktop": Path("/tmp/fake-desktop"), "renderer": Path("/tmp/fake-renderer")}
+        stopped = []
+        mem_result = {
+            "memory_method": "linux_proc_smaps_rollup_pss_sum",
+            "combined_memory_bytes": 100_000, "combined_pss_bytes": 100_000, "combined_rss_bytes": 120_000,
+            "process_count": 2, "all_processes_measured": True, "renderer_in_memory_sum": True, "processes": [],
+        }
+        with mock.patch.object(br, "BaselineApp", FakeApp), \
+                mock.patch.dict(sys.modules, {"x11": fake_x11}), \
+                mock.patch.object(br, "_grab_and_compare_desktop", return_value=(True, 0, True, "none")), \
+                mock.patch.object(bsys, "verify_desktop_renderer_external",
+                                  return_value={"verified": True, "child_of_desktop": True, "reasons": []}), \
+                mock.patch.object(bsys, "discover_run_pids", return_value=([], set())), \
+                mock.patch.object(bsys, "live_processes_of", return_value=leftover_val), \
+                mock.patch.object(bsys, "stop_processes_of", side_effect=lambda p: stopped.append(p) or []), \
+                mock.patch.object(bsys, "snapshot_tree_cpu", return_value=(0.1, "m")), \
+                mock.patch.object(bsys, "measure_tree_memory", return_value=mem_result):
+            if run_memory:
+                sample = br.run_desktop_memory_once(0, bins, "linux", fake_conn, 0, ROOT / "out", {}, {"size": None, "scale_milli": 1000, "titlebar_milli": 0})
+            else:
+                sample = br.run_desktop_startup_once(0, bins, "linux", fake_conn, ROOT / "out", {}, {"size": None, "scale_milli": 1000, "titlebar_milli": 0})
+        return sample, stopped
+
+    def test_desktop_startup_and_memory_reject_leftover_or_ps_failure(self):
+        for run_memory in (False, True):
+            for leftover, want_ok, want_stop in (([], True, False), ([5555], False, True), (None, False, False)):
+                with self.subTest(memory=run_memory, leftover=leftover):
+                    sample, stopped = self._mock_desktop_run(leftover, run_memory=run_memory)
+                    self.assertEqual(sample["no_leftover_processes"], want_ok)
+                    self.assertEqual(bool(stopped), want_stop)
+                    if want_stop:
+                        self.assertEqual(stopped, [Path("/tmp/fake-renderer")])
+
+    def test_stop_processes_of_only_kills_exact_renderer_path(self):
+        source = shutil.which("sleep")
+        if not source:
+            self.skipTest("no sleep binary")
+        with tempfile.TemporaryDirectory(prefix="baseline-stop-") as tmp:
+            target = Path(tmp) / "target-renderer"
+            other = Path(tmp) / "target-renderer-other"
+            for exe in (target, other):
+                shutil.copyfile(source, exe)
+                exe.chmod(0o755)
+            p_target = subprocess.Popen([str(target), "30"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            p_other = subprocess.Popen([str(other), "30"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            try:
+                time.sleep(0.15)
+                killed = bsys.stop_processes_of(target)
+                self.assertIn(p_target.pid, killed)
+                self.assertNotIn(p_other.pid, killed)
+                p_target.wait(timeout=5)
+                self.assertIsNone(p_other.poll(), "unrelated process must not be killed")
+            finally:
+                for p in (p_target, p_other):
+                    if p.poll() is None:
+                        p.kill()
+                        p.wait()
+
+    def test_desktop_private_cache_env_and_accurate_cache_state(self):
+        with tempfile.TemporaryDirectory(prefix="baseline-cache-test-") as tmp:
+            env = br._desktop_env("linux", tmp)
+            self.assertEqual(env["XDG_CACHE_HOME"], tmp)
+            self.assertEqual(env["MESA_SHADER_CACHE_DIR"], str(Path(tmp) / "mesa_shader_cache"))
+            self.assertTrue(Path(env["MESA_SHADER_CACHE_DIR"]).is_dir())
+
+        for os_key, mode, expect_substr in (
+            ("linux", "desktop", "MESA_SHADER_CACHE_DIR"),
+            ("macos", "desktop", "Metal"),
+            ("linux", "png", "PNG mode"),
+        ):
+            host = {
+                "os": os_key, "os_version": "1", "arch": "x86_64", "cpu": "c", "memory_bytes": 1,
+                "revision": "0" * 40, "git_dirty": False, "device_class": "d", "device_note": "n",
+                "frame_kind": "f", "thresholds": "t",
+            }
+            cfg = baseline._make_config(host, mode, (W, H), 1000, settle_s=30)
+            text = json.dumps(cfg["cache_state"])
+            self.assertIn(expect_substr, text)
+            self.assertNotIn("no browser profile or disk cache", text)
+
+
+class OverridesAndIntegrityTests(unittest.TestCase):
+    def test_overrides_and_single_mode_never_complete_or_passed(self):
+        # Test verify_report_stats catches overrides and single mode claiming complete/passed.
+        for label, patch in (
+            ("renderer_override", {"overrides": ["--renderer"], "modes": ["desktop", "png"]}),
+            ("desktop_override", {"overrides": ["--desktop-bin"], "modes": ["desktop", "png"]}),
+            ("headless_override", {"overrides": ["--headless-bin"], "modes": ["desktop", "png"]}),
+            ("single_mode_png", {"overrides": [], "modes": ["png"]}),
+        ):
+            with self.subTest(label=label):
+                bad = tb._build_complete_report(n=30)
+                bad["requested"].update(patch)
+                problems = bs.verify_report_stats(bad)
+                self.assertTrue(any("overrides or missing mode" in p for p in problems), problems)
+
+        # Real run_baseline at --runs 30 --settle 30 with --renderer override -> never complete/passed, exit 3.
+        canned = {
+            "png_duration": [tb._valid_sample("png_duration", attempt=i) for i in range(30)],
+            "png_memory": [tb._valid_sample("png_memory", attempt=i) for i in range(30)],
+        }
+        fake_bins = {"renderer": Path("/tmp/r"), "altered": Path("/tmp/a"), "headless": Path("/tmp/h")}
+        fake_origin = {"id": "frame-origin-png", "requirement": "E00-REQ-22", "expected": "ok", "observed": {}, "outcome": "passed"}
+        fake_host = {
+            "os": "linux", "os_version": "u", "arch": "x86_64", "cpu": "c", "memory_bytes": 1,
+            "revision": "0" * 40, "git_dirty": False, "pin_valid": True, "pin_version": "0.0.30",
+            "baseline_eligible": True, "device_class": "d", "device_note": "n", "frame_kind": "f", "thresholds": "t",
+        }
+        with tempfile.TemporaryDirectory(prefix="baseline-ovr-") as tmp:
+            with mock.patch.object(common, "os_key", return_value="linux"), \
+                    mock.patch.object(bsys, "collect_host_info", return_value=fake_host), \
+                    mock.patch.object(baseline, "build_binaries", return_value=fake_bins), \
+                    mock.patch.object(br, "run_frame_origin_png", return_value=fake_origin), \
+                    mock.patch.object(bsys, "audit_png_linux", return_value={"available": True, "verified": True, "reasons": []}), \
+                    mock.patch.object(br, "run_series", side_effect=lambda kind, *a, **k: canned[kind]), \
+                    mock.patch.object(baseline.png_probe, "memory_method_name", return_value="gnu_time_%M"), \
+                    mock.patch.object(baseline.png_probe, "measure_floor", return_value=1024), \
+                    mock.patch("builtins.print"):
+                code = baseline.run_baseline(SimpleNamespace(
+                    modes="png", runs=30, settle=30, out=tmp,
+                    renderer="/tmp/r", desktop_bin=None, headless_bin=None,
+                ))
+            self.assertEqual(code, 3)
+            report = json.loads((Path(tmp) / "baseline.json").read_text())
+            self.assertEqual(report["baseline_status"], "incomplete")
+            self.assertEqual(report["outcome"], "untested")
+            by_id = {c["id"]: c for c in report["cases"]}
+            self.assertEqual(by_id["baseline-configuration-scope"]["outcome"], "untested")
+            self.assertEqual(bs.verify_report_stats(report), [])
+            self.assertIn("desktop_memory_limit", report["methods"])
+
+    def test_slowest_replaced_by_fastest_and_20_extra_excluded_detected(self):
+        # 1. Replace slowest sample (attempt 29) with a copy of the fastest (attempt 0) and recompute stats.
+        report = tb._build_complete_report(n=30)
+        ds = report["groups"]["linux_desktop"]["raw_samples"]["startup"]
+        ds[29] = copy.deepcopy(ds[0])  # duplicate attempt 0!
+        report["groups"]["linux_desktop"]["statistics"]["startup"] = bs.summarize_series(
+            ds, "desktop_startup", "linux", EXPECTED_SHA, (W, H)
+        )
+        problems = bs.verify_report_stats(report)
+        self.assertTrue(any("attempt sequence" in p for p in problems), problems)
+
+        # 2. 20 extra excluded attempts (attempts 0..49 in order, stats recomputed accurately).
+        report2 = tb._build_complete_report(n=30)
+        pd = report2["groups"]["linux_png"]["raw_samples"]["duration"]
+        for i in range(30, 50):
+            pd.append(tb._valid_sample(
+                "png_duration", attempt=i, pixels_matched=False, mismatched_pixels=1,
+                valid=False, invalid_reasons=["pixel_mismatch"],
+            ))
+        report2["groups"]["linux_png"]["statistics"]["duration"] = bs.summarize_series(
+            pd, "png_duration", "linux", EXPECTED_SHA, (W, H)
+        )
+        problems2 = bs.verify_report_stats(report2)
+        self.assertTrue(any("exceeds MAX_REPLACEMENTS" in p for p in problems2), problems2)
+
+    def test_threat_model_states_memory_sum_limit(self):
+        text = (ROOT / "browser" / "sandbox" / "THREAT_MODEL.md").read_text()
+        self.assertIn("detaches", text)
+        self.assertIn("process group", text)
+        self.assertIn("clears its environment", text)
+
+
+class RealCliAndRendererDeathTests(unittest.TestCase):
+    def setUp(self):
+        compiler = common.TOOLCHAIN_DIR / common.load_pin()["version"] / "blood"
+        if not compiler.is_file():
+            self.skipTest("pinned compiler not installed")
+        self.compiler = compiler
+
+    def _ensure_bin(self, entry, path):
+        if path.is_file() and os.access(path, os.X_OK):
+            return path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        res = common.run_child([self.compiler, "build", "--release", entry, "-o", str(path)], cwd=ROOT)
+        self.assertEqual(res.returncode, 0, res.stderr.decode("utf-8", "replace"))
+        return path
+
+    def test_spawn_failure_vs_sandbox_refusal_on_built_cli(self):
+        headless = self._ensure_bin("browser.headless.main", ROOT / "out" / "bin" / "baseline-headless")
+        desktop = self._ensure_bin("browser.desktop.main", ROOT / "out" / "bin" / "baseline-desktop")
+        unconfined = self._ensure_bin("testchild.unconfined.main", ROOT / "out" / "bin" / "test-unconfined-neg")
+
+        with tempfile.TemporaryDirectory(prefix="baseline-spawn-") as tmp:
+            tmp_path = Path(tmp)
+            missing_out = tmp_path / "new.png"
+            existing_out = tmp_path / "keep.png"
+            existing_out.write_bytes(b"KEEP_EXISTING_BYTES")
+
+            # Missing renderer -> renderer_failed:spawn, exit 1, no new file, existing file unchanged.
+            r1 = common.run_child([str(headless), "--isolated", "--output", str(missing_out), "--renderer", "/nonexistent/renderer"], cwd=ROOT)
+            self.assertEqual(r1.returncode, 1)
+            self.assertEqual(r1.stdout, b"")
+            self.assertIn(b"headless: renderer_failed:spawn", r1.stderr)
+            self.assertNotIn(b"sandbox_refused", r1.stderr)
+            self.assertFalse(missing_out.exists())
+
+            r2 = common.run_child([str(headless), "--isolated", "--output", str(existing_out), "--renderer", "/nonexistent/renderer"], cwd=ROOT)
+            self.assertEqual(r2.returncode, 1)
+            self.assertEqual(existing_out.read_bytes(), b"KEEP_EXISTING_BYTES")
+
+            # Desktop missing renderer -> desktop: renderer_failed:spawn, exit 1.
+            rd = common.run_child([str(desktop), "--baseline-probe", "--renderer", "/nonexistent/renderer"], cwd=ROOT)
+            self.assertEqual(rd.returncode, 1)
+            self.assertEqual(rd.stdout, b"")
+            self.assertIn(b"desktop: renderer_failed:spawn", rd.stderr)
+            self.assertNotIn(b"sandbox_refused", rd.stderr)
+
+            # Real refusal (lying unconfined renderer) -> sandbox_refused:<cause>, exit 3, existing file unchanged.
+            liar = tmp_path / "liar"
+            liar.write_text(f'#!/bin/sh\nexec "{unconfined}" "$1" liar\n')
+            liar.chmod(0o755)
+            r3 = common.run_child([str(headless), "--isolated", "--output", str(existing_out), "--renderer", str(liar)], cwd=ROOT)
+            self.assertEqual(r3.returncode, 3)
+            self.assertEqual(r3.stdout, b"")
+            self.assertIn(b"headless: sandbox_refused:", r3.stderr)
+            self.assertEqual(existing_out.read_bytes(), b"KEEP_EXISTING_BYTES")
+
+    def test_desktop_detects_renderer_death_after_ready(self):
+        os_key = common.os_key()
+        if os_key == "linux" and not shutil.which("xvfb-run"):
+            self.skipTest("xvfb-run not available")
+        desktop = self._ensure_bin("browser.desktop.main", ROOT / "out" / "bin" / "baseline-desktop")
+        renderer = self._ensure_bin("browser.renderer.main", ROOT / "out" / "bin" / "baseline-renderer")
+        script = (
+            "import json, os, signal, sys\n"
+            f"sys.path.insert(0, {str(ROOT / 'tools')!r})\n"
+            "import baseline_runs as br, common\n"
+            "env = br._desktop_env(common.os_key())\n"
+            f"app = br.BaselineApp([{str(desktop)!r}, '--baseline-probe', '--renderer', {str(renderer)!r}], env)\n"
+            "try:\n"
+            "    ready = app.next_event('ready', timeout=15)\n"
+            "    assert ready is not None, 'missing ready'\n"
+            "    os.kill(ready['renderer_pid'], signal.SIGKILL)\n"
+            "    close = app.next_event('close', timeout=5)\n"
+            "    rc, no_left, no_leaks = app.finish(timeout=5)\n"
+            "    print(json.dumps({'rc': rc, 'close': close, 'err': app.err_lines, 'no_left': no_left, 'no_leaks': no_leaks}))\n"
+            "finally:\n"
+            "    app.kill()\n"
+        )
+        cmd = (["xvfb-run", "-a", "-s", baseline.XVFB_SCREEN, sys.executable, "-c", script]
+               if os_key == "linux" else [sys.executable, "-c", script])
+        res = subprocess.run(cmd, cwd=str(ROOT), capture_output=True, text=True, timeout=60)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        data = json.loads(res.stdout.strip())
+        self.assertEqual(data["rc"], 1)
+        self.assertIsNotNone(data["close"])
+        self.assertEqual(data["close"]["reason"], "renderer_lost")
+        self.assertIn("desktop: renderer_lost", data["err"])
+        self.assertTrue(data["no_left"])
+        self.assertTrue(data["no_leaks"])
+
+
+if __name__ == "__main__":
+    unittest.main()
