@@ -442,6 +442,29 @@ class ReleaseGateTests(unittest.TestCase):
         data_no_up = json.loads(comb_no_up.read_text())
         self.assertEqual(data_no_up["platforms"]["macos"]["reason"], "no report uploaded (platform jobs ended: failure)")
 
+    def test_gate_rejects_mismatched_platform_os_entry(self):
+        issues = self._write_issues([])
+        comb = self._build_combined(make_all_reports("linux", REV_A), make_all_reports("macos", REV_A))
+        data = json.loads(comb.read_text())
+
+        # Copy linux platform entry into macos slot.
+        forged = json.loads(json.dumps(data))
+        forged["platforms"]["macos"] = json.loads(json.dumps(data["platforms"]["linux"]))
+        p1 = self.tmp / "macos_is_linux.json"
+        p1.write_text(json.dumps(forged))
+        r1 = self._run_gate("simulate", "--report", str(p1), "--revision", REV_A, "--issues", str(issues))
+        self.assertEqual(r1.returncode, 1)
+        self.assertIn("platform_mismatch", r1.stdout)
+
+        # Keep macos key/os="macos" + macOS case IDs, but forge platform.os="linux".
+        forged2 = json.loads(json.dumps(data))
+        forged2["platforms"]["macos"]["platform"]["os"] = "linux"
+        p2 = self.tmp / "macos_plat_os_linux.json"
+        p2.write_text(json.dumps(forged2))
+        r2 = self._run_gate("simulate", "--report", str(p2), "--revision", REV_A, "--issues", str(issues))
+        self.assertEqual(r2.returncode, 1)
+        self.assertIn("platform_mismatch", r2.stdout)
+
     def test_runs_under_faked_darwin_arm64_platform(self):
         with mock.patch.object(common, "os_key", return_value="macos"), mock.patch.object(
             common, "platform_info", return_value={"os": "darwin", "arch": "arm64", "os_version": "15.8.3"}

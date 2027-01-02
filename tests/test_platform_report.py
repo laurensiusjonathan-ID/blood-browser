@@ -200,6 +200,51 @@ class PlatformReportTests(unittest.TestCase):
         self.assertEqual(rep["checks"]["png"]["outcome"], "failed")
         self.assertFalse(rep["checks"]["png"]["stats_verified"])
 
+    def test_contradictory_evidence_inside_passing_reports_fails(self):
+        # 1. Sandbox passed case with expected=denied, observed=allowed
+        r_sb = make_all_reports("linux", REV_A)
+        r_sb["sandbox"]["cases"][1]["observed"] = "allowed"
+        write_report_dir(self.tmp / "ev_sb", r_sb)
+        out_sb = pr.build_platform_report("linux", REV_A, self.tmp / "ev_sb")
+        self.assertEqual(out_sb["checks"]["sandbox"]["outcome"], "failed")
+
+        # 2. IPC passed case with expected=denied, observed=allowed
+        r_ipc = make_all_reports("linux", REV_A)
+        r_ipc["ipc"]["cases"][1]["observed"] = "allowed"
+        write_report_dir(self.tmp / "ev_ipc", r_ipc)
+        out_ipc = pr.build_platform_report("linux", REV_A, self.tmp / "ev_ipc")
+        self.assertEqual(out_ipc["checks"]["ipc"]["outcome"], "failed")
+
+        # 3. Frame passed with mismatched pixels & sha_matches=False
+        r_fr = make_all_reports("linux", REV_A)
+        r_fr["frame"]["cases"][0]["observed"]["mismatched_pixels"] = 999
+        r_fr["frame"]["cases"][0]["observed"]["sha_matches"] = False
+        write_report_dir(self.tmp / "ev_fr", r_fr)
+        out_fr = pr.build_platform_report("linux", REV_A, self.tmp / "ev_fr")
+        self.assertEqual(out_fr["checks"]["frame"]["outcome"], "failed")
+
+        # 4. Frame passed with no pixel data at all
+        r_fr_empty = make_all_reports("linux", REV_A)
+        for c in r_fr_empty["frame"]["cases"]:
+            c["observed"] = "ok"
+        write_report_dir(self.tmp / "ev_fr_empty", r_fr_empty)
+        out_fr_empty = pr.build_platform_report("linux", REV_A, self.tmp / "ev_fr_empty")
+        self.assertEqual(out_fr_empty["checks"]["frame"]["outcome"], "failed")
+
+        # 5. PNG passed with missing configuration
+        r_png_miss = make_all_reports("linux", REV_A)
+        del r_png_miss["png"]["configurations"]["no_gpu_driver"]
+        write_report_dir(self.tmp / "ev_png_miss", r_png_miss)
+        out_png_miss = pr.build_platform_report("linux", REV_A, self.tmp / "ev_png_miss")
+        self.assertEqual(out_png_miss["checks"]["png"]["outcome"], "failed")
+
+        # 6. PNG passed with unmatched run inside configuration
+        r_png_bad = make_all_reports("linux", REV_A)
+        r_png_bad["png"]["configurations"]["no_display"]["duration_runs"][0]["matched"] = False
+        write_report_dir(self.tmp / "ev_png_bad", r_png_bad)
+        out_png_bad = pr.build_platform_report("linux", REV_A, self.tmp / "ev_png_bad")
+        self.assertEqual(out_png_bad["checks"]["png"]["outcome"], "failed")
+
     def test_failing_sandbox_marks_platform_failed_and_keeps_decisions(self):
         reports = make_all_reports("linux", REV_A)
         reports["sandbox"]["cases"][1]["observed"] = "allowed"

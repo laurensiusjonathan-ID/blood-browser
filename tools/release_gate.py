@@ -122,9 +122,18 @@ def _check_one_platform(os_name, plat, expected_revision, allow_smoke_baseline, 
     if not isinstance(plat, dict):
         return [_reason("platform_absent", f"{os_name}: platform entry missing", os=os_name)]
 
+    if plat.get("os") != os_name:
+        return [_reason("platform_mismatch", f"{os_name}: platform entry os is {plat.get('os')!r}, expected {os_name!r}", os=os_name)]
+
     if plat.get("present") is False:
         why = plat.get("reason") or "runner absent"
         return [_reason("platform_absent", f"{os_name}: {why}", os=os_name)]
+
+    want_plat_os = pr.EXPECTED_PLATFORM_OS[os_name]
+    pinfo = plat.get("platform")
+    if not isinstance(pinfo, dict) or pinfo.get("os") != want_plat_os:
+        got_os = pinfo.get("os") if isinstance(pinfo, dict) else None
+        return [_reason("platform_mismatch", f"{os_name}: platform.os is {got_os!r}, expected {want_plat_os!r}", os=os_name)]
 
     plat_rev = plat.get("revision")
     if plat_rev != expected_revision:
@@ -155,9 +164,12 @@ def _check_one_platform(os_name, plat, expected_revision, allow_smoke_baseline, 
                 or counts.get("other", 0) != 0
             )
             ids_err = _check_ids_on_entry(os_name, name, c, smoke_baseline=False, expected_table=expected_table)
+            c_plat = c.get("platform")
             if (
                 c.get("present") is not True
                 or c.get("revision") != expected_revision
+                or not isinstance(c_plat, dict)
+                or c_plat.get("os") != want_plat_os
                 or c.get("failed_cases")
                 or c.get("untested_cases")
                 or bad_counts

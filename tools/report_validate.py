@@ -524,7 +524,34 @@ def validate_check(check_name, path, target_os, expected_revision, *, expected_t
         entry["failed_cases"].append({"id": f"{check_name}-expected-cases", "requirement": None, "reason": ids_err})
         return entry, None
 
-    # Check-specific raw-sample statistics integrity checks.
+    # Check-specific evidence and raw-sample statistics integrity checks.
+    if check_name in ("sandbox", "ipc") and entry["outcome"] != "failed":
+        for case in cases:
+            if case.get("outcome") != "passed":
+                continue
+            exp_val, obs_val = case.get("expected"), case.get("observed")
+            if (exp_val in ("allowed", "denied") or obs_val in ("allowed", "denied")) and exp_val != obs_val:
+                msg = f"contradictory access decision in {case['id']}: expected {exp_val!r}, observed {obs_val!r}"
+                entry["outcome"] = "failed"
+                entry["reason"] = msg
+                entry["failed_cases"].append({"id": f"{check_name}-evidence-contradiction", "requirement": case.get("requirement"), "reason": msg})
+                return entry, None
+
+    if check_name == "frame" and entry["outcome"] == "passed":
+        frame_ev = ev.extract_frame_evidence(data)
+        if frame_ev["compared_case_count"] == 0:
+            msg = "frame report has no pixel comparison data"
+            entry["outcome"] = "failed"
+            entry["reason"] = msg
+            entry["failed_cases"].append({"id": "frame-evidence-contradiction", "requirement": "E00-REQ-30", "reason": msg})
+            return entry, None
+        if not frame_ev["all_pixel_cases_matched"]:
+            msg = "frame report claims passed with mismatched pixels or hash"
+            entry["outcome"] = "failed"
+            entry["reason"] = msg
+            entry["failed_cases"].append({"id": "frame-evidence-contradiction", "requirement": "E00-REQ-30", "reason": msg})
+            return entry, None
+
     if check_name == "png":
         png_probs = ev.verify_png_report_stats(data)
         entry["stats_verified"] = not png_probs

@@ -13,6 +13,7 @@ REFERENCE_DEVICE_NOTE = (
     "CI runners are not the OQ-1 reference device (owner decision pending); "
     "these numbers are synthetic baseline observations, not product release thresholds."
 )
+REQUIRED_PNG_CONFIGS = ("no_display", "no_gpu_driver")
 
 
 def _float_close(a, b, tol=1e-9):
@@ -28,13 +29,19 @@ def _float_close(a, b, tol=1e-9):
 
 
 def verify_png_report_stats(report):
-    """Recompute PNG probe duration/memory stats from raw runs; return problems."""
+    """Recompute PNG probe duration/memory stats from raw runs and check completeness."""
     problems = []
     configs = report.get("configurations")
+    passed = report.get("outcome") == "passed"
     if not isinstance(configs, dict):
-        if report.get("outcome") == "passed":
+        if passed:
             return ["png report missing configurations dict"]
         return []
+
+    if passed:
+        for req_cfg in REQUIRED_PNG_CONFIGS:
+            if req_cfg not in configs:
+                problems.append(f"png report missing configuration: {req_cfg}")
 
     cases_by_id = {
         c.get("id"): c
@@ -47,6 +54,7 @@ def verify_png_report_stats(report):
             problems.append(f"configurations.{cname}: not an object")
             continue
         dur_runs = cfg.get("duration_runs")
+        alpha_runs = cfg.get("alpha_runs")
         mem_runs = cfg.get("memory_runs")
         rep_stats = cfg.get("stats")
         if not isinstance(dur_runs, list) or not isinstance(mem_runs, list) or not isinstance(rep_stats, dict):
@@ -58,6 +66,16 @@ def verify_png_report_stats(report):
         if any(not isinstance(s, dict) or "peak_rss_bytes" not in s for s in mem_runs):
             problems.append(f"configurations.{cname}: malformed memory_runs entry")
             continue
+        if passed:
+            if not isinstance(alpha_runs, list) or not alpha_runs:
+                problems.append(f"configurations.{cname}: missing or empty alpha_runs")
+            if not dur_runs:
+                problems.append(f"configurations.{cname}: empty duration_runs")
+            if not mem_runs:
+                problems.append(f"configurations.{cname}: empty memory_runs")
+            for series_name, runs in (("duration_runs", dur_runs), ("alpha_runs", alpha_runs or []), ("memory_runs", mem_runs)):
+                if any(not isinstance(s, dict) or s.get("matched") is not True for s in runs):
+                    problems.append(f"configurations.{cname}.{series_name}: contains unmatched run(s)")
 
         want_dur = png_probe.summarize(dur_runs)
         want_mem = png_probe.memory_summary(
@@ -104,7 +122,7 @@ def _extract_pattern_evidence(report):
     return {"available": True, "outcome": report.get("outcome"), "cases": rows}
 
 
-def _extract_frame_evidence(report):
+def extract_frame_evidence(report):
     if report is None:
         return {
             "available": False,
@@ -244,7 +262,7 @@ def extract_pixel_comparisons(valid_reports):
     return {
         "requirement": "E00-REQ-30",
         "pattern": _extract_pattern_evidence(valid_reports.get("pattern")),
-        "native_window": _extract_frame_evidence(valid_reports.get("frame")),
+        "native_window": extract_frame_evidence(valid_reports.get("frame")),
         "window_probe": _extract_window_evidence(valid_reports.get("window")),
         "png": _extract_png_evidence(valid_reports.get("png")),
     }
