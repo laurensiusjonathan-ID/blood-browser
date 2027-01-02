@@ -419,7 +419,10 @@ def main(argv=None):
     untested = [c for c in cases if c["outcome"] == "untested"]
     outcome = common.overall(cases)
     for case in failed:
-        print(f"FAIL {case['id']} {case['observed'].get('error', '')}", file=sys.stderr)
+        name = case["observed"].get("error", "")
+        errclass = case["observed"].get("error_class")
+        tail = f" {errclass}" if errclass else ""
+        print(f"FAIL {case['id']} {name}{tail}", file=sys.stderr)
     for case in untested:
         print(f"UNTESTED {case['id']} {case['observed']['untested_reason']}", file=sys.stderr)
     common.write_report(report, "frame", outcome, cases, events=events,
