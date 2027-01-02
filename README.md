@@ -2,7 +2,7 @@
 
 Browser yang ditulis dengan [Blood](https://github.com/anomalyco/blood): satu engine dokumen untuk aplikasi desktop native dan CLI headless, ditambah Bloodwright untuk otomasi oleh agent eksternal. Target platform: Linux x86-64 dan macOS 15+ di Apple Silicon.
 
-Project masih di tahap validasi platform. Belum ada kode produk.
+Validasi platform (E00) sudah ada: jendela native dengan frame uji dari CPU, ekspor PNG, komunikasi antarproses, sandbox renderer, dan CI di kedua OS. Browser ini belum bisa membuka halaman web: HTML, CSS, dan jaringan belum ada, dan hanya data sintetis yang boleh dipakai.
 
 ## Skill BMad
 
