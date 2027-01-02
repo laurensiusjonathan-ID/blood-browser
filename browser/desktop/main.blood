@@ -1,4 +1,4 @@
-/// Desktop client: dumps the engine pattern as text; opens no window in this story (E00-S2).
+/// Desktop client: dumps the engine pattern as text or opens the probe window (E00-S3).
 namespace browser.desktop
 
 /// Renders a frame as "WxH\nr0c0 r0c1\nr1c0 r1c1\n" from Frame.pixel alone.
@@ -17,11 +17,21 @@ priv fn dump(f: engine.Frame) -> std.bytes.Bytes {
 
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, engine.FrameError } {
     let a = std.os.args()
-    if a.len() != 1 || a[0] != "--dump-pattern" {
-        std.sys.Stdio.eprintln("usage: browser.desktop --dump-pattern")
+    if a.len() == 1 && a[0] == "--dump-pattern" {
+        let f = engine.pattern()?
+        std.sys.Stdio.write_out(dump(f).view_of())?
+        return 0
+    }
+    if !a.is_empty() && !(a.len() == 1 && a[0] == "--window-probe") {
+        std.sys.Stdio.eprintln("usage: browser.desktop [--dump-pattern | --window-probe]")
         return 2
     }
-    let f = engine.pattern()?
-    std.sys.Stdio.write_out(dump(f).view_of())?
-    0
+    provide {
+        ui.WindowHost
+        std.sys.SystemEnv
+        std.sys.SystemStdio
+        std.sys.SystemProcess
+    } {
+        run_window_probe()
+    }
 }
