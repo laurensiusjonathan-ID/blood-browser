@@ -345,7 +345,9 @@ def run_cases(binaries, data_dir, expected, marker, extra_fd, stderr):
                 problems.append(f"controller descriptors went from {before} to {after}")
             if line["fds"] != own_count:
                 problems.append("the controller's own descriptor count changed")
-            deadline = want.get("bound_ms", line["deadline_ms"])
+            # Keep the original last-step summary for existing report readers.
+            last = line["timings"][-1] if line["timings"] else {}
+            deadline = want.get("bound_ms", last.get("deadline_ms"))
             if (not want["alive"] or "bound_ms" in want) and deadline and name != "expired":
                 if not within_deadline(wall_ms, deadline):
                     problems.append(f"ended after {wall_ms} ms, deadline {deadline} ms")
@@ -363,8 +365,8 @@ def run_cases(binaries, data_dir, expected, marker, extra_fd, stderr):
                     "operations": operations(line["decisions"]),
                     "problems": problems,
                     "not_checked": untested,
-                    "elapsed_ms": line["elapsed_ms"],
-                    "deadline_ms": line["deadline_ms"],
+                    "timings": line["timings"],
+                    **last,
                     "controller_fds": [len(before), len(after)],
                 }
             )
