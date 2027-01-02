@@ -41,6 +41,7 @@ priv struct Pending {
 }
 
 pub struct Channel {
+    document: bool,
     child: Option<std.sys.IoChild>,
     /// Kept here because std forgets it when it takes a stopped child for a finished one.
     child_pid: u32,
@@ -88,10 +89,11 @@ pub fn Channel.open(
 ) -> Channel needs { std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, ControllerSys }
     fails { Fault }
 {
+    let document = launch.document
     launch = Launch.new()
     if browser.ipc.required_layers(this_os()) == 0 {
         launch.cause = "unsupported"
-        std.sys.Stdio.eprintln("controller: denied by=controller op=ready reason=unsupported")
+        if !document { std.sys.Stdio.eprintln("controller: denied by=controller op=ready reason=unsupported") }
         fail .Unconfined
     }
     // Until there is a child, the only cause.
@@ -109,12 +111,13 @@ pub fn Channel.open(
     let spawned: std.Result<std.sys.IoChild, std.sys.IoError> =
         try std.sys.spawn_io(command, std.sys.SpawnOptions.piped())
     let .Ok(child) = move spawned else {
-        std.sys.Stdio.eprintln("controller: denied by=controller op=ready reason=spawn")
+        if !document { std.sys.Stdio.eprintln("controller: denied by=controller op=ready reason=spawn") }
         fail .Spawn
     }
     let child_pid = std.sys.IoChild.pid(child)
     launch.pid = child_pid
     let channel = Channel {
+        document,
         child_pid,
         child: .Some(move child),
         session: Session { id, origin, grants, lifetime_ns },
@@ -179,7 +182,7 @@ pub fn Channel.check_alive(mut channel: Channel) -> bool
 pub fn Channel.privileged_effects(channel: Channel) -> u64 { channel.effects }
 
 priv fn Channel.record(mut channel: Channel, by: str, op: u8, allowed: bool, reason: str) needs { std.sys.Stdio } {
-    if !allowed { std.sys.Stdio.eprintln("controller: denied by=$by op=${op_name(op)} reason=$reason") }
+    if !allowed && !channel.document { std.sys.Stdio.eprintln("controller: denied by=$by op=${op_name(op)} reason=$reason") }
     if channel.decisions.len() < DECISIONS_MAX {
         channel.decisions.push(Decision { by: by.clone(), op: op_name(op).clone(), allowed, reason: reason.clone() })
     }
@@ -532,6 +535,8 @@ priv fn Channel.check_header(channel: Channel, h: browser.ipc.Header, target: u6
         if len > browser.ipc.ERROR_MAX { fail .Size }
     } else if known is .Some(at) && channel.pending[at].op == browser.ipc.OP_RENDER {
         if len != channel.pending[at].expect { fail .Size }
+    } else if known is .Some(at) && channel.pending[at].op == browser.ipc.OP_DOCUMENT_BEGIN {
+        if len < 8 || len > browser.ipc.CONTENT_MAX { fail .Size }
     } else if len > browser.ipc.DEFAULT_MAX {
         fail .Size
     }
@@ -667,12 +672,13 @@ priv fn Channel.finish(mut channel: Channel, move child: std.sys.IoChild)
 {
     if !end_child(move child, channel.child_pid) {
         channel.exit = "unreaped"
-        std.sys.Stdio.eprintln("controller: child not reaped in time")
+        if !channel.document { std.sys.Stdio.eprintln("controller: child not reaped in time") }
     }
     channel.child_pid = 0
 }
 
 priv fn Channel.log_end(channel: Channel, reason: str) needs { std.sys.Stdio } {
+    if channel.document { return }
     let codes = ""
     let kept = std.text.from_utf8_slice(channel.stderr_kept.view_of()) ?? ""
     for code in [browser.ipc.CODE_PROTOCOL, browser.ipc.CODE_IO] {
@@ -726,4 +732,38 @@ pub fn Channel.close(move channel: Channel) -> Summary needs { std.sys.Process, 
         let _ = end_child(move extra, pid)
     }
     Summary { dispatched, effects, discarded, stderr_bytes: stderr_len, exit, decisions }
+}
+
+/// A single logical call fits the existing backlog, even with all fragment
+/// headers. Its one pending id and deadline cover the entire transfer.
+priv fn exchange_document(mut channel: Channel, name: str, data: [u8]) -> Vec<u8>
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Stdio, ControllerSys }
+    fails { Fault }
+{
+    let timer = std.time.Timer.start()
+    let start = std.bytes.Bytes.new()
+    start.push_u32_be(data.len().to_u32())
+    start.push_str(name)
+    let id = channel.start_request(browser.ipc.OP_DOCUMENT_BEGIN, start.view_of(), timer, RENDERER_CALL_NS)?
+    let at: u64 = 0
+    while at < data.len() {
+        let end = std.num.min<u64>(data.len(), at + browser.ipc.DEFAULT_MAX - 4)
+        let chunk = std.bytes.Bytes.new()
+        chunk.push_u32_be(at.to_u32())
+        chunk.push_bytes(data[at..end])
+        channel.queue(.Request, browser.ipc.OP_DOCUMENT_CHUNK, id, chunk.view_of())?
+        at = end
+    }
+    channel.queue(.Request, browser.ipc.OP_DOCUMENT_END, id, [])?
+    let spent = std.num.min<u64>(std.time.Timer.elapsed_ns(timer), RENDERER_CALL_NS)
+    let reply = channel.wait(id, RENDERER_CALL_NS - spent)?
+    if !channel.outbox.is_empty() || !channel.inbox.is_empty() { fail .Framing }
+    // No second message, even if it arrives after the first read.
+    let taken = std.mem.replace(mut channel.child, .None)
+    let .Some(child) = move taken else { fail .Closed }
+    std.sys.IoChild.close_stdin(mut child)
+    let extra = std.sys.IoChild.read_stdout_within(mut child, mut channel.inbox, CLOSE_WAIT_NS) ?? 1
+    channel.put_back(move child)
+    if extra != 0 { fail .Framing }
+    reply
 }

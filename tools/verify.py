@@ -1,7 +1,7 @@
 """Foundation verify driver (E00-S2).
 
 `verify.py [--out DIR]` runs, in order: blood check, blood lint, blood test,
-depgraph, pattern, PNG, IPC and sandbox checks. It prints `ok|FAIL|UNTESTED name (ms)` per
+depgraph, pattern, PNG, IPC, sandbox and document checks. It prints `ok|FAIL|UNTESTED name (ms)` per
 step, runs every step even after a failure, prints the compiler's own
 diagnostics for check/lint/test failures, and exits 1 for failures or untested steps.
 
@@ -16,6 +16,7 @@ from pathlib import Path
 
 import common
 import depgraph
+import document_probe
 import ipc_probe
 import pattern
 import png_probe
@@ -52,6 +53,7 @@ STEPS = (
     ("png", tool_step(png_probe.run_check, "png.json")),
     ("ipc", tool_step(ipc_probe.run_check, "ipc.json")),
     ("sandbox", tool_step(sandbox_probe.run_check, "sandbox.json")),
+    ("document", tool_step(document_probe.run_check, "document.json")),
 )
 
 

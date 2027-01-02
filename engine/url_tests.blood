@@ -1,0 +1,41 @@
+namespace engine
+
+test "local paths merge, retain empty segments and stop at root" {
+    let base = "docs/sub/i.html"
+    assert resolve(base, "x.html") == "docs/sub/x.html"
+    assert resolve(base, "./x") == "docs/sub/x"
+    assert resolve(base, "../x") == "docs/x"
+    assert resolve(base, "a/../b") == "docs/sub/b"
+    assert resolve(base, "../../../../x") == "x"
+    assert resolve(base, "/x") == "x"
+    assert resolve(base, "/") == ""
+    assert resolve(base, "..") == "docs/"
+    assert resolve(base, "./") == "docs/sub/"
+    assert resolve(base, "a//b/%2e%2e/") == "docs/sub/a//b/%2e%2e/"
+}
+
+test "empty paths and opaque suffixes" {
+    let base = "d/i"
+    assert resolve(base, "") == base
+    assert resolve(base, "?q") == "d/i?q"
+    assert resolve(base, "#f") == "d/i#f"
+    assert resolve(base, "  x?q#f\n") == "d/x?q#f"
+    assert resolve(base, "x?q/../#f") == "d/x?q/../#f"
+    assert resolve(base, "x/y:z") == "d/x/y:z"
+    assert resolve(base, "9:a") == "d/9:a"
+}
+
+test "schemes and authorities are data" {
+    assert resolve("d/i", "\thttps://example.invalid/../x ") == "https://example.invalid/../x"
+    assert resolve("d/i", "mailto:a") == "mailto:a"
+    assert resolve("d/i", "file:/x") == "file:/x"
+    assert resolve("d/i", "A+1.-:x") == "A+1.-:x"
+    assert resolve("d/i", " //host/a ") == "//host/a"
+}
+
+test "local base escapes delimiters exactly once without rewriting references" {
+    assert resolve("q?a#b", "#x") == "q%3Fa%23b#x"
+    assert resolve("a%2F/b?c/d#e", "?new#x") == "a%252F/b%3Fc/d%23e?new#x"
+    assert resolve("é%/#/x", "./a%20b?x#z") == "é%25/%23/a%20b?x#z"
+    assert resolve("a?/b#/x", "../y") == "a%3F/y"
+}

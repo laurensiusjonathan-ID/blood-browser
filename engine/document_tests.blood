@@ -1,0 +1,305 @@
+namespace engine
+
+priv fn read_content(source: str) -> Content fails { DocumentError } {
+    content(parse_document(std.bytes.of_str(source))?, "docs/start.html")
+}
+
+priv fn expect_text(c: Content, i: u64, text: str) {
+    assert c.items[i].kind == ContentKind.Text
+    assert c.items[i].text == text
+    assert c.items[i].href == ""
+}
+
+priv fn expect_link(c: Content, i: u64, text: str, href: str) {
+    assert c.items[i].kind == ContentKind.Link
+    assert c.items[i].text == text
+    assert c.items[i].href == href
+}
+
+test "empty input still builds the structural elements" {
+    let d = parse_document([])?
+    assert d.nodes.len() == 3
+    assert d.nodes[0].name == "html"
+    assert d.nodes[0].depth == 1
+    assert d.nodes[0].end == 3
+    assert d.nodes[1].name == "head"
+    assert d.nodes[1].parent == 0
+    assert d.nodes[1].end == d.body
+    assert d.nodes[d.body].name == "body"
+    assert d.nodes[d.body].parent == 0
+    let c = content(d, "index.html")
+    assert c.title == ""
+    assert c.items.is_empty()
+}
+
+test "UTF-8 accepts a BOM, rejects overlong, truncated and surrogate input" {
+    let bytes: Vec<u8> = [0xEF, 0xBB, 0xBF, 0xC3, 0xA9]
+    let c = content(parse_document(bytes)?, "a")
+    expect_text(c, 0, "é")
+    assert (try parse_document([0xC0, 0x80])) is .Err(.NotUtf8)
+    assert (try parse_document([0xE2, 0x82])) is .Err(.NotUtf8)
+    assert (try parse_document([0xED, 0xA0, 0x80])) is .Err(.NotUtf8)
+}
+
+test "head metadata precedes the implicit body and explicit attributes survive" {
+    let d = parse_document(std.bytes.of_str("<HTML LANG=id><head X><meta><base><link><title>T</title><style>s</style><script>j</script><body Y>body"))?
+    assert d.nodes[0].attrs.get_cloned("lang").unwrap_or("") == "id"
+    assert d.nodes[1].attrs.contains("x")
+    assert d.nodes[d.body].attrs.contains("y")
+    assert d.body == 11
+    for i in 2..d.body {
+        if !d.nodes[i].name.is_empty() { assert d.nodes[i].parent == 1 }
+    }
+    assert d.nodes[12].parent == d.body
+    let c = content(d, "a")
+    assert c.title == "T"
+    assert c.items.len() == 1
+    expect_text(c, 0, "body")
+}
+
+test "block closes p across inline nodes, li closes li within its own list" {
+    let d = parse_document(std.bytes.of_str("<p>a<b>b</bad><div>c</div><ul><li>d<li>e<ul><li>f"))?
+    assert d.nodes[3].end == 7
+    assert d.nodes[7].parent == d.body
+    assert d.nodes[10].parent == 9
+    assert d.nodes[12].parent == 9
+    assert d.nodes[14].parent == 12
+    assert d.nodes[15].parent == 14
+    assert d.nodes[15].end == d.nodes.len()
+    let c = content(d, "a")
+    assert c.items.len() == 5
+    expect_text(c, 0, "ab")
+    expect_text(c, 1, "c")
+    expect_text(c, 2, "d")
+    expect_text(c, 3, "e")
+    expect_text(c, 4, "f")
+}
+
+test "title, hidden subtrees, inline whitespace and link boundaries" {
+    let c = read_content("<title>  a\n b &amp; c </title><title>later</title>  One\t<code> two</code><a>!</a><script>no</script><a href='../x?a&amp;b'> Three <b> four </b><style>no</style></a> Five<title>no</title><head>no</head><a href></a> ")?
+    assert c.title == "a b & c"
+    assert c.items.len() == 4
+    expect_text(c, 0, "One two!")
+    expect_link(c, 1, "Three four", "x?a&b")
+    expect_text(c, 2, "Five")
+    expect_link(c, 3, "", "docs/start.html")
+}
+
+test "pre drops exactly one leading newline and keeps whitespace across code" {
+    let c = read_content("A<pre>\n\n  x\t<code>y  </code>\n</pre>B<pre>\r\n  </pre> C   D ")?
+    assert c.items.len() == 5
+    expect_text(c, 0, "A")
+    expect_text(c, 1, "\n  x\ty  \n")
+    expect_text(c, 2, "B")
+    expect_text(c, 3, "  ")
+    expect_text(c, 4, "C D")
+}
+
+test "Atlas index in document order" {
+    let page = r#"<!doctype html>
+<html lang="id">
+<meta charset="utf-8">
+<title>Panduan Atlas</title>
+<style>body{font:18px sans-serif;margin:32px;color:#202022}a{color:#ac2141}</style>
+<h1>Panduan Atlas</h1>
+<p>Buat peta pertama dari data lokal.</p>
+<a href="instalasi.html">Instalasi</a>
+</html>
+"#
+    let c = content(parse_document(std.bytes.of_str(page))?, "index.html")
+    assert c.title == "Panduan Atlas"
+    assert c.items.len() == 3
+    expect_text(c, 0, "Panduan Atlas")
+    expect_text(c, 1, "Buat peta pertama dari data lokal.")
+    expect_link(c, 2, "Instalasi", "instalasi.html")
+}
+
+test "Atlas instalasi in document order" {
+    let page = r#"<!doctype html>
+<html lang="id">
+<meta charset="utf-8">
+<title>Instalasi Atlas</title>
+<style>body{font:18px sans-serif;margin:32px;color:#202022}a{color:#ac2141}</style>
+<h1>Instalasi Atlas</h1>
+<p>Contoh fiktif untuk pengujian. Baca perintah ini tanpa menjalankannya.</p>
+<pre><code>atlas init peta-pertama</code></pre>
+<pre><code>atlas show peta-pertama</code></pre>
+<a href="index.html">Kembali ke panduan</a>
+</html>
+"#
+    let c = content(parse_document(std.bytes.of_str(page))?, "instalasi.html")
+    assert c.title == "Instalasi Atlas"
+    assert c.items.len() == 5
+    expect_text(c, 0, "Instalasi Atlas")
+    expect_text(c, 1, "Contoh fiktif untuk pengujian. Baca perintah ini tanpa menjalankannya.")
+    expect_text(c, 2, "atlas init peta-pertama")
+    expect_text(c, 3, "atlas show peta-pertama")
+    expect_link(c, 4, "Kembali ke panduan", "index.html")
+}
+
+priv fn repeated(unit: str, count: u64) -> std.bytes.Bytes {
+    let buf = std.bytes.Bytes.with_capacity(unit.len() * count)
+    for i in 0..count { buf.push_str(unit) }
+    buf
+}
+
+test "byte limit is inclusive and precedes validation" {
+    let bytes = Vec.filled<u8>(1048576, 120)
+    let d = parse_document(bytes)?
+    assert d.nodes[3].text.len() == MAX_DOCUMENT_BYTES
+    bytes.push(0xFF)
+    assert (try parse_document(bytes)) is .Err(.TooLarge)
+}
+
+test "node limit includes the structural elements and merged text" {
+    let bytes = repeated("<br>", 49996)
+    bytes.push_str("x<!-- -->y")
+    let d = parse_document(bytes.view_of())?
+    assert d.nodes.len() == MAX_NODES
+    assert d.nodes[49999].text == "xy"
+    bytes.push_str("<i>")
+    assert (try parse_document(bytes.view_of())) is .Err(.TooManyNodes)
+}
+
+test "body slot remains reserved while adding head elements" {
+    let bytes = repeated("<meta>", 49997)
+    let d = parse_document(bytes.view_of())?
+    assert d.nodes.len() == 50000
+    bytes.push_str("<meta>")
+    assert (try parse_document(bytes.view_of())) is .Err(.TooManyNodes)
+}
+
+test "depth counts html, body, elements and text" {
+    let bytes = repeated("<b>", 254)
+    let d = parse_document(bytes.view_of())?
+    assert d.nodes[256].depth == MAX_DEPTH
+    bytes.push_str("<i>")
+    assert (try parse_document(bytes.view_of())) is .Err(.TooDeep)
+    let text = repeated("<b>", 253)
+    text.push_str("x")
+    let exact = parse_document(text.view_of())?
+    assert exact.nodes[256].depth == 256
+    text.push_str("<b>y")
+    assert (try parse_document(text.view_of())) is .Err(.TooDeep)
+}
+
+test "one MiB of less-than signs or ampersands stays a single text node" {
+    for c in [60u8, 38u8] {
+        let bytes = Vec.filled<u8>(MAX_DOCUMENT_BYTES, c)
+        let d = parse_document(bytes)?
+        assert d.nodes.len() == 4
+        assert d.nodes[3].text.len() == MAX_DOCUMENT_BYTES
+    }
+}
+
+test "one MiB of unterminated tags or comments" {
+    let tags = repeated("<a ", MAX_DOCUMENT_BYTES / 3)
+    tags.push_str("<")
+    let d = parse_document(tags.view_of())?
+    assert d.nodes.len() == 4
+    let comments = repeated("<!--", MAX_DOCUMENT_BYTES / 4)
+    let empty = parse_document(comments.view_of())?
+    assert empty.nodes.len() == 3
+}
+
+test "one MiB single tag with many distinct and duplicate attributes" {
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("<div a=first")
+    for i in 0..80000u64 {
+        buf.push_str(" k")
+        buf.push_u64(i)
+        buf.push_str("=v")
+    }
+    while buf.len() + 5 <= MAX_DOCUMENT_BYTES { buf.push_str(" a=x") }
+    while buf.len() + 1 < MAX_DOCUMENT_BYTES { buf.push_byte(32) }
+    buf.push_str(">")
+    let d = parse_document(buf.view_of())?
+    assert d.nodes[3].attrs.len() == 256
+    assert d.nodes[3].attrs.get_cloned("a").unwrap_or("") == "first"
+    assert d.nodes[3].attrs.get_cloned("k254").unwrap_or("") == "v"
+    assert !d.nodes[3].attrs.contains("k255")
+    assert !d.nodes[3].attrs.contains("k79999")
+}
+
+test "one MiB with 255 open elements and unmatched end tags" {
+    let buf = repeated("<b>", 253)
+    while buf.len() + 4 <= MAX_DOCUMENT_BYTES { buf.push_str("</x>") }
+    while buf.len() < MAX_DOCUMENT_BYTES { buf.push_str("z") }
+    let d = parse_document(buf.view_of())?
+    assert d.nodes.len() == 257
+    assert d.nodes[256].depth == 256
+}
+
+test "implicit head ends at the first body content" {
+    let d = parse_document(std.bytes.of_str("<meta><base><link><title></title><style></style><script></script>text<title>later</title>"))?
+    assert d.body == 8
+    for i in 2..d.body { assert d.nodes[i].parent == 1 }
+    assert d.nodes[9].parent == d.body
+    assert d.nodes[10].parent == d.body
+    let c = content(d, "a")
+    assert c.title == ""
+    assert c.items.len() == 1
+    expect_text(c, 0, "text")
+}
+
+test "matched ancestor closes descendants, unmatched ends leave them open" {
+    let c = read_content("<body><div><b><b>a</b>b</missing>c</div>d<p>e</body>f")?
+    assert c.items.len() == 4
+    expect_text(c, 0, "abc")
+    expect_text(c, 1, "d")
+    expect_text(c, 2, "e")
+    expect_text(c, 3, "f")
+}
+
+test "a link inside pre collapses its label without trimming surrounding text" {
+    let c = read_content("<pre> x <a href=' /a '>  y\n z </a> q </pre>")?
+    assert c.items.len() == 3
+    expect_text(c, 0, " x ")
+    expect_link(c, 1, "y z", "a")
+    expect_text(c, 2, " q ")
+}
+
+test "br separates words and collapses with adjacent whitespace" {
+    let c = read_content("<br>one<br>two <br><br> three<br>")?
+    assert c.items.len() == 1
+    expect_text(c, 0, "one two three")
+}
+
+test "pre preserves each br including leading and trailing breaks" {
+    let c = read_content("<pre><br>one<br><br>two<br></pre>")?
+    assert c.items.len() == 1
+    expect_text(c, 0, "\none\n\ntwo\n")
+}
+
+test "br separates words in a link label" {
+    let c = read_content("<a href=x>one<br>two</a>")?
+    assert c.items.len() == 1
+    expect_link(c, 0, "one two", "docs/x")
+}
+
+test "br in a link preserves breaks within pre only" {
+    let c = read_content("<pre><a href=x>one<br>two</a></pre><a href=y>one<pre>two<br>three</pre>four<br>five</a>")?
+    assert c.items.len() == 2
+    expect_link(c, 0, "one\ntwo", "docs/x")
+    expect_link(c, 1, "one two\nthree four five", "docs/y")
+}
+
+test "link label separates words on entry to and exit from a block" {
+    let c = read_content("<a href=x>one<div>two</div>three</a>")?
+    assert c.items.len() == 1
+    expect_link(c, 0, "one two three", "docs/x")
+}
+
+test "a new anchor closes the previous link" {
+    let c = read_content("<a href=x>one<a href=y>two</a>")?
+    assert c.items.len() == 2
+    expect_link(c, 0, "one", "docs/x")
+    expect_link(c, 1, "two", "docs/y")
+}
+
+test "title trims adjacent newlines and keeps literal markup in RCDATA" {
+    let c = read_content("\n<title>\none\ntwo<br>three\n</title>\n<p>body</p>")?
+    assert c.title == "one two<br>three"
+    assert c.items.len() == 1
+    expect_text(c, 0, "body")
+}

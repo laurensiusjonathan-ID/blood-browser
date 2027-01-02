@@ -28,10 +28,14 @@ priv fn usage() needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("usage: browser.headless --dump-pattern")
     std.sys.Stdio.eprintln("       browser.headless --probe-png PATH|- [--sample alpha]")
     std.sys.Stdio.eprintln("       browser.headless --isolated --output FILE [--width N] [--height N] [--renderer PATH]")
+    std.sys.Stdio.eprintln("       browser.headless --read-document NAME --root DIR [--renderer PATH] (test only, no public CLI contract)")
 }
 
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, engine.FrameError, image.Error } {
     let a = std.os.args()
+    if !a.is_empty() && a[0] == "--read-document" {
+        return provide { browser.controller.ControllerSys } { run_document(a.view_of()) }
+    }
     if a.len() == 1 && a[0] == "--dump-pattern" {
         let f = engine.pattern()?
         std.sys.Stdio.write_out(dump(f).view_of())?

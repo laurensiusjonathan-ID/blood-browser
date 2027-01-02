@@ -365,6 +365,7 @@ priv fn serve(mode: str, parent: u64)
     }
     let ready = browser.ipc.Header { kind: .Ready, op: browser.ipc.OP_NONE, session: 0, origin: 0, request: 0, len: 0 }
     send(ready, browser.ipc.encode_ready(confined).view_of())?
+    if mode.starts_with("reply_") { document_reply(mode)?; return }
     if mode == "stop_reading" {
         hang()
         return
@@ -387,6 +388,7 @@ priv fn run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.P
         return 0
     }
     serve(args[1], std.num.parse_u64(args[0]) ?? 0)?
+    if args[1] == "reply_exit" { return 7 }
     0
 }
 

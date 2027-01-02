@@ -1,0 +1,14 @@
+namespace browser.headless
+
+test "document JSON escapes content and omits href on text items" {
+    let content = browser.ipc.Content {
+        title: "a\"b",
+        items: [
+            browser.ipc.Item { kind: browser.ipc.TEXT, text: "c\nd", href: "" },
+            browser.ipc.Item { kind: browser.ipc.LINK, text: "é", href: "a\\b" },
+        ],
+    }
+    let line = document_json(content)
+    let expected = r#"{"title":"a\"b","items":[{"kind":"text","text":"c\nd"},{"kind":"link","text":"é","href":"a\\b"}]}"#
+    assert line.to_str()? == "$expected\n"
+}

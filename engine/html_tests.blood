@@ -1,0 +1,67 @@
+namespace engine
+
+test "doctype, comments, stray markup and unmatched ends do not split text" {
+    let d = parse_document(std.bytes.of_str("<!DOCTYPE html>a<!-- > -->b</missing>c < d <<!x>e<!--unfinished"))?
+    assert d.nodes.len() == 4
+    assert d.nodes[3].text == "abc < d <e"
+}
+
+test "mixed case names, both quotes, empty, duplicate and unquoted attributes" {
+    let d = parse_document(std.bytes.of_str("<DIV ID='A>B' title=\"x&amp;y\" id=bad X=a/b checked empty='' /><i>z"))?
+    assert d.nodes[3].name == "div"
+    assert d.nodes[3].attrs.len() == 5
+    assert d.nodes[3].attrs.get_cloned("id").unwrap_or("") == "A>B"
+    assert d.nodes[3].attrs.get_cloned("title").unwrap_or("") == "x&y"
+    assert d.nodes[3].attrs.get_cloned("x").unwrap_or("") == "a/b"
+    assert d.nodes[3].attrs.get_cloned("checked").unwrap_or("missing") == ""
+    assert d.nodes[3].attrs.get_cloned("empty").unwrap_or("missing") == ""
+    assert d.nodes[4].parent == 3
+}
+
+test "void elements do not nest" {
+    let d = parse_document(std.bytes.of_str("<body><area><base><br><col><embed><hr><img><input><link><meta><param><source><track><wbr>x"))?
+    assert d.nodes.len() == 18
+    for i in 3..18u64 { assert d.nodes[i].parent == d.body }
+}
+
+test "raw text and RCDATA close on a complete matching name only" {
+    let d = parse_document(std.bytes.of_str("<style>a<b>&gt;</STYLE ><script></scriptX>&amp;</ScRiPt><title><b>&amp;</title><textarea></é😀><i>&lt;"))?
+    assert d.nodes[3].text == "a<b>&gt;"
+    assert d.nodes[5].text == "</scriptX>&amp;"
+    assert d.nodes[7].text == "<b>&"
+    assert d.nodes[10].text == "</é😀><i><"
+}
+
+test "named, decimal and hex references, unknown names, malformed and out of range" {
+    assert decoded("&amp;&lt;&gt;&quot;&apos;&nbsp;") == "&<>\"' "
+    assert decoded("&#65;&#xE9;&#X1F600;") == "Aé😀"
+    assert decoded("&#0;&#xD800;&#xDFFF;&#1114112;&#99999999999999999;") == "�����"
+    assert decoded("&&foo;&ampersand;&#;&#x;&") == "&&foo;&ampersand;&#;&#x;&"
+    assert decoded("&amp;lt;") == "&lt;"
+}
+
+test "malformed tags and EOF always advance" {
+    let d = parse_document(std.bytes.of_str("<a / / = =x z='unterminated"))?
+    assert d.nodes[3].name == "a"
+    assert d.nodes[3].end == d.nodes.len()
+}
+
+test "attribute budget is per element and excess values still consume quoted delimiters" {
+    let source = "<p"
+    for i in 0..256u64 { source.push(" k$i=v") }
+    source.push(" extra='>hidden' k0=bad>visible</p><i keep>")
+    let d = parse_document(source)?
+    assert d.nodes[3].attrs.len() == 256
+    assert d.nodes[3].attrs.contains("k255")
+    assert !d.nodes[3].attrs.contains("extra")
+    assert d.nodes[4].text == "visible"
+    assert d.nodes[5].attrs.contains("keep")
+}
+
+test "nonvoid slash preserves link children and raw text" {
+    let d = parse_document("<a href=z />lab</a><script />ignored</script><br/>end")?
+    let c = content(d, "source")
+    assert c.items.len() == 2
+    assert c.items[0].kind is .Link && c.items[0].text == "lab"
+    assert c.items[1].text == "end"
+}

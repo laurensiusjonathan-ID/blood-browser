@@ -1,0 +1,48 @@
+/// Invoked only from the confined serve loop. A document carries no
+/// directory, descriptor or authority to fetch a link.
+namespace browser.renderer.serve
+
+priv fn encode_content(content: engine.Content) -> std.bytes.Bytes fails { browser.ipc.LimitError } {
+    if content.items.len() > browser.ipc.ITEMS_MAX { fail .TooLarge }
+    let out = std.bytes.Bytes.new()
+    browser.ipc.put_string(mut out, content.title, browser.ipc.DOCUMENT_MAX)?
+    out.push_u32_be(content.items.len().to_u32())
+    for item in content.items {
+        let link = item.kind is .Link
+        out.push_byte(if link { browser.ipc.LINK } else { browser.ipc.TEXT })
+        browser.ipc.put_string(mut out, item.text, browser.ipc.DOCUMENT_MAX)?
+        if link {
+            browser.ipc.put_string(mut out, item.href, browser.ipc.DOCUMENT_MAX + browser.ipc.NAME_MAX)?
+        }
+    }
+    out
+}
+
+priv fn document(message: Message)
+    needs { std.sys.Stdio }
+    fails { std.sys.IoError, browser.ipc.DecodeError, browser.ipc.LimitError, Stop }
+{
+    let transfer = browser.ipc.Transfer.start(message.header, message.payload.view_of())?
+    loop {
+        let .Some(part) = read_message()? else { fail .Protocol }
+        if transfer.accept(part.header, part.payload.view_of())? { break }
+    }
+    let parsed: std.Result<engine.Document, engine.DocumentError> =
+        try engine.parse_document(transfer.bytes.view_of())
+    let .Ok(doc) = move parsed else {
+        send_error(message.header, "document")?
+        return
+    }
+    let body = encode_content(engine.content(doc, transfer.name))?
+    let header = message.header
+    header.kind = .Reply
+    header.len = body.len().to_u32()
+    std.sys.Stdio.write_out(browser.ipc.encode_header(header).view_of())?
+    std.sys.Stdio.write_out(body.view_of())?
+}
+
+test "wire bounds agree with the engine" {
+    assert browser.ipc.DOCUMENT_MAX == engine.MAX_DOCUMENT_BYTES
+    assert browser.ipc.ITEMS_MAX == engine.MAX_NODES
+    assert browser.ipc.CONTENT_MAX <= std.u32.MAX.to_u64()
+}
