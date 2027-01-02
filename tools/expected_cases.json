@@ -300,6 +300,34 @@
         "stats-integrity"
       ],
       "not_applicable_allowed": []
+    },
+    "verify": {
+      "ids": [
+        "check",
+        "depgraph",
+        "ipc",
+        "lint",
+        "pattern",
+        "png",
+        "sandbox",
+        "test"
+      ],
+      "not_applicable_allowed": []
+    },
+    "ci_steps": {
+      "ids": [
+        "baseline",
+        "frame_probe",
+        "install_linux_deps",
+        "install_toolchain",
+        "install_wgpu",
+        "probe_tests",
+        "probe_toolchain",
+        "unit_tests",
+        "verify",
+        "window_probe"
+      ],
+      "not_applicable_allowed": []
     }
   },
   "macos": {
@@ -544,6 +572,32 @@
         "png-duration",
         "png-memory",
         "stats-integrity"
+      ],
+      "not_applicable_allowed": []
+    },
+    "verify": {
+      "ids": [
+        "check",
+        "depgraph",
+        "ipc",
+        "lint",
+        "pattern",
+        "png",
+        "sandbox",
+        "test"
+      ],
+      "not_applicable_allowed": []
+    },
+    "ci_steps": {
+      "ids": [
+        "baseline",
+        "frame_probe",
+        "install_toolchain",
+        "probe_tests",
+        "probe_toolchain",
+        "unit_tests",
+        "verify",
+        "window_probe"
       ],
       "not_applicable_allowed": []
     }

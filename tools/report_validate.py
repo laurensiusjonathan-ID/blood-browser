@@ -19,6 +19,7 @@ HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 
 MANDATORY_CHECKS = (
     "toolchain",
+    "verify",
     "depgraph",
     "pattern",
     "png",
@@ -27,6 +28,7 @@ MANDATORY_CHECKS = (
     "window",
     "frame",
     "baseline",
+    "ci_steps",
 )
 VALID_OS = ("linux", "macos")
 EXPECTED_PLATFORM_OS = {"linux": "linux", "macos": "darwin"}

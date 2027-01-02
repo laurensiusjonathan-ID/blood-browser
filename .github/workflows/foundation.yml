@@ -33,6 +33,7 @@ jobs:
     timeout-minutes: 60
     steps:
       - name: Check out repository
+        id: checkout
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           persist-credentials: false
@@ -52,25 +53,32 @@ jobs:
         if: runner.os == 'Linux'
         run: python3 tools/wgpu.py install
       - name: Probe the Blood toolchain
+        id: probe_toolchain
         if: ${{ !cancelled() && steps.install_toolchain.outcome == 'success' && (runner.os != 'Linux' || (steps.install_linux_deps.outcome == 'success' && steps.install_wgpu.outcome == 'success')) }}
         run: python3 tools/toolchain.py probe --out out/${{ matrix.os }}/toolchain.json
       - name: Run probe package tests
+        id: probe_tests
         if: ${{ !cancelled() && steps.install_toolchain.outcome == 'success' && (runner.os != 'Linux' || (steps.install_linux_deps.outcome == 'success' && steps.install_wgpu.outcome == 'success')) }}
         working-directory: probe
         run: $(python3 ../tools/toolchain.py path) test
       - name: Verify the workspace (check, lint, test, depgraph, pattern, png, ipc, sandbox)
+        id: verify
         if: ${{ !cancelled() && steps.install_toolchain.outcome == 'success' && (runner.os != 'Linux' || (steps.install_linux_deps.outcome == 'success' && steps.install_wgpu.outcome == 'success')) }}
         run: python3 tools/verify.py --out out/${{ matrix.os }}
       - name: Run all unit tests
+        id: unit_tests
         if: ${{ !cancelled() && steps.install_toolchain.outcome == 'success' && (runner.os != 'Linux' || (steps.install_linux_deps.outcome == 'success' && steps.install_wgpu.outcome == 'success')) }}
         run: python3 -m unittest discover -s tests -v
       - name: Probe the desktop window (E00-S3)
+        id: window_probe
         if: ${{ !cancelled() && steps.install_toolchain.outcome == 'success' && (runner.os != 'Linux' || (steps.install_linux_deps.outcome == 'success' && steps.install_wgpu.outcome == 'success')) }}
         run: python3 tools/window_probe.py --out out/${{ matrix.os }}
       - name: Probe the presented frames (E00-S4)
+        id: frame_probe
         if: ${{ !cancelled() && steps.install_toolchain.outcome == 'success' && (runner.os != 'Linux' || (steps.install_linux_deps.outcome == 'success' && steps.install_wgpu.outcome == 'success')) }}
         run: python3 tools/frame_probe.py --out out/${{ matrix.os }}
       - name: Run baseline harness (E00-S8)
+        id: baseline
         if: ${{ !cancelled() && steps.install_toolchain.outcome == 'success' && (runner.os != 'Linux' || (steps.install_linux_deps.outcome == 'success' && steps.install_wgpu.outcome == 'success')) }}
         env:
           FULL_BASELINE: ${{ github.event_name == 'workflow_dispatch' && inputs.full_baseline }}
@@ -80,6 +88,12 @@ jobs:
           else
             python3 tools/baseline.py --runs 3 --settle 2 --out "out/${{ matrix.os }}"
           fi
+      - name: Record CI step outcomes
+        id: ci_steps
+        if: ${{ !cancelled() }}
+        env:
+          STEPS_JSON: ${{ toJSON(steps) }}
+        run: python3 tools/ci_steps.py --os "${{ matrix.os }}" --out "out/${{ matrix.os }}/ci_steps.json"
       - name: Scan platform artifacts for secrets and paths
         id: scan
         if: ${{ !cancelled() }}
@@ -88,6 +102,7 @@ jobs:
             python3 tools/artifact_scan.py --path "out/${{ matrix.os }}"
           fi
       - name: Upload platform reports and screens
+        id: upload
         if: ${{ !cancelled() && steps.scan.outcome == 'success' }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -138,12 +153,18 @@ jobs:
         env:
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           EVENT_NAME: ${{ github.event_name }}
+          PLATFORM_JOBS_RESULT: ${{ needs.toolchain.result }}
         run: |
           mkdir -p out/report
           REV=$(python3 -c 'import sys; sys.path.insert(0, "tools"); import common; print(common.git_revision())')
           echo "revision=${REV}" >> "$GITHUB_OUTPUT"
 
-          COMBINE_ARGS=(--revision "$REV" --out out/report/combined.json --summary out/report/summary.md)
+          COMBINE_ARGS=(
+            --revision "$REV"
+            --platform-jobs-result "$PLATFORM_JOBS_RESULT"
+            --out out/report/combined.json
+            --summary out/report/summary.md
+          )
           if [ -d ci-in/linux ] && [ -n "$(find ci-in/linux -mindepth 1 -print -quit)" ]; then
             python3 tools/platform_report.py build --os linux --revision "$REV" --in ci-in/linux --out out/report/linux.json
             COMBINE_ARGS+=(--linux out/report/linux.json)
@@ -166,6 +187,7 @@ jobs:
             --report out/report/combined.json \
             --revision "$REV" \
             --issues ci-tmp/issues.json \
+            --platform-jobs-result "$PLATFORM_JOBS_RESULT" \
             --json-out out/report/release_simulation.json \
             > out/report/release_simulation.txt
           SIM_RC=$?
@@ -194,6 +216,7 @@ jobs:
         env:
           FULL_BASELINE: ${{ github.event_name == 'workflow_dispatch' && inputs.full_baseline }}
           REV: ${{ steps.build_report.outputs.revision }}
+          PLATFORM_JOBS_RESULT: ${{ needs.toolchain.result }}
         run: |
           CI_FLAGS=()
           if [ "$FULL_BASELINE" != "true" ]; then
@@ -203,4 +226,5 @@ jobs:
             --report out/report/combined.json \
             --revision "$REV" \
             --issues ci-tmp/issues.json \
+            --platform-jobs-result "$PLATFORM_JOBS_RESULT" \
             "${CI_FLAGS[@]}"

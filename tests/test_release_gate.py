@@ -26,7 +26,7 @@ class ReleaseGateTests(unittest.TestCase):
         self.tmp = Path(tempfile.mkdtemp(prefix="release-gate-test-"))
         self.addCleanup(shutil.rmtree, self.tmp, True)
 
-    def _build_combined(self, linux_reports=None, macos_reports=None, *, revision=REV_A):
+    def _build_combined(self, linux_reports=None, macos_reports=None, *, revision=REV_A, jobs_result="success"):
         lpath = mpath = None
         if linux_reports is not None:
             ldir = self.tmp / "in_linux"
@@ -40,6 +40,8 @@ class ReleaseGateTests(unittest.TestCase):
             pr.main(["build", "--os", "macos", "--revision", revision, "--in", str(mdir), "--out", str(mpath)])
         cpath = self.tmp / "combined.json"
         cmd = ["combine", "--revision", revision, "--out", str(cpath)]
+        if jobs_result is not None:
+            cmd += ["--platform-jobs-result", jobs_result]
         if lpath:
             cmd += ["--linux", str(lpath)]
         if mpath:
@@ -55,12 +57,11 @@ class ReleaseGateTests(unittest.TestCase):
             p.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
         return p
 
-    def _run_gate(self, *args):
-        return subprocess.run(
-            [sys.executable, str(ROOT / "tools" / "release_gate.py"), *args],
-            capture_output=True,
-            text=True,
-        )
+    def _run_gate(self, *args, jobs_result="success"):
+        cmd = [sys.executable, str(ROOT / "tools" / "release_gate.py"), *args]
+        if jobs_result is not None and "--platform-jobs-result" not in args:
+            cmd += ["--platform-jobs-result", jobs_result]
+        return subprocess.run(cmd, capture_output=True, text=True)
 
     def test_release_gate_has_no_network_subprocess_or_token_code(self):
         src = (ROOT / "tools" / "release_gate.py").read_text(encoding="utf-8")
@@ -396,9 +397,50 @@ class ReleaseGateTests(unittest.TestCase):
 
         # 6. Missing expected_cases.json blocks gate cleanly
         with mock.patch.object(rv, "EXPECTED_CASES_PATH", self.tmp / "missing_expected.json"):
-            verdict = rg.evaluate(comb_full, REV_A, issues)
+            verdict = rg.evaluate(comb_full, REV_A, issues, platform_jobs_result="success")
             self.assertFalse(verdict["allowed"])
             self.assertTrue(any(r["kind"] == "expected_cases_unreadable" for r in verdict["blocking_reasons"]))
+
+    def test_failed_verify_ci_steps_and_platform_jobs_result_block(self):
+        issues = self._write_issues([])
+
+        # 1. Failed `blood test` in verify.json with all other checks green
+        l_bad_v = make_all_reports("linux", REV_A)
+        for c in l_bad_v["verify"]["cases"]:
+            if c["id"] == "test":
+                c["outcome"] = "failed"
+                c["observed"] = "FAIL (120 ms)"
+        l_bad_v["verify"]["outcome"] = "failed"
+        comb_v = self._build_combined(l_bad_v, make_all_reports("macos", REV_A))
+        res_v = self._run_gate("simulate", "--report", str(comb_v), "--revision", REV_A, "--issues", str(issues))
+        self.assertEqual(res_v.returncode, 1)
+        self.assertIn("linux/verify", res_v.stdout)
+
+        # 2. Failed `unit_tests` in ci_steps.json with all other checks green
+        l_bad_ci = make_all_reports("linux", REV_A)
+        for c in l_bad_ci["ci_steps"]["cases"]:
+            if c["id"] == "unit_tests":
+                c["outcome"] = "failed"
+                c["observed"] = "failure"
+        l_bad_ci["ci_steps"]["outcome"] = "failed"
+        comb_ci = self._build_combined(l_bad_ci, make_all_reports("macos", REV_A))
+        res_ci = self._run_gate("simulate", "--report", str(comb_ci), "--revision", REV_A, "--issues", str(issues))
+        self.assertEqual(res_ci.returncode, 1)
+        self.assertIn("linux/ci_steps", res_ci.stdout)
+
+        # 3. Missing or non-success --platform-jobs-result blocks simulate and ci-verdict
+        comb_ok = self._build_combined(make_all_reports("linux", REV_A), make_all_reports("macos", REV_A))
+        res_none = self._run_gate("simulate", "--report", str(comb_ok), "--revision", REV_A, "--issues", str(issues), jobs_result=None)
+        self.assertEqual(res_none.returncode, 1)
+        self.assertIn("platform_jobs_not_successful", res_none.stdout)
+        res_fail = self._run_gate("ci-verdict", "--report", str(comb_ok), "--revision", REV_A, "--issues", str(issues), "--allow-smoke-baseline", jobs_result="failure")
+        self.assertEqual(res_fail.returncode, 1)
+        self.assertIn("platform_jobs_not_successful", res_fail.stderr)
+
+        # 4. Absent artifact when platform jobs ended in failure reports no report uploaded
+        comb_no_up = self._build_combined(make_all_reports("linux", REV_A), None, jobs_result="failure")
+        data_no_up = json.loads(comb_no_up.read_text())
+        self.assertEqual(data_no_up["platforms"]["macos"]["reason"], "no report uploaded (platform jobs ended: failure)")
 
     def test_runs_under_faked_darwin_arm64_platform(self):
         with mock.patch.object(common, "os_key", return_value="macos"), mock.patch.object(
@@ -406,7 +448,7 @@ class ReleaseGateTests(unittest.TestCase):
         ):
             combined = self._build_combined(make_all_reports("linux", REV_A), make_all_reports("macos", REV_A))
             issues = self._write_issues([])
-            verdict = rg.evaluate(combined, REV_A, issues)
+            verdict = rg.evaluate(combined, REV_A, issues, platform_jobs_result="success")
             self.assertTrue(verdict["allowed"])
 
 

@@ -309,11 +309,30 @@ def _check_one_platform(os_name, plat, expected_revision, allow_smoke_baseline, 
     return reasons
 
 
-def evaluate(report_path, expected_revision, issues_path, *, allow_smoke_baseline=False):
+def evaluate(
+    report_path,
+    expected_revision,
+    issues_path,
+    *,
+    allow_smoke_baseline=False,
+    platform_jobs_result=None,
+):
     """Evaluate release gate rules offline. Returns a structured verdict dict."""
     reasons = []
     if not pr.valid_sha(expected_revision):
         reasons.append(_reason("invalid_revision", f"expected revision is not a 40-hex SHA: {expected_revision!r}"))
+
+    if platform_jobs_result is None:
+        reasons.append(
+            _reason("platform_jobs_not_successful", "platform jobs result not provided (expected 'success')")
+        )
+    elif platform_jobs_result != "success":
+        reasons.append(
+            _reason(
+                "platform_jobs_not_successful",
+                f"platform jobs ended with {platform_jobs_result!r}, expected 'success'",
+            )
+        )
 
     expected_table = None
     try:
@@ -345,6 +364,14 @@ def evaluate(report_path, expected_revision, issues_path, *, allow_smoke_baselin
                     _reason(
                         "revision_mismatch",
                         f"report revision {rep_rev!r} does not match expected {expected_revision!r}",
+                    )
+                )
+            rep_jobs_res = report.get("platform_jobs_result")
+            if platform_jobs_result == "success" and rep_jobs_res is not None and rep_jobs_res != "success":
+                reasons.append(
+                    _reason(
+                        "platform_jobs_not_successful",
+                        f"combined report records platform_jobs_result={rep_jobs_res!r}, expected 'success'",
                     )
                 )
             platforms = report.get("platforms")
@@ -393,7 +420,13 @@ def _write_json(path, payload):
 def cmd_simulate(args):
     if args.json_out:
         Path(args.json_out).unlink(missing_ok=True)
-    verdict = evaluate(args.report, args.revision, args.issues, allow_smoke_baseline=False)
+    verdict = evaluate(
+        args.report,
+        args.revision,
+        args.issues,
+        allow_smoke_baseline=False,
+        platform_jobs_result=args.platform_jobs_result,
+    )
     if args.json_out:
         _write_json(args.json_out, verdict)
     if verdict["allowed"]:
@@ -412,6 +445,7 @@ def cmd_ci_verdict(args):
         args.revision,
         args.issues,
         allow_smoke_baseline=bool(args.allow_smoke_baseline),
+        platform_jobs_result=args.platform_jobs_result,
     )
     if args.json_out:
         _write_json(args.json_out, verdict)
@@ -439,6 +473,7 @@ def main(argv=None):
     sim.add_argument("--report", required=True, help="combined report JSON path")
     sim.add_argument("--revision", required=True, help="expected 40-hex git commit SHA")
     sim.add_argument("--issues", required=True, help="local JSON file saved from gh issue list")
+    sim.add_argument("--platform-jobs-result", help="needs.toolchain.result from CI (must be 'success')")
     sim.add_argument("--json-out", help="optional JSON output path")
     sim.set_defaults(func=cmd_simulate)
 
@@ -446,6 +481,7 @@ def main(argv=None):
     ci.add_argument("--report", required=True, help="combined report JSON path")
     ci.add_argument("--revision", required=True, help="expected 40-hex git commit SHA")
     ci.add_argument("--issues", required=True, help="local JSON file saved from gh issue list")
+    ci.add_argument("--platform-jobs-result", help="needs.toolchain.result from CI (must be 'success')")
     ci.add_argument("--allow-smoke-baseline", action="store_true", help="treat a clean smoke baseline as expected in CI")
     ci.add_argument("--json-out", help="optional JSON output path")
     ci.set_defaults(func=cmd_ci_verdict)

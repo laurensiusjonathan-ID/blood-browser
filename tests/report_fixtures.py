@@ -407,8 +407,25 @@ def make_all_reports(os_name="linux", revision=REV_A, *, smoke_baseline=False, m
         ],
     }
     fill_expected_cases(frame["cases"], os_name, "frame")
+    verify_rep = {
+        "schema": 1,
+        "check": "verify",
+        "outcome": "passed",
+        "revision": revision,
+        "platform": plat,
+        "cases": fill_expected_cases([], os_name, "verify"),
+    }
+    ci_steps_rep = {
+        "schema": 1,
+        "check": "ci_steps",
+        "outcome": "passed",
+        "revision": revision,
+        "platform": plat,
+        "cases": fill_expected_cases([], os_name, "ci_steps"),
+    }
     return {
         "toolchain": toolchain,
+        "verify": verify_rep,
         "depgraph": depgraph,
         "pattern": pattern,
         "png": make_png_report(os_name, revision),
@@ -417,6 +434,7 @@ def make_all_reports(os_name="linux", revision=REV_A, *, smoke_baseline=False, m
         "window": window,
         "frame": frame,
         "baseline": make_baseline_report(os_name, revision, smoke=smoke_baseline),
+        "ci_steps": ci_steps_rep,
     }
 
 

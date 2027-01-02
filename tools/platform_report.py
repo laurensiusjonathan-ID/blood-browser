@@ -92,7 +92,11 @@ def build_platform_report(target_os, expected_revision, in_dir, baseline_path=No
     }
 
 
-def _absent_platform(os_name, expected_revision):
+def _absent_platform(os_name, expected_revision, platform_jobs_result=None):
+    if isinstance(platform_jobs_result, str) and platform_jobs_result and platform_jobs_result != "success":
+        reason = f"no report uploaded (platform jobs ended: {platform_jobs_result})"
+    else:
+        reason = "runner absent"
     return {
         "schema": SCHEMA_VERSION,
         "report_type": "platform_report",
@@ -101,16 +105,16 @@ def _absent_platform(os_name, expected_revision):
         "platform": None,
         "present": False,
         "outcome": "untested",
-        "reason": "runner absent",
+        "reason": reason,
         "mandatory_checks": list(MANDATORY_CHECKS),
         "checks": {},
         "evidence": {},
     }
 
 
-def _load_and_verify_platform_report(os_name, path, expected_revision, expected_table):
+def _load_and_verify_platform_report(os_name, path, expected_revision, expected_table, platform_jobs_result=None):
     if path is None or not Path(path).is_file():
-        return _absent_platform(os_name, expected_revision)
+        return _absent_platform(os_name, expected_revision, platform_jobs_result=platform_jobs_result)
 
     def fail(reason, **extra):
         out = _absent_platform(os_name, expected_revision)
@@ -178,15 +182,26 @@ def _load_and_verify_platform_report(os_name, path, expected_revision, expected_
     return data
 
 
-def combine_platform_reports(expected_revision, linux_path=None, macos_path=None, pr_head_sha=None, event=None):
+def combine_platform_reports(
+    expected_revision,
+    linux_path=None,
+    macos_path=None,
+    pr_head_sha=None,
+    event=None,
+    platform_jobs_result=None,
+):
     """Combine Linux and macOS platform reports for one revision."""
     if not valid_sha(expected_revision):
         raise ValueError(f"invalid revision SHA: {expected_revision!r}")
     expected_table = load_expected_cases()
 
     platforms = {
-        "linux": _load_and_verify_platform_report("linux", linux_path, expected_revision, expected_table),
-        "macos": _load_and_verify_platform_report("macos", macos_path, expected_revision, expected_table),
+        "linux": _load_and_verify_platform_report(
+            "linux", linux_path, expected_revision, expected_table, platform_jobs_result=platform_jobs_result
+        ),
+        "macos": _load_and_verify_platform_report(
+            "macos", macos_path, expected_revision, expected_table, platform_jobs_result=platform_jobs_result
+        ),
     }
     outcomes = [platforms[k]["outcome"] for k in VALID_OS]
     if any(o not in ("passed", "untested") for o in outcomes):
@@ -209,6 +224,7 @@ def combine_platform_reports(expected_revision, linux_path=None, macos_path=None
         "report_type": "combined_report",
         "revision": expected_revision,
         "outcome": overall,
+        "platform_jobs_result": platform_jobs_result,
         "ci_context": ci_context,
         "known_limits": [
             {"os": k[0], "check": k[1], "case_id": k[2], "reason": v}
@@ -249,6 +265,7 @@ def cmd_combine(args):
             macos_path=args.macos,
             pr_head_sha=args.pr_head_sha,
             event=args.event,
+            platform_jobs_result=args.platform_jobs_result,
         )
     except ValueError as exc:
         print(f"platform_report: {exc}", file=sys.stderr)
@@ -286,6 +303,7 @@ def main(argv=None):
     c.add_argument("--summary", help="output Markdown summary path (default: <out>.md)")
     c.add_argument("--pr-head-sha", help="optional PR head SHA recorded as extra metadata")
     c.add_argument("--event", help="optional CI event name recorded as extra metadata")
+    c.add_argument("--platform-jobs-result", help="needs.toolchain.result from CI (e.g. success, failure)")
     c.set_defaults(func=cmd_combine)
 
     args = parser.parse_args(argv)
