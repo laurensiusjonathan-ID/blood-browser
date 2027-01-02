@@ -32,10 +32,13 @@ A browser written in Blood: one CPU document engine serving a native desktop app
 - List ready stories: `uv run _bmad/method/scripts/tickets.py --project-root "$PWD" next _bmad-output/initiative-blood-browser/tickets/<epic>`. Use the epic you are working on. Epic order is in the `after` fields of `_bmad-output/initiative-blood-browser/tickets/tickets.toml`.
 - Blood is pinned to v0.0.30 in `toolchain/blood.json`, verified on Linux x86-64 and macOS 15 arm64. Install it with `python3 tools/toolchain.py install`. Then use the compiler from `python3 tools/toolchain.py path` for `blood check`, `blood lint`, `blood test` and `blood build`.
 - On Linux, also run `python3 tools/wgpu.py install`. The system packages are listed in `.github/workflows/foundation.yml`.
-- Build one program with `"$(python3 tools/toolchain.py path)" build browser/headless -o out/headless`, or `browser/desktop`. Add `--release` for anything you measure.
+- Build one program with `"$(python3 tools/toolchain.py path)" build browser/headless -o out/headless`. Add `--release` for anything you measure.
+- For `browser/desktop` on Linux, put `BLOOD_CC="$(python3 tools/wgpu.py path)"` in front of the build command. Without it the build succeeds, but the program exits with `window_unavailable`.
+- `--isolated` (headless) and `--baseline-probe` (desktop) start `browser-renderer` from the same folder, so also build `browser/renderer -o out/browser-renderer`.
+- When you change `toolchain/blood.json`, run `python3 tools/toolchain.py probe`.
 - Before every PR, run `python3 tools/verify.py` (Blood check, lint and tests, dependency graph, S2 pattern, PNG, IPC and sandbox) and `python3 -m unittest discover -s tests`.
 - For window or frame changes, also run `python3 tools/window_probe.py` and `python3 tools/frame_probe.py`. For startup, memory or PNG cost, run `python3 tools/baseline.py --runs 30 --settle 30`; `--runs 3 --settle 2` is only a smoke test.
-- `.github/workflows/foundation.yml` runs these checks on both OSes and writes one report per OS; `README.md` explains it. PR runs use the smoke baseline; dispatch it with `full_baseline=true` for 30 runs. When you add, rename or remove a probe case, update `tools/expected_cases.json` in the same PR.
+- `.github/workflows/foundation.yml` runs these checks and the toolchain probe on both OSes and writes one report per OS; `README.md` explains it. PR runs use the smoke baseline; dispatch it with `full_baseline=true` for 30 runs. When you add, rename or remove a probe case, update `tools/expected_cases.json` in the same PR.
 - Blood is pre-alpha and breaks between releases. Check syntax and APIs against the docs for the version in use, not from memory.
 - Get macOS evidence from an Apple Silicon GitHub Actions runner. Report each OS separately as passed, failed or untested; a Linux pass says nothing about macOS.
 
