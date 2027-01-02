@@ -534,6 +534,7 @@ priv fn run_probe() -> u8
     fails { browser.controller.Fault }
 {
     let args = std.os.args()
+    if args.len() == 4 && args[0] == "sandbox" { return sandbox_cases(args[1], args[2], args[3]) }
     if args.len() == 4 && args[0] == "run" {
         let paths = Paths { renderer: args[1].clone(), testchild: args[2].clone(), dir: args[3].clone() }
         renderer_cases(paths)

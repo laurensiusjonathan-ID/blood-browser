@@ -14,7 +14,7 @@ priv fn serve(c: browser.ipc.Confined, grant: str) needs { std.sys.Stdio, std.sy
             if std.sys.Stdio.read_in_max(mut buf, n)? == 0 { return }
         }
         let h = browser.ipc.decode(buf.view_of())?
-        if h.request == 2 {
+        if h.request == 2 && buf.view_of()[browser.ipc.HEADER_LEN] == 1 {
             let empty: Vec<u8> = []
             h.op = empty[h.request]
         }
