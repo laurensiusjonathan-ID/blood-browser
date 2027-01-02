@@ -62,6 +62,10 @@ def chain_violations(headless, members, chain):
         out.append((chain, "engine_workspace_dependency"))
     if "browser.desktop" in chain[1:]:
         out.append((chain, "forbidden_dependency"))
+    if chain[0] == "browser.ipc" and len(chain) == 2:
+        out.append((chain, "ipc_dependency"))
+    if not chain[0].startswith("testchild.") and any(n.startswith("testchild.") for n in chain[1:]):
+        out.append((chain, "test_child_dependency"))
     return out
 
 

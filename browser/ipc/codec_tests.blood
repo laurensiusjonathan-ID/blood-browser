@@ -1,0 +1,133 @@
+/// Tests for browser.ipc (E00-S6).
+namespace browser.ipc
+
+priv fn sample() -> Header {
+    Header { kind: .Request, op: OP_RENDER, session: 0x0102030405060708, origin: 9, request: std.u64.MAX, len: 3 }
+}
+
+test "header bytes match the layout written by hand" {
+    let want: Vec<u8> = [
+        'B', 'B', 'I', '1', 1, 2, 0, 0,
+        1, 2, 3, 4, 5, 6, 7, 8,
+        0, 0, 0, 0, 0, 0, 0, 9,
+        255, 255, 255, 255, 255, 255, 255, 255,
+        0, 0, 0, 3, 0, 0, 0, 0,
+    ]
+    let got = encode_header(sample())
+    assert got.len() == HEADER_LEN
+    for i in 0..HEADER_LEN { assert got.view_of()[i] == want[i] }
+}
+
+test "decode refuses every malformed header with its own error" {
+    let good = encode_header(sample())
+    assert (try decode(good.view_of()[0..39])) is .Err(.ShortHeader)
+    let cases: Vec<(u64, u8, DecodeError)> = [
+        (0, 'X', DecodeError.BadMagic),
+        (3, '2', DecodeError.BadMagic),
+        (4, 0, DecodeError.BadKind),
+        (4, 5, DecodeError.BadKind),
+        (6, 1, DecodeError.BadFlags),
+        (7, 1, DecodeError.BadFlags),
+        (36, 1, DecodeError.BadReserved),
+        (39, 1, DecodeError.BadReserved),
+    ]
+    for (at, value, want) in cases {
+        let bad = good.view_of().to_vec()
+        bad[at] = value
+        assert (try decode(bad.view_of())) is .Err(e) && e == want
+    }
+}
+
+test "property: decode of encode returns the header" {
+    let rng = std.rand.seeded(6)
+    let kinds: Vec<Kind> = [.Request, .Reply, .Error, .Ready]
+    for _ in 0..2000 {
+        let h = Header {
+            kind: kinds[rng.below(4)],
+            op: rng.below(256).to_u8(),
+            session: rng.next(),
+            origin: rng.next(),
+            request: rng.next(),
+            len: 0,
+        }
+        let payload: Vec<u8> = Vec.filled(rng.below(64), 7)
+        let wire = encode(h, payload.view_of())?
+        assert wire.len() == HEADER_LEN + payload.len()
+        let back = decode(wire.view_of())?
+        h.len = payload.len().to_u32()
+        assert back == h
+    }
+}
+
+test "property: random and near-valid bytes never trap" {
+    let rng = std.rand.seeded(7)
+    let accepted: u64 = 0
+    let rejected: u64 = 0
+    for round in 0..20000 {
+        // Half the rounds are plain noise; the rest are a valid header with a few
+        // bytes overwritten and any length, so the later checks are reached too.
+        let bytes: Vec<u8> = Vec.new()
+        if round % 2 == 0 {
+            let whole = encode_header(sample())
+            bytes = whole.view_of().to_vec()
+            for _ in 0..rng.below(3) { bytes[rng.below(HEADER_LEN)] = rng.below(256).to_u8() }
+            if rng.below(2) == 0 {
+                for _ in 0..rng.below(HEADER_LEN) {
+                    let _ = bytes.pop() ?? 0
+                }
+            }
+        } else {
+            for _ in 0..rng.below(48) { bytes.push(rng.below(256).to_u8()) }
+        }
+        if (try decode(bytes.view_of())) is .Ok(_) { accepted += 1 } else { rejected += 1 }
+        let _: Option<u64> = try missing(bytes.view_of())
+    }
+    // Both outcomes of the decoder were reached often.
+    assert accepted > 1000 && rejected > 1000
+}
+
+test "missing asks for the header, then the payload, and refuses a large length" {
+    let wire = encode(sample(), std.bytes.of_str("abc").view_of())?
+    assert missing(wire.view_of()[0..0])? == 40
+    assert missing(wire.view_of()[0..39])? == 1
+    assert missing(wire.view_of()[0..40])? == 3
+    assert missing(wire.view_of()[0..43])? == 0
+    let h = sample()
+    h.len = 65537
+    let over = encode_header(h)
+    let refused: Option<u64> = try missing(over.view_of())
+    assert refused is .None
+    h.len = 65536
+    let limit = encode_header(h)
+    assert missing(limit.view_of())? == 65536
+}
+
+test "render reply length is exact and bounded" {
+    assert render_reply_len(2, 2)? == 32
+    assert render_reply_len(4096, 4095)? == 67092496
+    assert (try render_reply_len(4096, 4096)) is .Err(.TooLarge)
+    assert (try render_reply_len(MAX_RENDER_SIDE + 1, 1)) is .Err(.TooLarge)
+    assert (try render_reply_len(std.u32.MAX, std.u32.MAX)) is .Err(.TooLarge)
+    assert (try render_reply_len(0, 1)) is .Err(.Empty)
+    assert (try render_reply_len(1, 0)) is .Err(.Empty)
+}
+
+test "frame check refuses another size, stride or format" {
+    let good = encode_frame_desc(2, 1)
+    good.push_u64_be(0)
+    check_frame(good.view_of(), 2, 1)?
+    assert (try check_frame(good.view_of(), 1, 2)) is .Err(.BadFrame)
+    assert (try check_frame(good.view_of()[0..20], 2, 1)) is .Err(.BadLength)
+    for at in [3u64, 7u64, 11u64, 15u64] {
+        let bad = good.view_of().to_vec()
+        bad[at] = 99
+        assert (try check_frame(bad.view_of(), 2, 1)) is .Err(.BadFrame)
+    }
+}
+
+test "render request round trips and refuses another length" {
+    let r = RenderRequest { pattern: 1, width: 640, height: 480 }
+    let wire = encode_render_request(r)
+    assert decode_render_request(wire.view_of())? == r
+    assert (try decode_render_request(wire.view_of()[0..11])) is .Err(.BadLength)
+}

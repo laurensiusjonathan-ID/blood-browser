@@ -1,0 +1,182 @@
+/// The 40-byte message header, the payload limits and the fixed payload layouts (E00-S6).
+///
+/// Every integer is big-endian. Decoding is total: any input gives a header or a
+/// typed error. Nothing here does I/O, so both sides of a channel share it.
+///
+/// ```
+/// 0  magic "BBI1"   4 kind   5 op   6 flags u16 (0)
+/// 8  session u64   16 origin u64   24 request u64
+/// 32 payload length u32            36 reserved u32 (0)
+/// ```
+namespace browser.ipc
+
+pub const HEADER_LEN: u64 = 40
+
+/// Largest payload of any message except a Render reply.
+pub const DEFAULT_MAX: u64 = 65536
+/// Largest Render reply payload, frame descriptor included.
+pub const RENDER_MAX: u64 = 67108864
+/// Largest payload of an Error message: a short reason code.
+pub const ERROR_MAX: u64 = 64
+pub const FRAME_DESC_LEN: u64 = 16
+pub const RENDER_REQUEST_LEN: u64 = 12
+/// The only pixel format: RGBA8, straight alpha, sRGB.
+pub const FORMAT_RGBA8: u32 = 1
+/// The only synthetic pattern: the 2x2 reference, scaled by nearest neighbour.
+pub const PATTERN_REFERENCE: u32 = 1
+/// Largest accepted render width or height.
+pub const MAX_RENDER_SIDE: u32 = 16384
+
+pub const OP_NONE: u8 = 0
+pub const OP_PING: u8 = 1
+pub const OP_RENDER: u8 = 2
+pub const OP_READ_RESOURCE: u8 = 3
+
+/// The fixed diagnostics a child may write to stderr. The controller logs only these.
+pub const CODE_HARDEN: str = "BBR-HARDEN"
+pub const CODE_PROTOCOL: str = "BBR-PROTOCOL"
+pub const CODE_IO: str = "BBR-IO"
+
+@derive(Eq, Show, Copy) pub enum Kind { Request, Reply, Error, Ready }
+
+/// `op` stays a raw byte: an unknown operation is a permission question, not a framing error.
+@derive(Eq, Show, Copy) pub struct Header {
+    pub kind: Kind,
+    pub op: u8,
+    pub session: u64,
+    pub origin: u64,
+    pub request: u64,
+    pub len: u32,
+}
+
+@derive(Eq, Show, Copy) pub enum DecodeError { ShortHeader, BadMagic, BadKind, BadFlags, BadReserved }
+
+/// Why a size or a fixed payload was rejected.
+@derive(Eq, Show, Copy) pub enum LimitError { TooLarge, Empty, BadLength, BadFrame }
+
+priv fn be32(b: [u8], at: u64) -> u32 {
+    let v = (b[at].to_u64() << 24) | (b[at + 1].to_u64() << 16) | (b[at + 2].to_u64() << 8) | b[at + 3].to_u64()
+    v.to_u32()
+}
+
+priv fn be64(b: [u8], at: u64) -> u64 {
+    (be32(b, at).to_u64() << 32) | be32(b, at + 4).to_u64()
+}
+
+priv fn kind_byte(k: Kind) -> u8 {
+    match k {
+        .Request => 1,
+        .Reply => 2,
+        .Error => 3,
+        .Ready => 4,
+    }
+}
+
+/// Reads a header from the first `HEADER_LEN` bytes. The length it announces is not
+/// yet checked against any limit: the receiver does that before it buffers a payload.
+pub fn decode(bytes: [u8]) -> Header fails { DecodeError } {
+    if bytes.len() < HEADER_LEN { fail .ShortHeader }
+    if bytes[0] != 'B' || bytes[1] != 'B' || bytes[2] != 'I' || bytes[3] != '1' { fail .BadMagic }
+    let kind: Kind = if bytes[4] == 1 {
+        .Request
+    } else if bytes[4] == 2 {
+        .Reply
+    } else if bytes[4] == 3 {
+        .Error
+    } else if bytes[4] == 4 {
+        .Ready
+    } else {
+        fail .BadKind
+    }
+    if bytes[6] != 0 || bytes[7] != 0 { fail .BadFlags }
+    if be32(bytes, 36) != 0 { fail .BadReserved }
+    Header {
+        kind,
+        op: bytes[5],
+        session: be64(bytes, 8),
+        origin: be64(bytes, 16),
+        request: be64(bytes, 24),
+        len: be32(bytes, 32),
+    }
+}
+
+/// The 40 header bytes for `h`, with `h.len` as the payload length.
+pub fn encode_header(h: Header) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(HEADER_LEN)
+    out.push_str("BBI1")
+    out.push_byte(kind_byte(h.kind))
+    out.push_byte(h.op)
+    out.push_u16_be(0)
+    out.push_u64_be(h.session)
+    out.push_u64_be(h.origin)
+    out.push_u64_be(h.request)
+    out.push_u32_be(h.len)
+    out.push_u32_be(0)
+    out
+}
+
+/// A whole message. The length field is taken from `payload`, not from `h.len`.
+pub fn encode(h: Header, payload: [u8]) -> std.bytes.Bytes fails { LimitError } {
+    if payload.len() > RENDER_MAX { fail .TooLarge }
+    let full = h
+    full.len = payload.len().to_u32()
+    let out = encode_header(full)
+    out.push_bytes(payload)
+    out
+}
+
+/// For a child reading from the controller: how many more bytes complete the message
+/// at the front of `buf`, or 0 when it is whole. A length over `DEFAULT_MAX` fails as
+/// soon as the header is in, before any payload is read.
+pub fn missing(buf: [u8]) -> u64 fails { DecodeError, LimitError } {
+    if buf.len() < HEADER_LEN { return HEADER_LEN - buf.len() }
+    let h = decode(buf)?
+    if h.len.to_u64() > DEFAULT_MAX { fail .TooLarge }
+    let total = HEADER_LEN + h.len.to_u64()
+    if buf.len() >= total { 0 } else { total - buf.len() }
+}
+
+/// The exact payload length of a Render reply for this size.
+pub fn render_reply_len(width: u32, height: u32) -> u64 fails { LimitError } {
+    if width == 0 || height == 0 { fail .Empty }
+    if width > MAX_RENDER_SIDE || height > MAX_RENDER_SIDE { fail .TooLarge }
+    let total = FRAME_DESC_LEN + width.to_u64() * height.to_u64() * 4
+    if total > RENDER_MAX { fail .TooLarge }
+    total
+}
+
+@derive(Eq, Show, Copy) pub struct RenderRequest {
+    pub pattern: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+pub fn encode_render_request(r: RenderRequest) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(RENDER_REQUEST_LEN)
+    out.push_u32_be(r.pattern)
+    out.push_u32_be(r.width)
+    out.push_u32_be(r.height)
+    out
+}
+
+pub fn decode_render_request(bytes: [u8]) -> RenderRequest fails { LimitError } {
+    if bytes.len() != RENDER_REQUEST_LEN { fail .BadLength }
+    RenderRequest { pattern: be32(bytes, 0), width: be32(bytes, 4), height: be32(bytes, 8) }
+}
+
+/// The 16 bytes in front of the pixels of a Render reply. Pixels are tightly packed.
+pub fn encode_frame_desc(width: u32, height: u32) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(FRAME_DESC_LEN)
+    out.push_u32_be(width)
+    out.push_u32_be(height)
+    out.push_u32_be((width.to_u64() * 4).to_u32())
+    out.push_u32_be(FORMAT_RGBA8)
+    out
+}
+
+/// Fails unless the payload describes exactly the frame that was asked for.
+pub fn check_frame(payload: [u8], width: u32, height: u32) fails { LimitError } {
+    if payload.len() != render_reply_len(width, height)? { fail .BadLength }
+    if be32(payload, 0) != width || be32(payload, 4) != height { fail .BadFrame }
+    if be32(payload, 8).to_u64() != width.to_u64() * 4 || be32(payload, 12) != FORMAT_RGBA8 { fail .BadFrame }
+}

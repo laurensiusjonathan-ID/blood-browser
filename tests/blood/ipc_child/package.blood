@@ -1,0 +1,9 @@
+/// A hostile child for the controller's tests (E00-S6). Never shipped: production
+/// binaries carry no test hooks.
+Package {
+    name: "testchild.ipc"
+    entry: "testchild.ipc.main"
+    caps: [.Stdio, .Env, .Clock, .Process]
+    deps: [Dep { name: "browser.ipc" }]
+    ffi: Ffi { symbols: ["fcntl", "close", "getppid", "getpgid", "setpgid", "getpid", "kill", "prctl", "ptrace"] }
+}

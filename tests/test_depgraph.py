@@ -34,8 +34,8 @@ def manifest(name, deps=(), entry=None):
 
 class DepgraphTestCase(unittest.TestCase):
     def setUp(self):
-        # compiler_path() ends the process when the compiler is missing, so look first.
-        if not (common.TOOLCHAIN_DIR / common.load_pin()["version"] / "blood").is_file():
+        compiler = common.TOOLCHAIN_DIR / common.load_pin()["version"] / "blood"
+        if not compiler.is_file():
             self.skipTest("pinned compiler not installed; run tools/toolchain.py install")
 
     def make_workspace(self, members, broken=None):
@@ -205,6 +205,26 @@ class DepgraphTestCase(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         stderr = result.stderr.decode("utf-8", "replace")
         self.assertIn("depgraph: engine_workspace_dependency: engine -> helper", stderr)
+
+    def test_codec_must_not_depend_on_anything(self):
+        root = self.make_workspace({"browser.ipc": (["engine"], None), "engine": ([], None)})
+        result = self.run_check(root)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(
+            "depgraph: ipc_dependency: browser.ipc -> engine",
+            result.stderr.decode("utf-8", "replace"),
+        )
+
+    def test_production_must_not_depend_on_a_test_child(self):
+        root = self.make_workspace(
+            {"browser.controller": (["testchild.ipc"], None), "testchild.ipc": ([], None)}
+        )
+        result = self.run_check(root)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(
+            "depgraph: test_child_dependency: browser.controller -> testchild.ipc",
+            result.stderr.decode("utf-8", "replace"),
+        )
 
     def test_compiler_failure_exits_2_with_the_status_only(self):
         root = self.make_workspace({"engine": ([], None)}, broken="engine")

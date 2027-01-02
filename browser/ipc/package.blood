@@ -1,0 +1,6 @@
+/// Bounded binary messages between the controller and a child: codec and limits only, no I/O (E00-S6).
+Package {
+    name: "browser.ipc"
+    caps: []
+    deps: []
+}
