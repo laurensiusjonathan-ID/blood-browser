@@ -192,19 +192,30 @@ jobs:
             > out/report/release_simulation.txt
           SIM_RC=$?
           set -e
-
-          {
-            cat out/report/summary.md
-            echo ""
-            echo "## Release Simulation (exit ${SIM_RC})"
-            echo '```'
-            cat out/report/release_simulation.txt
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
+          echo "sim_rc=${SIM_RC}" >> "$GITHUB_OUTPUT"
       - name: Scan combined report artifacts for secrets and paths
         id: scan_report
         if: ${{ !cancelled() && steps.build_report.outcome == 'success' }}
         run: python3 tools/artifact_scan.py --path out/report
+      - name: Publish job summary
+        id: publish_summary
+        if: ${{ !cancelled() && steps.build_report.outcome == 'success' }}
+        env:
+          SCAN_OUTCOME: ${{ steps.scan_report.outcome }}
+          SIM_RC: ${{ steps.build_report.outputs.sim_rc }}
+        run: |
+          if [ "$SCAN_OUTCOME" = "success" ]; then
+            {
+              cat out/report/summary.md
+              echo ""
+              echo "## Release Simulation (exit ${SIM_RC})"
+              echo '```'
+              cat out/report/release_simulation.txt
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "Report summary withheld because the artifact secret scan failed." >> "$GITHUB_STEP_SUMMARY"
+          fi
       - name: Upload combined report
         if: ${{ !cancelled() && steps.scan_report.outcome == 'success' }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

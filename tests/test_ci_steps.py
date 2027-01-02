@@ -140,6 +140,17 @@ class VerifyReportAndCiStepsTests(unittest.TestCase):
         self.assertLess(found_ids.index("baseline"), found_ids.index("ci_steps"))
         self.assertLess(found_ids.index("ci_steps"), found_ids.index("scan"))
 
+    def test_foundation_workflow_publishes_summary_only_after_scan(self):
+        wf_text = (ROOT / ".github" / "workflows" / "foundation.yml").read_text(encoding="utf-8")
+        report_block = wf_text.split("\n  report:\n", 1)[1]
+        scan_pos = report_block.index("id: scan_report")
+        summary_positions = [m.start() for m in re.finditer(r"GITHUB_STEP_SUMMARY", report_block)]
+        self.assertTrue(summary_positions, "report job must write GITHUB_STEP_SUMMARY")
+        for pos in summary_positions:
+            self.assertGreater(pos, scan_pos, "GITHUB_STEP_SUMMARY must only be written after scan_report")
+        self.assertIn("steps.scan_report.outcome", report_block)
+        self.assertIn("withheld", report_block.lower())
+
 
 if __name__ == "__main__":
     unittest.main()

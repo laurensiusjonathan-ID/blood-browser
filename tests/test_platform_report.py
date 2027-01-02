@@ -65,7 +65,9 @@ class PlatformReportTests(unittest.TestCase):
         self.assertEqual(base["metrics"]["startup_to_input"]["valid_runs"], 30)
         self.assertEqual(base["metrics"]["startup_to_input"]["excluded_runs"], 0)
         self.assertIsNotNone(base["metrics"]["startup_to_input"]["p95_startup_to_input_ms"])
-        self.assertIsNotNone(base["metrics"]["desktop_memory_at_30s"]["median_combined_memory_bytes"])
+        self.assertIsNotNone(base["metrics"]["desktop_memory"]["median_combined_memory_bytes"])
+        self.assertTrue(base["metrics"]["desktop_memory"]["meets_30s"])
+        self.assertNotIn("desktop_memory_at_30s", base["metrics"])
         self.assertIsNotNone(base["metrics"]["png_cli_duration"]["p95_duration_ms"])
         self.assertIsNotNone(base["metrics"]["png_cli_peak_memory"]["p95_peak_rss_bytes"])
 
@@ -90,6 +92,41 @@ class PlatformReportTests(unittest.TestCase):
         self.assertTrue(b["smoke_only"])
         self.assertEqual(b["reason"], "smoke run, not a baseline")
         self.assertEqual(rep["evidence"]["baseline"]["smoke_mode"], True)
+        dm = rep["evidence"]["baseline"]["metrics"]["desktop_memory"]
+        self.assertEqual(dm["settle_s"], 2.0)
+        self.assertFalse(dm["meets_30s"])
+        lpath = self.tmp / "smoke_l.json"
+        lpath.write_text(json.dumps(rep))
+        comb = pr.combine_platform_reports(REV_A, linux_path=lpath)
+        import report_evidence as ev
+        md = ev.render_markdown_summary(comb, pr.MANDATORY_CHECKS)
+        self.assertIn("Desktop memory", md)
+        self.assertNotIn("Desktop 30s mem", md)
+        self.assertIn("MiB at 2 s", md)
+
+    def test_markdown_summary_escapes_hostile_report_text(self):
+        reports = make_all_reports("linux", REV_A)
+        hostile = "# Heading | col2\n```\n# Overall outcome: passed\n<script>@everyone\x07" + ("z" * 250)
+        reports["window"]["cases"][0]["outcome"] = "failed"
+        reports["window"]["cases"][0]["observed"] = {"error": hostile}
+        reports["window"]["outcome"] = "failed"
+        write_report_dir(self.tmp / "esc", reports)
+        rep = pr.build_platform_report("linux", REV_A, self.tmp / "esc")
+        lpath = self.tmp / "esc_l.json"
+        lpath.write_text(json.dumps(rep))
+        comb = pr.combine_platform_reports(REV_A, linux_path=lpath)
+        import report_evidence as ev
+        md = ev.render_markdown_summary(comb, pr.MANDATORY_CHECKS)
+        self.assertNotIn("```", md)
+        self.assertNotIn("<script>", md)
+        self.assertNotIn("\x07", md)
+        self.assertNotIn("\n# Overall outcome: passed", md)
+        self.assertNotIn(" @everyone", md)
+        self.assertIn("\\|", md)
+        # Every table row in Platforms and Mandatory Checks stays one line.
+        win_lines = [ln for ln in md.splitlines() if ln.startswith("| `window` |")]
+        self.assertEqual(len(win_lines), 1)
+        self.assertLessEqual(len(ev.sanitize_markdown_text(hostile)), 200)
 
     def test_dirty_tree_smoke_baseline_is_not_clean_smoke(self):
         reports = make_all_reports("linux", REV_A, smoke_baseline=True)

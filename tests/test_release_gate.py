@@ -509,6 +509,22 @@ class ReleaseGateTests(unittest.TestCase):
         self.assertEqual(r_bad.returncode, 1)
         self.assertIn("issues_unreadable", r_bad.stderr)
 
+    def test_simulation_output_escapes_hostile_report_text(self):
+        issues = self._write_issues([])
+        linux = make_all_reports("linux", REV_A)
+        linux["window"]["cases"][0]["outcome"] = "failed"
+        linux["window"]["cases"][0]["observed"] = {"error": "bad\n```\n# Fake Heading\n<img src=x>@team\x07"}
+        linux["window"]["outcome"] = "failed"
+        comb = self._build_combined(linux, make_all_reports("macos", REV_A))
+        res = self._run_gate("simulate", "--report", str(comb), "--revision", REV_A, "--issues", str(issues))
+        self.assertEqual(res.returncode, 1)
+        lines = res.stdout.strip().splitlines()
+        self.assertEqual(len(lines), 1)
+        self.assertNotIn("```", res.stdout)
+        self.assertNotIn("<img", res.stdout)
+        self.assertNotIn("\x07", res.stdout)
+        self.assertIn("\\@team", res.stdout)
+
     def test_runs_under_faked_darwin_arm64_platform(self):
         with mock.patch.object(common, "os_key", return_value="macos"), mock.patch.object(
             common, "platform_info", return_value={"os": "darwin", "arch": "arm64", "os_version": "15.8.3"}
