@@ -52,7 +52,7 @@ def case(name, expected, observed, mechanism, code=None, requirement=19, outcome
                 **data)
 
 
-def operation(op, confined, control, linux):
+def operation(op, confined, control, linux, *, fork_calibrated=False):
     mechanism = ("Landlock" if op in LANDLOCK else "seccomp") if linux else "Seatbelt"
     code = confined["errno"]
     want = "allowed" if op in ALLOWED else "denied"
@@ -63,16 +63,28 @@ def operation(op, confined, control, linux):
     effect = op if op in ("sendto", "bind", "listen") else None
     ok = (not confined.get("network_effect") and confined["status"] == 0 and code in required and confined["live_peer"]
           and confined.get("stage") != "attach" and not confined["connected"] and confined["clean"] and confined["unchanged"])
-    calibrated = (control.get("network_effect") == effect and control["status"] == 0 and control["errno"] == 0 and control["live_peer"]
+    control_ok = (control.get("network_effect") == effect and control["status"] == 0 and control["live_peer"]
                   and control["clean"] and control["connected"] == (op == "connect")
                   and control["unchanged"] == (op not in MUTATIONS))
+    calibrated = control_ok and control["errno"] == 0
+    extra = {}
+    if op == "helper_attach":
+        # The fork case establishes that the harness can start a helper.
+        # PT_ATTACH may be independently prohibited on the Mac running CI.
+        ok = ok and not linux and confined.get("stage") == "fork"
+        attach = control_ok and control.get("stage") == "attach"
+        calibrated = fork_calibrated and attach and control["errno"] in (0, errno.EPERM)
+        extra.update(fork_calibrated=fork_calibrated, control_errno=control["errno"])
+        if attach and control["errno"] == errno.EPERM:
+            extra["note"] = "macOS also refuses the attach without the sandbox"
     outcome = "passed" if ok and calibrated else "failed"
-    if ok and not calibrated and control["clean"] and control["errno"] != 0 and op not in ("marker", "socket_inet"):
+    if ok and not calibrated and control_ok and control["errno"] != 0 and op not in ("marker", "socket_inet"):
         outcome = "untested"
-    return case(op, want, observed, mechanism, code, outcome=outcome, confined=confined, control=control)
+    return case(op, want, observed, mechanism, code, outcome=outcome, confined=confined, control=control, **extra)
 
 
 def operations(bins, linux):
+    fork_calibrated = False
     for op in OPERATIONS + (LINUX if linux else ["helper_attach"]):
         # A synthetic environment even for the parent targeted by the environ probe.
         result = common.run_child(
@@ -83,7 +95,10 @@ def operations(bins, linux):
             yield case(op, "allowed" if op in ALLOWED else "denied", "fixture unavailable",
                        "fixture", outcome="untested", status=result.returncode)
         else:
-            yield operation(op, *json.loads(result.stdout), linux)
+            row = operation(op, *json.loads(result.stdout), linux, fork_calibrated=fork_calibrated)
+            if op == "fork":
+                fork_calibrated = row["outcome"] == "passed"
+            yield row
 
 
 def claim_ok(row, linux):

@@ -54,3 +54,17 @@ class SandboxChecks(unittest.TestCase):
             self.assertEqual(probe.operation(op, denied, record(), True)["outcome"], "failed")
             denied["network_effect"] = op
             self.assertEqual(probe.operation(op, denied, control, True)["outcome"], "failed")
+
+    def test_helper_must_stop_at_a_calibrated_fork(self):
+        def grade(stage="fork", control_stage="attach", code=errno.EPERM, calibrated=True):
+            return probe.operation("helper_attach", record(errno.EPERM, stage=stage),
+                                   record(code, stage=control_stage), False, fork_calibrated=calibrated)
+
+        self.assertEqual(grade()["outcome"], "passed")
+        self.assertEqual(grade()["control_errno"], 1)
+        self.assertIn("macOS also refuses", grade()["note"])
+        self.assertEqual(grade(code=0)["outcome"], "passed")
+        self.assertNotEqual(grade(calibrated=False)["outcome"], "passed")
+        self.assertNotEqual(grade(control_stage="fork")["outcome"], "passed")
+        self.assertNotEqual(grade(code=255)["outcome"], "passed")
+        self.assertEqual(grade(stage="attach")["outcome"], "failed")
