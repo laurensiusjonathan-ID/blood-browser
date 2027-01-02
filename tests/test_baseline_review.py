@@ -86,7 +86,7 @@ class FrameOriginTests(unittest.TestCase):
 
 
 class DesktopLeftoverAndCacheTests(unittest.TestCase):
-    def _mock_desktop_run(self, leftover_val, run_memory=False):
+    def _mock_desktop_run(self, live_vals, run_memory=False):
         ready = {
             "event": "ready", "t_ms": 1, "ready_us": 1000, "sandbox_us": 10, "window_us": 900,
             "render_us": 40, "present_us": 45, "w": 480, "h": 360, "width": W, "height": H,
@@ -122,6 +122,13 @@ class DesktopLeftoverAndCacheTests(unittest.TestCase):
         fake_conn = SimpleNamespace(move_window=lambda *a: None, focus_window=lambda *a: None, send_wm_delete=lambda *a: None)
         bins = {"desktop": Path("/tmp/fake-desktop"), "renderer": Path("/tmp/fake-renderer")}
         stopped = []
+        scan = {"n": 0}
+
+        def fake_live(_paths):
+            val = live_vals[min(scan["n"], len(live_vals) - 1)]
+            scan["n"] += 1
+            return val
+
         mem_result = {
             "memory_method": "linux_proc_smaps_rollup_pss_sum",
             "combined_memory_bytes": 100_000, "combined_pss_bytes": 100_000, "combined_rss_bytes": 120_000,
@@ -133,8 +140,8 @@ class DesktopLeftoverAndCacheTests(unittest.TestCase):
                 mock.patch.object(bsys, "verify_desktop_renderer_external",
                                   return_value={"verified": True, "child_of_desktop": True, "reasons": []}), \
                 mock.patch.object(bsys, "discover_run_pids", return_value=([], set())), \
-                mock.patch.object(bsys, "live_processes_of", return_value=leftover_val), \
-                mock.patch.object(bsys, "stop_processes_of", side_effect=lambda p: stopped.append(p) or []), \
+                mock.patch.object(bsys, "live_processes_of", side_effect=fake_live), \
+                mock.patch.object(bsys, "stop_processes_of", side_effect=lambda p, **k: stopped.append(p) or []), \
                 mock.patch.object(bsys, "snapshot_tree_cpu", return_value=(0.1, "m")), \
                 mock.patch.object(bsys, "measure_tree_memory", return_value=mem_result):
             if run_memory:
@@ -144,10 +151,17 @@ class DesktopLeftoverAndCacheTests(unittest.TestCase):
         return sample, stopped
 
     def test_desktop_startup_and_memory_reject_leftover_or_ps_failure(self):
+        # live_vals = [before-scan, after-scan]; leftover checks see only new pids.
         for run_memory in (False, True):
-            for leftover, want_ok, want_stop in (([], True, False), ([5555], False, True), (None, False, False)):
-                with self.subTest(memory=run_memory, leftover=leftover):
-                    sample, stopped = self._mock_desktop_run(leftover, run_memory=run_memory)
+            for live_vals, want_ok, want_stop in (
+                ([[], []], True, False),            # clean run
+                ([[], [5555]], False, True),        # leftover appeared during the run
+                ([[5555], [5555]], True, False),    # pid predates the run: foreign session, ignored
+                ([None, [5555]], False, False),     # before-scan failed: invalid, nothing killed
+                ([[], None], False, False),         # after-scan failed: invalid, nothing killed
+            ):
+                with self.subTest(memory=run_memory, live_vals=live_vals):
+                    sample, stopped = self._mock_desktop_run(live_vals, run_memory=run_memory)
                     self.assertEqual(sample["no_leftover_processes"], want_ok)
                     self.assertEqual(bool(stopped), want_stop)
                     if want_stop:

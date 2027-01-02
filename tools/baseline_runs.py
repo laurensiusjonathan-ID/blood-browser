@@ -188,7 +188,7 @@ def _grab_and_compare_desktop(os_key, conn, pid, ready_ev, expected_bytes, scree
         grab_path.unlink(missing_ok=True)
 
 
-def _base_desktop_sample(attempt, ready, app, renderer_bin=None):
+def _base_desktop_sample(attempt, ready, app, renderer_bin=None, before=()):
     sample = {
         "attempt": attempt,
         "exit_code": None,
@@ -226,9 +226,9 @@ def _base_desktop_sample(attempt, ready, app, renderer_bin=None):
         )
     else:
         rc, no_left, _ = app.finish(timeout=5.0)
-        left_r = bsys.live_processes_of([renderer_bin]) if renderer_bin else []
+        left_r = bsys.new_processes_of([renderer_bin], before) if renderer_bin else []
         if left_r:
-            bsys.stop_processes_of(renderer_bin)
+            bsys.stop_processes_of(renderer_bin, keep=before)
         err = _extract_error(app.err_lines, "desktop: ")
         sample["exit_code"] = rc
         sample["leftover_renderers"] = left_r
@@ -246,13 +246,14 @@ def run_desktop_startup_once(attempt, bins, os_key, conn, screens_dir, save_stat
     """One short desktop run measuring spawn -> accepted first key on one monotonic clock."""
     env = _desktop_env(os_key, cache_dir)
     argv = [str(bins["desktop"]), "--baseline-probe", "--renderer", str(bins["renderer"])]
+    before = bsys.live_processes_of([bins["renderer"]])
     t_spawn = time.monotonic_ns()
     app = BaselineApp(argv, env)
     checked_leftovers = False
     try:
         ready = app.next_event("ready", timeout=15.0)
         t_ready = time.monotonic_ns()
-        sample = _base_desktop_sample(attempt, ready, app, bins["renderer"])
+        sample = _base_desktop_sample(attempt, ready, app, bins["renderer"], before)
         if not ready:
             checked_leftovers = True
             return sample
@@ -328,7 +329,7 @@ def run_desktop_startup_once(attempt, bins, os_key, conn, screens_dir, save_stat
         rc, no_left, no_leaks = app.finish(timeout=10.0, typed=TYPED_CHAR)
         close_ev = app.next_event("close", timeout=0.5)
         left_pids, _ = bsys.discover_run_pids(app.proc.pid, app.mark, os_key)
-        left_renderers = bsys.live_processes_of([bins["renderer"]])
+        left_renderers = bsys.new_processes_of([bins["renderer"]], before)
         checked_leftovers = True
         sample["exit_code"] = rc
         sample["close_reason"] = close_ev["reason"] if close_ev else None
@@ -336,23 +337,24 @@ def run_desktop_startup_once(attempt, bins, os_key, conn, screens_dir, save_stat
         sample["no_leftover_processes"] = no_left and not left_pids and left_renderers == []
         sample["no_log_leaks"] = no_leaks
         if left_renderers:
-            bsys.stop_processes_of(bins["renderer"])
+            bsys.stop_processes_of(bins["renderer"], keep=before)
         return sample
     finally:
         app.kill()
         if not checked_leftovers:
-            bsys.stop_processes_of(bins["renderer"])
+            bsys.stop_processes_of(bins["renderer"], keep=before)
 
 
 def run_desktop_memory_once(attempt, bins, os_key, conn, settle_s, screens_dir, save_state, frame_state, cache_dir=None):
     """One desktop run settled for `settle_s` seconds measuring combined memory and idle CPU."""
     env = _desktop_env(os_key, cache_dir)
     argv = [str(bins["desktop"]), "--baseline-probe", "--renderer", str(bins["renderer"])]
+    before = bsys.live_processes_of([bins["renderer"]])
     app = BaselineApp(argv, env)
     checked_leftovers = False
     try:
         ready = app.next_event("ready", timeout=15.0)
-        sample = _base_desktop_sample(attempt, ready, app, bins["renderer"])
+        sample = _base_desktop_sample(attempt, ready, app, bins["renderer"], before)
         if not ready:
             checked_leftovers = True
             return sample
@@ -429,7 +431,7 @@ def run_desktop_memory_once(attempt, bins, os_key, conn, settle_s, screens_dir, 
         rc, no_left, no_leaks = app.finish(timeout=10.0)
         close_ev = app.next_event("close", timeout=0.5)
         left_pids, _ = bsys.discover_run_pids(app.proc.pid, app.mark, os_key)
-        left_renderers = bsys.live_processes_of([bins["renderer"]])
+        left_renderers = bsys.new_processes_of([bins["renderer"]], before)
         checked_leftovers = True
         sample["exit_code"] = rc
         sample["close_reason"] = close_ev["reason"] if close_ev else None
@@ -437,16 +439,17 @@ def run_desktop_memory_once(attempt, bins, os_key, conn, settle_s, screens_dir, 
         sample["no_leftover_processes"] = no_left and not left_pids and left_renderers == []
         sample["no_log_leaks"] = no_leaks
         if left_renderers:
-            bsys.stop_processes_of(bins["renderer"])
+            bsys.stop_processes_of(bins["renderer"], keep=before)
         return sample
     finally:
         app.kill()
         if not checked_leftovers:
-            bsys.stop_processes_of(bins["renderer"])
+            bsys.stop_processes_of(bins["renderer"], keep=before)
 
 
 def run_png_once(attempt, bins, width, height, expected_bytes, env, external_sandbox, *, memory=False):
     """One isolated headless PNG run (duration or independent peak RSS)."""
+    before = bsys.live_processes_of([bins["headless"], bins["renderer"]])
     with tempfile.TemporaryDirectory(prefix="baseline-png-") as tmp:
         target = Path(tmp) / f"run_{attempt}.png"
         argv = [
@@ -466,9 +469,9 @@ def run_png_once(attempt, bins, width, height, expected_bytes, env, external_san
                 code, out, err, dur_s, _ = png_system.run_once(argv, env)
                 duration_ms = round(dur_s * 1000.0, 3)
         except subprocess.TimeoutExpired:
-            leftover = bsys.live_processes_of([bins["headless"], bins["renderer"]])
+            leftover = bsys.new_processes_of([bins["headless"], bins["renderer"]], before)
             if leftover:
-                bsys.stop_processes_of(bins["renderer"])
+                bsys.stop_processes_of(bins["renderer"], keep=before)
             return {
                 "attempt": attempt,
                 "exit_code": -1,
@@ -480,10 +483,10 @@ def run_png_once(attempt, bins, width, height, expected_bytes, env, external_san
                 "mismatched_pixels": width * height,
                 "no_leftover_processes": leftover == [],
             }
-        left_procs = bsys.live_processes_of([bins["headless"], bins["renderer"]])
+        left_procs = bsys.new_processes_of([bins["headless"], bins["renderer"]], before)
         no_leftover = left_procs == []
         if left_procs:
-            bsys.stop_processes_of(bins["renderer"])
+            bsys.stop_processes_of(bins["renderer"], keep=before)
 
         out_lines = [l for l in out.decode("utf-8", "replace").splitlines() if l.strip()]
         err_lines = [l for l in err.decode("utf-8", "replace").splitlines() if l.strip()]

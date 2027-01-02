@@ -6,6 +6,7 @@ client that requests the frame and draws its own pattern is caught.
 """
 
 import os
+import subprocess
 import tempfile
 import time
 from pathlib import Path
@@ -42,16 +43,17 @@ def run_frame_origin_desktop(bins, os_key, conn, screens_dir, frame_state, cache
     env = _desktop_env(os_key, cache_dir)
     altered_bin = bins["altered"]
     argv = [str(bins["desktop"]), "--baseline-probe", "--renderer", str(altered_bin)]
+    before = bsys.live_processes_of([altered_bin])
     app = BaselineApp(argv, env)
     checked_leftovers = False
     try:
         ready = app.next_event("ready", timeout=15.0)
         if not ready:
             rc, no_left, _ = app.finish(timeout=5.0)
-            left_r = bsys.live_processes_of([altered_bin])
+            left_r = bsys.new_processes_of([altered_bin], before)
             checked_leftovers = True
             if left_r:
-                bsys.stop_processes_of(altered_bin)
+                bsys.stop_processes_of(altered_bin, keep=before)
             return {
                 "id": "frame-origin-desktop", "requirement": "E00-REQ-22, E00-REQ-23",
                 "expected": "window displays altered pixel (3,1) cyan from confined testchild.altered with matching hash",
@@ -133,10 +135,10 @@ def run_frame_origin_desktop(bins, os_key, conn, screens_dir, frame_state, cache
 
         rc, no_left, no_leaks = app.finish(timeout=10.0)
         left_pids, _ = bsys.discover_run_pids(app.proc.pid, app.mark, os_key)
-        left_r = bsys.live_processes_of([altered_bin])
+        left_r = bsys.new_processes_of([altered_bin], before)
         checked_leftovers = True
         if left_r:
-            bsys.stop_processes_of(altered_bin)
+            bsys.stop_processes_of(altered_bin, keep=before)
         hash_ok = ready["frame_sha"] == alt_sha
         ok = (
             rc == 0 and _sandbox_verdict_ok(ready, os_key) and ext_ok and rect_ok
@@ -156,7 +158,7 @@ def run_frame_origin_desktop(bins, os_key, conn, screens_dir, frame_state, cache
     finally:
         app.kill()
         if not checked_leftovers:
-            bsys.stop_processes_of(altered_bin)
+            bsys.stop_processes_of(altered_bin, keep=before)
 
 
 def run_frame_origin_png(bins, os_key, width, height, env):
@@ -164,6 +166,7 @@ def run_frame_origin_png(bins, os_key, width, height, env):
     altered_bin = bins["altered"]
     alt_bytes = fc.expected_pattern_bytes(width, height, [bs.ALTERED_PIXEL])
     alt_sha = fc.fnv1a64(alt_bytes)
+    before = bsys.live_processes_of([bins["headless"], altered_bin])
     with tempfile.TemporaryDirectory(prefix="baseline-origin-png-") as tmp:
         target = Path(tmp) / "origin.png"
         argv = [
@@ -173,18 +176,18 @@ def run_frame_origin_png(bins, os_key, width, height, env):
         try:
             code, out, err, _, _ = png_system.run_once(argv, env)
         except subprocess.TimeoutExpired:
-            left = bsys.live_processes_of([bins["headless"], altered_bin])
+            left = bsys.new_processes_of([bins["headless"], altered_bin], before)
             if left:
-                bsys.stop_processes_of(altered_bin)
+                bsys.stop_processes_of(altered_bin, keep=before)
             return {
                 "id": "frame-origin-png", "requirement": "E00-REQ-22, E00-REQ-23",
                 "expected": "PNG encodes altered pixel (3,1) cyan from confined testchild.altered with matching hash",
                 "observed": {"error": "timeout", "leftover": left},
                 "outcome": "failed",
             }
-        left = bsys.live_processes_of([bins["headless"], altered_bin])
+        left = bsys.new_processes_of([bins["headless"], altered_bin], before)
         if left:
-            bsys.stop_processes_of(altered_bin)
+            bsys.stop_processes_of(altered_bin, keep=before)
         out_lines = [l for l in out.decode("utf-8", "replace").splitlines() if l.strip()]
         ev = bs.parse_png_event(out_lines[0]) if len(out_lines) == 1 else None
         pix_ok, details = False, {"error": "png_missing"}

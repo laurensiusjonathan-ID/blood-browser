@@ -221,9 +221,11 @@ def live_processes_of(paths):
     return found
 
 
-def stop_processes_of(path):
-    """Send SIGKILL only to live processes whose command matches `path` exactly."""
-    pids = live_processes_of([path]) or []
+def stop_processes_of(path, keep=()):
+    """Send SIGKILL only to live processes whose command matches `path` exactly,
+    and never to a pid in `keep`: those were already running before the run
+    started and may belong to another session."""
+    pids = [pid for pid in live_processes_of([path]) or [] if pid not in keep]
     for pid in pids:
         try:
             os.kill(pid, signal.SIGKILL)
@@ -231,9 +233,26 @@ def stop_processes_of(path):
             pass
     if pids:
         deadline = time.monotonic() + 1.0
-        while time.monotonic() < deadline and (live_processes_of([path]) or []):
+        while time.monotonic() < deadline:
+            remaining = [pid for pid in live_processes_of([path]) or [] if pid not in keep]
+            if not remaining:
+                break
             time.sleep(0.05)
     return pids
+
+
+def new_processes_of(paths, before):
+    """Pids from a fresh `live_processes_of` scan that were not in `before`.
+
+    None when the scan fails or `before` itself was None: the caller must then
+    treat the run as invalid and must not signal anything.
+    """
+    if before is None:
+        return None
+    current = live_processes_of(paths)
+    if current is None:
+        return None
+    return [pid for pid in current if pid not in before]
 
 
 def verify_desktop_renderer_external(desktop_pid, renderer_pid, expected_frame_bytes, os_key):
