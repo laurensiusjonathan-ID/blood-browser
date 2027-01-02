@@ -131,6 +131,7 @@ priv fn start_element(mut tree: Tree, s: str, mut i: u64, move name: str) fails 
     if !in_head(name) { begin_body(mut tree) }
     if is_block(name) { close_element(mut tree, "p", false) }
     if name == "li" { close_element(mut tree, "li", true) }
+    if name == "a" { close_element(mut tree, "a", false) }
     check_child(tree)?
     let depth = tree.nodes[tree.top].depth + 1
     let at = tree.nodes.len()
@@ -214,10 +215,21 @@ priv fn add_words(mut words: Words, s: str) {
         } else {
             let start = i
             while i < s.len() && !std.text.is_ascii_space(s.byte(i)) { i += 1 }
-            if words.space && !words.value.is_empty() { words.value.push(" ") }
+            if words.space && !words.value.is_empty() && !words.value.ends_with("\n") {
+                words.value.push(" ")
+            }
             words.space = false
             words.value.push(s[start..i])
         }
+    }
+}
+
+priv fn add_break(mut words: Words, pre: u64) {
+    if pre > 0 {
+        words.space = false
+        words.value.push("\n")
+    } else {
+        words.space = true
     }
 }
 
@@ -225,15 +237,27 @@ priv fn hidden(name: str) -> bool {
     name == "head" || name == "title" || raw_text(name)
 }
 
-priv fn label(doc: Document, at: u64) -> str {
+/// A label stays one item across blocks. Only explicit breaks in pre
+/// preserve newlines, including when pre surrounds the link.
+priv fn label(doc: Document, at: u64, outer_pre: u64) -> str {
     let words = Words { value: "", space: false }
+    let pre = outer_pre
     let i = at + 1
     while i < doc.nodes[at].end {
+        let closing = i
         if hidden(doc.nodes[i].name) {
             i = doc.nodes[i].end
         } else {
+            if is_block(doc.nodes[i].name) { words.space = true }
+            if doc.nodes[i].name == "pre" { pre += 1 }
+            if doc.nodes[i].name == "br" { add_break(mut words, pre) }
             if doc.nodes[i].name.is_empty() { add_words(mut words, doc.nodes[i].text) }
             i += 1
+        }
+        while closing > at && doc.nodes[closing].end == i {
+            if is_block(doc.nodes[closing].name) { words.space = true }
+            if doc.nodes[closing].name == "pre" { pre -= 1 }
+            closing = doc.nodes[closing].parent
         }
     }
     words.value
@@ -263,7 +287,7 @@ pub fn content(doc: Document, name: str) -> Content {
     let title = ""
     for at in 1..doc.nodes.len() {
         if doc.nodes[at].name == "title" {
-            title = label(doc, at)
+            title = label(doc, at, 0)
             break
         }
     }
@@ -280,11 +304,12 @@ pub fn content(doc: Document, name: str) -> Content {
             flush_text(mut items, mut words)
             let reference = doc.nodes[i].attrs.get_cloned("href").unwrap_or("")
             let href = resolve(name, reference)
-            items.push(ContentItem { kind: .Link, text: label(doc, i), href })
+            items.push(ContentItem { kind: .Link, text: label(doc, i, pre), href })
             i = doc.nodes[i].end
         } else {
             if is_block(tag) { flush_text(mut items, mut words) }
             if tag == "pre" { pre += 1 }
+            if tag == "br" { add_break(mut words, pre) }
             if tag.is_empty() {
                 if pre > 0 {
                     let parent = doc.nodes[i].parent

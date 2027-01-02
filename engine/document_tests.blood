@@ -256,3 +256,48 @@ test "a link inside pre collapses its label without trimming surrounding text" {
     expect_link(c, 1, "y z", "a")
     expect_text(c, 2, " q ")
 }
+
+test "br separates words and collapses with adjacent whitespace" {
+    let c = read_content("<br>one<br>two <br><br> three<br>")?
+    assert c.items.len() == 1
+    expect_text(c, 0, "one two three")
+}
+
+test "pre preserves each br including leading and trailing breaks" {
+    let c = read_content("<pre><br>one<br><br>two<br></pre>")?
+    assert c.items.len() == 1
+    expect_text(c, 0, "\none\n\ntwo\n")
+}
+
+test "br separates words in a link label" {
+    let c = read_content("<a href=x>one<br>two</a>")?
+    assert c.items.len() == 1
+    expect_link(c, 0, "one two", "docs/x")
+}
+
+test "br in a link preserves breaks within pre only" {
+    let c = read_content("<pre><a href=x>one<br>two</a></pre><a href=y>one<pre>two<br>three</pre>four<br>five</a>")?
+    assert c.items.len() == 2
+    expect_link(c, 0, "one\ntwo", "docs/x")
+    expect_link(c, 1, "one two\nthree four five", "docs/y")
+}
+
+test "link label separates words on entry to and exit from a block" {
+    let c = read_content("<a href=x>one<div>two</div>three</a>")?
+    assert c.items.len() == 1
+    expect_link(c, 0, "one two three", "docs/x")
+}
+
+test "a new anchor closes the previous link" {
+    let c = read_content("<a href=x>one<a href=y>two</a>")?
+    assert c.items.len() == 2
+    expect_link(c, 0, "one", "docs/x")
+    expect_link(c, 1, "two", "docs/y")
+}
+
+test "title trims adjacent newlines and keeps literal markup in RCDATA" {
+    let c = read_content("\n<title>\none\ntwo<br>three\n</title>\n<p>body</p>")?
+    assert c.title == "one two<br>three"
+    assert c.items.len() == 1
+    expect_text(c, 0, "body")
+}
