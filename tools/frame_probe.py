@@ -53,6 +53,7 @@ BIN_PATH = window_probe.BIN_PATH
 PIXEL_ONE = (3, 1, 0x00FFFFFF)
 PIXEL_HELD = (5, 2, 0x0000FFFF)
 PIXEL_REUSE = (6, 3, 0xFF0000FF)
+PIXEL_TWO = (7, 4, 0x00FF00FF)
 RESIZES = {1: [(600, 440), (560, 420), (520, 400)],
            2: [(1000, 740), (960, 700), (920, 660)]}
 # A size nothing else uses, so with the buffer held the next frame cannot
@@ -109,21 +110,26 @@ class FrameApp(window_probe.App):
 
 
 def stderr_problems(lines, expected_rejections):
-    """Only library noise, the open line and the exact frame_rejected
-    diagnostics may appear on the app's stderr."""
+    """Only library noise, the open line, bad-command diagnostics and the
+    frame_rejected diagnostics for expected reasons may appear on stderr.
+    Every expected reason must appear at least once."""
     problems = []
+    seen = set()
     for line in lines:
-        if not line.strip() or line.startswith(LIBRARY_PREFIXES) or line.startswith("desktop: frame_probe_open"):
+        if (not line.strip() or line.startswith(LIBRARY_PREFIXES)
+                or line.startswith("desktop: frame_probe_open")
+                or line.startswith("desktop: bad_command")):
             continue
         if line.startswith("desktop: frame_rejected:"):
             reason = line.split(":", 2)[2]
             if reason not in expected_rejections:
                 problems.append(line)
             else:
-                expected_rejections.discard(reason)
+                seen.add(reason)
             continue
         problems.append(line)
-    problems.extend(f"missing_rejection:{reason}" for reason in sorted(expected_rejections))
+    problems.extend(f"missing_rejection:{reason}"
+                    for reason in sorted(expected_rejections - seen))
     return problems
 
 
@@ -383,7 +389,8 @@ def run_scenario(app, conn, tag, screens_dir, scale_milli, tol=0, convert=None,
             ev, "alpha composition against the hand written fixture")
 
     # Broken frames must be rejected with the screen untouched (E00-REQ-08).
-    rejections = {"short": "short_buffer", "stride": "bad_stride", "huge": "too_large"}
+    rejections = {"short": "short_buffer", "stride": "bad_stride", "huge": "too_large",
+                  "notopaque": "not_opaque"}
     expected_rejections = set(rejections.values())
     width, height = conn.size()
     before = grab()
@@ -399,6 +406,72 @@ def run_scenario(app, conn, tag, screens_dir, scale_milli, tol=0, convert=None,
                              before, rect, ev)
         except Exception as e:  # noqa: BLE001
             fail_case(f"bad_{kind}", "E00-REQ-08", e)
+
+    # A translucent pixel is refused by the presenter, is not kept in the
+    # model, and leaves the screen alone; a later opaque pixel still works.
+    try:
+        width, height = conn.size()
+        before = grab()
+        app.send(f"pixel {PIXEL_ONE[0]} {PIXEL_ONE[1]} 00ffff80")
+        rejected_ev = cur.wait(app, "rejected", predicate=lambda e: e.get("action") == "pixel")
+        events.append(rejected_ev)
+        wait_alive(app, "translucent pixel")
+        time.sleep(0.3)
+        data = grab()
+        box = (rect[0], rect[1], rect[0] + rect[2], rect[1] + rect[3])
+        changed = fc.diff_pixels(before, data, width, box)
+        path = save("pixel_rejected", data, width, height)
+        x, y, _ = PIXEL_TWO
+        state["overrides"].append(PIXEL_TWO)
+        app.send(f"pixel {x} {y} 00ff00ff")
+        ev = cur.wait(app, "present", predicate=lambda e: e.get("action") == "pixel")
+        events.append(ev)
+        _, result, tries = grab_until_match(
+            conn, box, fc.expected_pattern_bytes(rect[2], rect[3], state["overrides"]), tol, convert)
+        cases.append({
+            "id": f"{tag}_pixel_rejected", "requirement": "E00-REQ-08",
+            "expected": "pixel with alpha 80 is rejected (event reason not_opaque), the "
+                        "screen stays unchanged, the override is not kept, and the next "
+                        "opaque pixel draws exactly one pixel",
+            "observed": {
+                "rejected_reason": rejected_ev.get("reason"),
+                "changed_pixels_while_rejected": len(changed),
+                "screen_after_reject": os.path.relpath(path, common.ROOT),
+                "followup_mismatched_pixels": result["bad_count"],
+                "followup_max_diff": result["max_diff"],
+                "grabs": tries,
+            },
+            "outcome": ("passed" if rejected_ev.get("reason") == "not_opaque" and not changed
+                        and result["matches"] else "failed"),
+        })
+    except Exception as e:  # noqa: BLE001
+        fail_case("pixel_rejected", "E00-REQ-08", e)
+
+    # An unparsable pixel command is ignored with a stderr diagnostic.
+    try:
+        width, height = conn.size()
+        before = grab()
+        app.send("pixel 3 1 zzzz")
+        time.sleep(0.5)
+        data = grab()
+        box = (rect[0], rect[1], rect[0] + rect[2], rect[1] + rect[3])
+        changed = fc.diff_pixels(before, data, width, box)
+        app.send("release")
+        cur.wait(app, "released")
+        diagnostic = any(l.startswith("desktop: bad_command") for l in app.err_lines)
+        cases.append({
+            "id": f"{tag}_bad_command", "requirement": "E00-REQ-07",
+            "expected": "pixel with an unparsable color is ignored with a stderr "
+                        "diagnostic, draws nothing, and leaves the app responsive",
+            "observed": {
+                "changed_pixels": len(changed),
+                "diagnostic": diagnostic,
+                "still_responsive": True,
+            },
+            "outcome": "passed" if not changed and diagnostic else "failed",
+        })
+    except Exception as e:  # noqa: BLE001
+        fail_case("bad_command", "E00-REQ-07", e)
 
     # Hold: the next frame goes to another buffer, held bytes keep their hash.
     try:
