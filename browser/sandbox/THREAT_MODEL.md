@@ -34,16 +34,17 @@ The IPC grandchild fixture demonstrates that an accepted child can have one.
 The production renderer starts none. Verifying the packaged executable and
 trusting its startup code remain necessary.
 
-## macOS evidence and pending validation
+## macOS evidence
 
-In macOS 15 CI run 53237687223, default denial blocked connect, fork, exec,
-signals to others and outside file access. It still permitted IPv4, IPv6
-and Unix socket creation, PT_TRACE_ME, setpgid and setsid. The revised
-profile explicitly denies these syscall numbers, along with process creation,
-exec and socket operations including bind, listen and UDP send. Apple Silicon
-CI must verify the revised profile and errno results.
+Default denial alone is not enough. In CI run 53237687223 (macOS 15, arm64) it
+blocked connect, fork, exec, signals to others and outside file access, but
+permitted IPv4, IPv6 and Unix socket creation, PT_TRACE_ME, setpgid and setsid.
+The profile therefore also denies these syscalls by number, along with process
+creation, exec and socket operations including bind, listen and UDP send. In CI
+run 53240311445 each of them failed with EPERM, except listen, whose fixture
+did not work on macOS and was fixed afterwards.
 
-In that run the confined helper attempt stopped at fork. The control forked
+In both runs the confined helper attempt stopped at fork. The control forked
 but macOS refused the helper's attach with EPERM. The probe requires an
 independently calibrated fork denial in the same run and records the control's
 attach result separately. It cannot establish what a pre-existing tracer

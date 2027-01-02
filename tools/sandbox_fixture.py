@@ -59,8 +59,12 @@ def run(binary, op, peer, root, args):
             effect = "sendto" if listener.recv(2) == bytes([42]) else "unexpected_datagram"
         if op == "bind" and endpoint.getsockname()[1] != 0:
             effect = "bind"
-        if op == "listen" and endpoint.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN):
-            effect = "listen"
+        if op == "listen":
+            # macOS cannot read SO_ACCEPTCONN. Only a listening socket takes a connection.
+            with socket.socket() as client:
+                client.settimeout(2)
+                if client.connect_ex(endpoint.getsockname()) == 0:
+                    effect = "listen"
     output = result.stdout + result.stderr
     record = dict(status=result.returncode, connected=connected, network_effect=effect, unchanged=before == snapshot(root),
                   clean=marker not in output, live_peer=peer.poll() is None, errno=None)
