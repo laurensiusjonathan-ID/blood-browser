@@ -19,6 +19,7 @@ sys.path.insert(0, str(ROOT / "tools"))
 sys.path.insert(0, str(ROOT / "tests"))
 
 import baseline  # noqa: E402
+import baseline_origin as bo  # noqa: E402
 import baseline_runs as br  # noqa: E402
 import baseline_stats as bs  # noqa: E402
 import baseline_sys as bsys  # noqa: E402
@@ -232,7 +233,7 @@ class OverridesAndIntegrityTests(unittest.TestCase):
                     mock.patch.object(common, "platform_info", return_value={"os": "linux", "arch": "x86_64", "os_version": "6.8"}), \
                     mock.patch.object(bsys, "collect_host_info", return_value=fake_host), \
                     mock.patch.object(baseline, "build_binaries", return_value=fake_bins), \
-                    mock.patch.object(br, "run_frame_origin_png", return_value=fake_origin), \
+                    mock.patch.object(bo, "run_frame_origin_png", return_value=fake_origin), \
                     mock.patch.object(bsys, "audit_png_linux", return_value={"available": True, "verified": True, "reasons": []}), \
                     mock.patch.object(br, "run_series", side_effect=lambda kind, *a, **k: canned[kind]), \
                     mock.patch.object(baseline.png_probe, "memory_method_name", return_value="gnu_time_%M"), \
@@ -305,7 +306,7 @@ class PartialSamplesAndTccTests(unittest.TestCase):
                     mock.patch.object(baseline.fp, "set_linux_scale"), \
                     mock.patch.object(bsys, "collect_host_info", return_value=self._fake_host("linux")), \
                     mock.patch.object(baseline, "build_binaries", return_value=fake_bins), \
-                    mock.patch.object(br, "run_frame_origin_desktop", return_value=fake_origin), \
+                    mock.patch.object(bo, "run_frame_origin_desktop", return_value=fake_origin), \
                     mock.patch.object(br, "run_desktop_startup_once",
                                       side_effect=lambda i, *a, **k: tb._valid_sample("desktop_startup", attempt=i)), \
                     mock.patch.object(br, "run_desktop_memory_once", side_effect=RuntimeError("x11 boom")), \
@@ -338,7 +339,7 @@ class PartialSamplesAndTccTests(unittest.TestCase):
                     mock.patch.object(common, "platform_info", return_value={"os": "linux", "arch": "x86_64", "os_version": "6.8"}), \
                     mock.patch.object(bsys, "collect_host_info", return_value=self._fake_host("linux")), \
                     mock.patch.object(baseline, "build_binaries", return_value=fake_bins), \
-                    mock.patch.object(br, "run_frame_origin_png", return_value=fake_origin), \
+                    mock.patch.object(bo, "run_frame_origin_png", return_value=fake_origin), \
                     mock.patch.object(bsys, "audit_png_linux", return_value={"available": True, "verified": True, "reasons": []}), \
                     mock.patch.object(br, "run_png_once", side_effect=fake_png), \
                     mock.patch.object(baseline.png_probe, "memory_method_name", return_value="gnu_time_%M"), \
@@ -365,7 +366,7 @@ class PartialSamplesAndTccTests(unittest.TestCase):
                     mock.patch.object(common, "platform_info", return_value={"os": "darwin", "arch": "arm64", "os_version": "15.0"}), \
                     mock.patch.object(bsys, "collect_host_info", return_value=self._fake_host("macos")), \
                     mock.patch.object(baseline, "build_binaries", return_value=fake_bins), \
-                    mock.patch.object(br, "run_frame_origin_desktop", side_effect=br.TccBlocked("tcc_screen_recording: denied")), \
+                    mock.patch.object(bo, "run_frame_origin_desktop", side_effect=br.TccBlocked("tcc_screen_recording: denied")), \
                     mock.patch("builtins.print"):
                 code = baseline.run_baseline(SimpleNamespace(
                     modes="desktop", runs=3, settle=2, out=tmp,
@@ -394,7 +395,7 @@ class PartialSamplesAndTccTests(unittest.TestCase):
                     mock.patch.object(common, "platform_info", return_value={"os": "darwin", "arch": "arm64", "os_version": "15.0"}), \
                     mock.patch.object(bsys, "collect_host_info", return_value=self._fake_host("macos")), \
                     mock.patch.object(baseline, "build_binaries", return_value=fake_bins), \
-                    mock.patch.object(br, "run_frame_origin_desktop", return_value=fake_origin), \
+                    mock.patch.object(bo, "run_frame_origin_desktop", return_value=fake_origin), \
                     mock.patch.object(br, "run_desktop_startup_once", side_effect=startup_then_tcc), \
                     mock.patch("builtins.print"):
                 code = baseline.run_baseline(SimpleNamespace(
@@ -433,8 +434,8 @@ class PngAuditAvailabilityTests(unittest.TestCase):
                     mock.patch.object(baseline.fp, "set_linux_scale"), \
                     mock.patch.object(bsys, "collect_host_info", return_value=self._fake_host()), \
                     mock.patch.object(baseline, "build_binaries", return_value=fake_bins), \
-                    mock.patch.object(br, "run_frame_origin_desktop", return_value=fake_d_origin), \
-                    mock.patch.object(br, "run_frame_origin_png", return_value=fake_p_origin), \
+                    mock.patch.object(bo, "run_frame_origin_desktop", return_value=fake_d_origin), \
+                    mock.patch.object(bo, "run_frame_origin_png", return_value=fake_p_origin), \
                     mock.patch.object(br, "run_desktop_startup_once",
                                       side_effect=lambda i, *a, **k: tb._valid_sample("desktop_startup", attempt=i)), \
                     mock.patch.object(br, "run_desktop_memory_once",
@@ -477,7 +478,7 @@ class PngAuditAvailabilityTests(unittest.TestCase):
                     mock.patch.object(common, "platform_info", return_value={"os": "linux", "arch": "x86_64", "os_version": "6.8"}), \
                     mock.patch.object(bsys, "collect_host_info", return_value=self._fake_host()), \
                     mock.patch.object(baseline, "build_binaries", return_value=fake_bins), \
-                    mock.patch.object(br, "run_frame_origin_png", return_value=fake_p_origin), \
+                    mock.patch.object(bo, "run_frame_origin_png", return_value=fake_p_origin), \
                     mock.patch.object(bsys, "audit_png_linux", return_value=bad_audit), \
                     mock.patch.object(br, "run_png_once", side_effect=fake_png), \
                     mock.patch.object(baseline.png_probe, "memory_method_name", return_value="gnu_time_%M"), \

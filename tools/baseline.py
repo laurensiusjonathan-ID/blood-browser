@@ -26,6 +26,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import baseline_origin as bo  # noqa: E402
 import baseline_runs as br  # noqa: E402
 import baseline_stats as bs  # noqa: E402
 import baseline_sys as bsys  # noqa: E402
@@ -386,7 +387,7 @@ def run_baseline(args):
                         fp.set_linux_scale(1)
                         conn = x11.X11()
                     # Unmeasured warmup + frame-origin check (Decision 1 & 3): fills private shader cache.
-                    cases.append(br.run_frame_origin_desktop(bins, os_key, conn, screens_dir, frame_state, cache_dir))
+                    cases.append(bo.run_frame_origin_desktop(bins, os_key, conn, screens_dir, frame_state, cache_dir))
                     _run_into(
                         "desktop_startup", args.runs,
                         lambda i: br.run_desktop_startup_once(
@@ -413,7 +414,7 @@ def run_baseline(args):
                 expected_bytes = fc.expected_pattern_bytes(w, h)
                 expected_sha = fc.fnv1a64(expected_bytes)
                 png_env = png_system.minimal_env()
-                cases.append(br.run_frame_origin_png(bins, os_key, w, h, png_env))
+                cases.append(bo.run_frame_origin_png(bins, os_key, w, h, png_env))
                 if os_key == "linux":
                     png_audit = bsys.audit_png_linux(
                         bins["headless"], bins["renderer"], w, h, expected_bytes, expected_sha, png_env

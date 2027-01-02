@@ -33,6 +33,7 @@ sys.path.insert(0, str(ROOT / "tools"))
 sys.path.insert(0, str(ROOT / "tests"))
 
 import baseline  # noqa: E402
+import baseline_origin as bo  # noqa: E402
 import baseline_runs as br  # noqa: E402
 import baseline_stats as bs  # noqa: E402
 import baseline_sys as bsys  # noqa: E402
@@ -611,7 +612,7 @@ class PngAuditEvidenceTest(unittest.TestCase):
             with mock.patch.object(common, "os_key", return_value="macos"), \
                     mock.patch.object(common, "platform_info", return_value={"os": "macos", "arch": "arm64", "os_version": "15.0"}), \
                     mock.patch.object(baseline, "build_binaries", return_value=fake_bins), \
-                    mock.patch.object(br, "run_frame_origin_png", return_value=fake_origin), \
+                    mock.patch.object(bo, "run_frame_origin_png", return_value=fake_origin), \
                     mock.patch.object(br, "run_series", side_effect=fake_run_series), \
                     mock.patch("builtins.print"):
                 code = baseline.run_baseline(SimpleNamespace(
