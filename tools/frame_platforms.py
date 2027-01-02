@@ -31,15 +31,19 @@ class Watch:
 
     frames counts the recorded frames, changed_frames those that differ from
     the first one. Only the first and the first changed frame are kept, so a
-    long watch never stores every frame. macOS grabs so slowly that a shorter
-    flash can fall between two of them; max_gap_ms reports the largest
-    interval between two grabs.
+    long watch never stores every frame. max_gap_ms is the longest interval
+    the recorder left between two frames, on Linux between arrivals and on
+    macOS between grab starts; last_frame_at is the moment the next gap is
+    measured from, so leaving the watch can fold in the final gap. macOS
+    grabs so slowly that a shorter flash can fall between two grabs;
+    max_gap_ms keeps that residual risk visible.
     """
     frames: int = 0
     changed_frames: int = 0
     first: bytes = b""
     first_changed: bytes = b""
     max_gap_ms: float = 0.0
+    last_frame_at: object = None
     error: object = None
 
     def add_frame(self, frame):
@@ -50,6 +54,20 @@ class Watch:
             if not self.first_changed:
                 self.first_changed = frame
         self.frames += 1
+
+    def frame_at(self, now):
+        """Account one frame (or grab start on macOS) arrived at `now`."""
+        if self.last_frame_at is not None:
+            gap = (now - self.last_frame_at) * 1000
+            if gap > self.max_gap_ms:
+                self.max_gap_ms = gap
+        self.last_frame_at = now
+
+    def gap_since_last_frame(self):
+        """The interval from the last accounted moment to now, in ms."""
+        if self.last_frame_at is None:
+            return 0.0
+        return (time.monotonic() - self.last_frame_at) * 1000
 
 
 def rect_bytes(capture, rect):
@@ -108,6 +126,7 @@ class LinuxGrabber:
     tolerance = 0
     ui_scale = 1
     watch_min_frames = 10
+    watch_max_gap_ms = 100
 
     def __init__(self, conn, pid, scale):
         self.conn = conn
@@ -127,7 +146,10 @@ class LinuxGrabber:
         ffmpeg x11grab writes raw rgb24 frames of exactly the rectangle at
         60 fps. Recording has begun before the body's first statement: the
         context is entered only once the first frame has arrived. The reader
-        thread keeps the first and the first changed frame only.
+        thread keeps the first and the first changed frame only, and measures
+        each gap at the frame's arrival, so a burst after a pause still shows
+        the pause. A recorder that dies or stalls before the body ends cannot
+        stay silent: leaving raises unless the body raised first.
         """
         x, y, w, h = rect
         size = w * h * 3
@@ -149,6 +171,7 @@ class LinuxGrabber:
                     frame = proc.stdout.read(size)
                     if len(frame) < size:
                         break
+                    watch.frame_at(time.monotonic())
                     watch.add_frame(frame)
                     if watch.frames == 1:
                         first_frame.set()
@@ -163,6 +186,11 @@ class LinuxGrabber:
             if not first_frame.wait(5.0):
                 raise RuntimeError("watch: no frame within 5 s")
             yield watch
+            # The body is over; the moment the watch is left is also a gap a
+            # hung recorder must show.
+            watch.max_gap_ms = max(watch.max_gap_ms, watch.gap_since_last_frame())
+            if proc.poll() is not None:
+                watch.error = "recorder exited while the body was running"
         finally:
             proc.terminate()
             try:
@@ -193,6 +221,7 @@ class MacGrabber:
     """
     tolerance = 2
     watch_min_frames = 2
+    watch_max_gap_ms = None
 
     def __init__(self, macwin, pid, screens_dir, tag, ui_scale=1):
         self.m = macwin
@@ -232,9 +261,10 @@ class MacGrabber:
         """Record the image area with repeated grabs while the body runs.
 
         screencapture is slow, so a shorter flash can fall between two grabs;
-        the largest interval between two grabs is reported as max_gap_ms so
-        that residual risk stays visible. Only this thread uses screencapture
-        while the watch runs, and the watch png is deleted afterwards.
+        the largest interval between two grab starts is reported as
+        max_gap_ms, and leaving folds in the interval from the last grab
+        start. Only this thread uses screencapture while the watch runs, and
+        the watch png is deleted afterwards.
         """
         path = self.screens_dir / f"{self.tag}_watch.png"
         watch = Watch()
@@ -243,12 +273,8 @@ class MacGrabber:
 
         def record():
             try:
-                last = None
                 while not stop.is_set():
-                    now = time.monotonic()
-                    if last is not None:
-                        watch.max_gap_ms = max(watch.max_gap_ms, (now - last) * 1000)
-                    last = now
+                    watch.frame_at(time.monotonic())
                     watch.add_frame(rect_bytes(self.grab_to(path), rect))
                     if watch.frames == 1:
                         first_frame.set()
@@ -263,6 +289,7 @@ class MacGrabber:
             if not first_frame.wait(5.0):
                 raise RuntimeError("watch: no frame within 5 s")
             yield watch
+            watch.max_gap_ms = max(watch.max_gap_ms, watch.gap_since_last_frame())
         finally:
             stop.set()
             reader.join(timeout=10)

@@ -182,10 +182,12 @@ class FakeWatchConn:
     ui_scale = 1
     scale = 1
     watch_min_frames = 10
+    watch_max_gap_ms = 100
 
-    def __init__(self, watch, grab):
+    def __init__(self, watch, grab, gap_limit=100):
         self.watch_result = watch
         self.grab_shot = grab
+        self.watch_max_gap_ms = gap_limit
         self.watched_rect = None
         self.watching = False
 
@@ -223,11 +225,11 @@ class UnchangedTests(unittest.TestCase):
     SIZE = 20
     RECT = [4, 4, 8, 8]
 
-    def make(self, watch):
+    def make(self, watch, gap_limit=100):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         rgb = bytes(self.SIZE * self.SIZE * 3)
-        conn = FakeWatchConn(watch, platforms.Capture(self.SIZE, self.SIZE, rgb))
+        conn = FakeWatchConn(watch, platforms.Capture(self.SIZE, self.SIZE, rgb), gap_limit)
         app = FakeWatchApp(conn)
         scenario = probe.Scenario(app, conn, {"titlebar_milli": 0}, "t", Path(tmp.name))
         scenario.step = "check"
@@ -239,8 +241,8 @@ class UnchangedTests(unittest.TestCase):
         return platforms.Watch(frames=frames, changed_frames=changed, first=first,
                                first_changed=b"\x09" * len(first) if changed else b"")
 
-    def run_unchanged(self, watch):
-        scenario, app = self.make(watch)
+    def run_unchanged(self, watch, gap_limit=100):
+        scenario, app = self.make(watch, gap_limit)
         before = platforms.Capture(self.SIZE, self.SIZE, bytes(self.SIZE * self.SIZE * 3))
         previous = app.event("present")
 
@@ -286,18 +288,45 @@ class UnchangedTests(unittest.TestCase):
         scenario, _ = self.run_unchanged(watch)
         self.assertEqual(scenario.cases[-1]["outcome"], "failed")
 
+    def test_gap_over_the_limit_fails(self):
+        watch = self.steady_watch()
+        watch.max_gap_ms = 150.0
+        scenario, _ = self.run_unchanged(watch)
+        case = scenario.cases[-1]
+        self.assertEqual(case["outcome"], "failed")
+        self.assertEqual(case["observed"]["max_gap_ms"], 150.0)
+        self.assertEqual(case["observed"]["watch_max_gap_ms"], 100)
+
+    def test_gap_passes_when_the_grabber_has_no_limit(self):
+        watch = self.steady_watch()
+        watch.max_gap_ms = 375.0
+        scenario, _ = self.run_unchanged(watch, gap_limit=None)
+        case = scenario.cases[-1]
+        self.assertEqual(case["outcome"], "passed")
+        self.assertEqual(case["observed"]["max_gap_ms"], 375.0)
+        self.assertIsNone(case["observed"]["watch_max_gap_ms"])
+
 
 class BodyError(Exception):
     pass
 
 
 class FakeRecorder:
-    """A process whose stdout already holds raw rgb24 frames."""
+    """A process whose stdout hands out raw rgb24 frames.
 
-    def __init__(self, frames):
-        self.stdout = io.BytesIO(frames)
+    poll() answers `poll_result` from the start; the stream hands out its
+    frames and then ends, so the reader sees EOF while poll_result still says
+    the process runs.
+    """
+
+    def __init__(self, frames, poll_result=None, stream=None):
+        self.stdout = stream if stream is not None else io.BytesIO(frames)
+        self.poll_result = poll_result
         self.terminated = False
         self.killed = False
+
+    def poll(self):
+        return self.poll_result
 
     def terminate(self):
         self.terminated = True
@@ -307,6 +336,26 @@ class FakeRecorder:
 
     def kill(self):
         self.killed = True
+
+
+class PausedStream:
+    """BytesIO that stalls once before handing out its second read."""
+
+    def __init__(self, frames, pause_s):
+        self.buf = io.BytesIO(frames)
+        self.reads = 0
+        self.pause_s = pause_s
+
+    def read(self, n):
+        if self.reads == 1:
+            time.sleep(self.pause_s)
+        data = self.buf.read(n)
+        if data:
+            self.reads += 1
+        return data
+
+    def close(self):
+        pass
 
 
 class LinuxWatchTests(unittest.TestCase):
@@ -331,6 +380,50 @@ class LinuxWatchTests(unittest.TestCase):
         self.assertIn("-video_size", argv)
         self.assertIn("4x4", argv)
         self.assertEqual(argv[argv.index("-i") + 1], ":99+0,0")
+
+    def test_recorder_ended_while_the_body_still_runs_raises(self):
+        size = 4 * 4 * 3
+        recorder = FakeRecorder(bytes(size) * 10, poll_result=0)
+        grabber = platforms.LinuxGrabber.__new__(platforms.LinuxGrabber)
+        with patch.dict(os.environ, {"DISPLAY": ":99"}), \
+                patch.object(platforms.subprocess, "Popen", return_value=recorder):
+            with self.assertRaises(RuntimeError) as caught:
+                with grabber.watch([0, 0, 4, 4]) as watch:
+                    deadline = time.monotonic() + 2
+                    while watch.frames < 10 and time.monotonic() < deadline:
+                        time.sleep(0.01)
+                    self.assertEqual(watch.frames, 10)
+                    time.sleep(0.05)
+        self.assertIn("recorder stopped early", str(caught.exception))
+        self.assertTrue(recorder.terminated)
+
+    def test_time_after_the_last_frame_counts_into_the_gap(self):
+        size = 4 * 4 * 3
+        recorder = FakeRecorder(bytes(size) * 2)
+        grabber = platforms.LinuxGrabber.__new__(platforms.LinuxGrabber)
+        with patch.dict(os.environ, {"DISPLAY": ":99"}), \
+                patch.object(platforms.subprocess, "Popen", return_value=recorder):
+            with grabber.watch([0, 0, 4, 4]) as watch:
+                deadline = time.monotonic() + 2
+                while watch.frames < 2 and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                time.sleep(0.12)
+        self.assertEqual(watch.frames, 2)
+        self.assertGreaterEqual(watch.max_gap_ms, 120.0)
+
+    def test_a_pause_between_frames_shows_even_when_frames_come_in_a_burst(self):
+        size = 4 * 4 * 3
+        recorder = FakeRecorder(bytes(size), stream=PausedStream(bytes(size) * 3, 0.08))
+        grabber = platforms.LinuxGrabber.__new__(platforms.LinuxGrabber)
+        with patch.dict(os.environ, {"DISPLAY": ":99"}), \
+                patch.object(platforms.subprocess, "Popen", return_value=recorder):
+            with grabber.watch([0, 0, 4, 4]) as watch:
+                deadline = time.monotonic() + 2
+                while watch.frames < 3 and time.monotonic() < deadline:
+                    time.sleep(0.01)
+        self.assertEqual(watch.frames, 3)
+        self.assertGreaterEqual(watch.max_gap_ms, 75.0)
+        self.assertLess(watch.max_gap_ms, 200.0)
 
 
 if __name__ == "__main__":

@@ -190,6 +190,7 @@ class Scenario:
         final grab and stderr are read as before.
         """
         min_frames = self.conn.watch_min_frames
+        gap_limit = self.conn.watch_max_gap_ms
         with self.conn.watch(rect) as watch:
             ev = send_and_wait()
             time.sleep(0.3)
@@ -199,20 +200,20 @@ class Scenario:
         first_diff = watched_changes(watch.first, before, rect)
         same_frame = all(ev[k] == previous[k] for k in ("frame_id", "frame_sha", "rect"))
         alive = self.app.proc.poll() is None
-        steady = watch.frames >= min_frames and watch.changed_frames == 0 and not first_diff
-        observed = {
-            "changed_pixels": len(changed), "sample_changes": changed[:fc.MAX_REPORTED],
-            "frames_watched": watch.frames, "changed_frames": watch.changed_frames,
-            "min_frames": min_frames, "first_frame_changes": first_diff[:fc.MAX_REPORTED],
-            "same_frame": same_frame, "reason": ev["reason"], "alive": alive,
-            "diagnostic": ok_diagnostic, "profile": after.profile, "screen": self.save(after),
-        }
-        if watch.max_gap_ms:
-            observed["max_gap_ms"] = round(watch.max_gap_ms, 1)
+        gap_ok = gap_limit is None or watch.max_gap_ms <= gap_limit
+        steady = (watch.frames >= min_frames and watch.changed_frames == 0
+                  and not first_diff and gap_ok)
         self.record("unchanged page, same frame and responsive window",
                     not changed and same_frame and alive
                     and ev["reason"] == reason and ok_diagnostic and steady,
-                    observed, INVALID)
+                    {
+                        "changed_pixels": len(changed), "sample_changes": changed[:fc.MAX_REPORTED],
+                        "frames_watched": watch.frames, "changed_frames": watch.changed_frames,
+                        "min_frames": min_frames, "first_frame_changes": first_diff[:fc.MAX_REPORTED],
+                        "max_gap_ms": round(watch.max_gap_ms, 1), "watch_max_gap_ms": gap_limit,
+                        "same_frame": same_frame, "reason": ev["reason"], "alive": alive,
+                        "diagnostic": ok_diagnostic, "profile": after.profile, "screen": self.save(after),
+                    }, INVALID)
 
     def run(self):
         rect = self.page(*platforms.OPEN)
