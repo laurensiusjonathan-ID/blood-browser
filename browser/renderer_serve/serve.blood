@@ -1,0 +1,188 @@
+/// Shared confined renderer loop: confines itself before reading stdin, then
+/// answers controller requests over stdin/stdout (E00-S6, E00-S7, E00-S8).
+///
+/// argv: `<controller pid>`. No directory grant: every resource comes from the
+/// controller. Every reply copies the request's session, origin and request id.
+/// Stderr carries only the fixed codes of `browser.ipc`.
+namespace browser.renderer.serve
+
+const EXIT_CONFINE: u8 = 3
+const EXIT_PROTOCOL: u8 = 4
+const EXIT_IO: u8 = 5
+
+/// Requests read while waiting for a nested reply: the controller may have cancelled
+/// the current one and already sent the next ones.
+const QUEUE_MAX: u64 = 16
+
+@derive(Copy) enum Stop { Protocol }
+
+priv struct Message {
+    header: browser.ipc.Header,
+    payload: Vec<u8>,
+}
+
+/// Reads exactly one message, never past it. `.None` is a clean end of input.
+priv fn read_message() -> Option<Message>
+    needs { std.sys.Stdio }
+    fails { std.sys.IoError, browser.ipc.DecodeError, browser.ipc.LimitError, Stop }
+{
+    let buf = std.bytes.Bytes.new()
+    loop {
+        let want = browser.ipc.missing(buf.view_of())?
+        if want == 0 { break }
+        // One read(2): it may return fewer bytes than asked; 0 is end of input.
+        if std.sys.Stdio.read_in_max(mut buf, want)? == 0 {
+            if buf.is_empty() { return .None }
+            fail .Protocol
+        }
+    }
+    let header = browser.ipc.decode(buf.view_of())?
+    .Some(Message { header, payload: buf.view_of()[browser.ipc.HEADER_LEN..buf.len()].to_vec() })
+}
+
+priv fn send(request: browser.ipc.Header, kind: browser.ipc.Kind, payload: [u8])
+    needs { std.sys.Stdio }
+    fails { std.sys.IoError, browser.ipc.LimitError }
+{
+    let header = request
+    header.kind = kind
+    std.sys.Stdio.write_out(browser.ipc.encode(header, payload)?.view_of())?
+}
+
+priv fn send_error(request: browser.ipc.Header, code: str)
+    needs { std.sys.Stdio }
+    fails { std.sys.IoError, browser.ipc.LimitError }
+{
+    send(request, .Error, std.bytes.of_str(code).view_of())?
+}
+
+/// Header and pixels go out in two writes, so the frame is not copied again.
+priv fn render(
+    message: Message,
+    make_frame: (u32, u32) -> std.Result<engine.Frame, engine.FrameError>,
+)
+    needs { std.sys.Stdio }
+    fails { std.sys.IoError, browser.ipc.LimitError }
+{
+    let decoded: std.Result<browser.ipc.RenderRequest, browser.ipc.LimitError> =
+        try browser.ipc.decode_render_request(message.payload.view_of())
+    let .Ok(wanted) = decoded else { send_error(message.header, "bad_request")?; return }
+    let sized: std.Result<u64, browser.ipc.LimitError> = try browser.ipc.render_reply_len(wanted.width, wanted.height)
+    let .Ok(total) = sized else { send_error(message.header, "bad_size")?; return }
+    if wanted.pattern != browser.ipc.PATTERN_REFERENCE {
+        send_error(message.header, "bad_pattern")?
+        return
+    }
+    let made = make_frame(wanted.width, wanted.height)
+    let .Ok(frame) = made else { send_error(message.header, "bad_size")?; return }
+    let header = message.header
+    header.kind = .Reply
+    header.len = total.to_u32()
+    let head = browser.ipc.encode_header(header)
+    head.push_bytes(browser.ipc.encode_frame_desc(wanted.width, wanted.height).view_of())
+    std.sys.Stdio.write_out(head.view_of())?
+    std.sys.Stdio.write_out(frame.pixels.view_of())?
+}
+
+/// The renderer has no file access: it asks the controller, which decides.
+priv fn read_resource(message: Message, mut queue: Vec<Message>)
+    needs { std.sys.Stdio }
+    fails { std.sys.IoError, browser.ipc.DecodeError, browser.ipc.LimitError, Stop }
+{
+    send(message.header, .Request, message.payload.view_of())?
+    loop {
+        let .Some(answer) = read_message()? else { fail .Protocol }
+        if answer.header.kind is .Request {
+            if queue.len() >= QUEUE_MAX { fail .Protocol }
+            queue.push(move answer)
+            continue
+        }
+        let same = answer.header.request == message.header.request
+            && answer.header.session == message.header.session
+            && answer.header.origin == message.header.origin
+            && answer.header.op == browser.ipc.OP_READ_RESOURCE
+        if !same { fail .Protocol }
+        if answer.header.kind is .Reply {
+            send(message.header, .Reply, answer.payload.view_of())?
+        } else if answer.header.kind is .Error {
+            send_error(message.header, "refused")?
+        } else {
+            fail .Protocol
+        }
+        return
+    }
+}
+
+priv fn serve(
+    confined: browser.ipc.Confined,
+    make_frame: (u32, u32) -> std.Result<engine.Frame, engine.FrameError>,
+)
+    needs { std.sys.Stdio }
+    fails { std.sys.IoError, browser.ipc.DecodeError, browser.ipc.LimitError, Stop }
+{
+    let ready = browser.ipc.Header { kind: .Ready, op: browser.ipc.OP_NONE, session: 0, origin: 0, request: 0, len: 0 }
+    std.sys.Stdio.write_out(browser.ipc.encode(ready, browser.ipc.encode_ready(confined).view_of())?.view_of())?
+    let queue: Vec<Message> = Vec.new()
+    loop {
+        let message = if queue.is_empty() {
+            let .Some(next) = read_message()? else { return }
+            next
+        } else {
+            let first = queue[0].header
+            let payload = queue[0].payload.clone()
+            let rest: Vec<Message> = Vec.new()
+            for i in 1..queue.len() {
+                rest.push(Message { header: queue[i].header, payload: queue[i].payload.clone() })
+            }
+            queue = move rest
+            Message { header: first, payload }
+        }
+        if !(message.header.kind is .Request) { fail .Protocol }
+        if message.header.op == browser.ipc.OP_PING {
+            send(message.header, .Reply, message.payload.view_of())?
+        } else if message.header.op == browser.ipc.OP_RENDER {
+            render(message, make_frame)?
+        } else if message.header.op == browser.ipc.OP_READ_RESOURCE {
+            read_resource(message, mut queue)?
+        } else {
+            send_error(message.header, "unknown_op")?
+        }
+    }
+}
+
+priv fn run(make_frame: (u32, u32) -> std.Result<engine.Frame, engine.FrameError>) -> u8
+    needs { std.sys.Env, std.sys.Stdio, browser.sandbox.SandboxSys }
+    fails { browser.sandbox.ConfineError, std.sys.IoError, browser.ipc.DecodeError, browser.ipc.LimitError, Stop }
+{
+    let args = std.os.args()
+    let parent: u64 = if args.len() == 1 { std.num.parse_u64(args[0]) ?? 0 } else { 0 }
+    if parent == 0 { return stop("${browser.ipc.CODE_CONFINE}arguments", EXIT_CONFINE) }
+    let confined = browser.sandbox.confine(browser.sandbox.Policy { parent, grant: .None })?
+    serve(confined, make_frame)?
+    0
+}
+
+priv fn stop(code: str, status: u8) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(code)
+    status
+}
+
+/// Entry loop for a confined renderer child. Confines before any stdin read.
+pub fn run_renderer(make_frame: (u32, u32) -> std.Result<engine.Frame, engine.FrameError>) -> u8
+    needs { std.sys.Env, std.sys.Stdio, browser.sandbox.SandboxSys }
+{
+    run(make_frame) catch {
+        browser.sandbox.ConfineError { layer, .. } => stop("${browser.ipc.CODE_CONFINE}$layer", EXIT_CONFINE),
+        std.sys.IoError { .. } => stop(browser.ipc.CODE_IO, EXIT_IO),
+        browser.ipc.DecodeError.ShortHeader => stop(browser.ipc.CODE_PROTOCOL, EXIT_PROTOCOL),
+        browser.ipc.DecodeError.BadMagic => stop(browser.ipc.CODE_PROTOCOL, EXIT_PROTOCOL),
+        browser.ipc.DecodeError.BadKind => stop(browser.ipc.CODE_PROTOCOL, EXIT_PROTOCOL),
+        browser.ipc.DecodeError.BadFlags => stop(browser.ipc.CODE_PROTOCOL, EXIT_PROTOCOL),
+        browser.ipc.DecodeError.BadReserved => stop(browser.ipc.CODE_PROTOCOL, EXIT_PROTOCOL),
+        browser.ipc.LimitError.TooLarge => stop(browser.ipc.CODE_PROTOCOL, EXIT_PROTOCOL),
+        browser.ipc.LimitError.Empty => stop(browser.ipc.CODE_PROTOCOL, EXIT_PROTOCOL),
+        browser.ipc.LimitError.BadLength => stop(browser.ipc.CODE_PROTOCOL, EXIT_PROTOCOL),
+        browser.ipc.LimitError.BadFrame => stop(browser.ipc.CODE_PROTOCOL, EXIT_PROTOCOL),
+        Stop.Protocol => stop(browser.ipc.CODE_PROTOCOL, EXIT_PROTOCOL),
+    }
+}

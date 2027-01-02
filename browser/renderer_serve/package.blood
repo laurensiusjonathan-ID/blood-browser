@@ -1,0 +1,11 @@
+/// Shared renderer confinement and IPC loop (E00-S6, E00-S7, E00-S8).
+/// Reused by `browser.renderer` and the confined `testchild.altered` fixture.
+Package {
+    name: "browser.renderer.serve"
+    caps: [.Stdio, .Env]
+    deps: [
+        Dep { name: "engine" },
+        Dep { name: "browser.ipc" },
+        Dep { name: "browser.sandbox", allow_ffi: true },
+    ]
+}
