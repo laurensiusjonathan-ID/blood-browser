@@ -522,6 +522,109 @@ class StartupTimingOrderTest(unittest.TestCase):
         self.assertIsInstance(sample["harness_ready_ms"], float)
 
 
+class PngAuditEvidenceTest(unittest.TestCase):
+    """macOS has no audit outside the app: the report must not claim one."""
+
+    MACOS_AUDIT = {
+        "available": False,
+        "verified": None,
+        "method": "macos_controller_sandbox_check_only",
+        "reasons": ["no_external_audit_on_macos"],
+    }
+
+    @staticmethod
+    def _contains_verified_true(value):
+        if isinstance(value, dict):
+            if value.get("verified") is True:
+                return True
+            return any(PngAuditEvidenceTest._contains_verified_true(v) for v in value.values())
+        if isinstance(value, list):
+            return any(PngAuditEvidenceTest._contains_verified_true(v) for v in value)
+        return False
+
+    def test_macos_png_sample_valid_on_controller_verdict_linux_invalid(self):
+        mac = _valid_sample("png_duration", os_key="macos", external_sandbox=dict(self.MACOS_AUDIT))
+        ok, reasons = bs.validate_sample(mac, "png_duration", "macos", EXPECTED_SHA, (W, H))
+        self.assertTrue(ok, reasons)
+
+        lin = _valid_sample("png_duration", external_sandbox=dict(self.MACOS_AUDIT))
+        ok, reasons = bs.validate_sample(lin, "png_duration", "linux", EXPECTED_SHA, (W, H))
+        self.assertFalse(ok)
+        self.assertIn("no_external_audit_on_macos", reasons)
+
+    def test_png_cases_carry_sandbox_evidence_field(self):
+        for os_key, audit, want in (
+            ("linux", {"available": True, "verified": True, "method": "linux_strace_f_audit"}, "external_strace_audit"),
+            ("macos", dict(self.MACOS_AUDIT), "controller_only"),
+        ):
+            with self.subTest(os_key=os_key):
+                duration = [_valid_sample("png_duration", os_key=os_key, attempt=i) for i in range(3)]
+                memory = [_valid_sample("png_memory", os_key=os_key, attempt=i) for i in range(3)]
+                group = {
+                    "config": {"mode": "png"},
+                    "raw_samples": {"duration": duration, "memory": memory},
+                    "statistics": {
+                        "duration": bs.summarize_series(duration, "png_duration", os_key, EXPECTED_SHA, (W, H)),
+                        "memory": bs.summarize_series(memory, "png_memory", os_key, EXPECTED_SHA, (W, H)),
+                    },
+                }
+                cases = []
+                baseline._append_cases(
+                    cases, {f"{os_key}_png": group}, ["png"], os_key,
+                    SimpleNamespace(runs=3, settle=2, modes="png"), True,
+                    {
+                        "revision": "0" * 40, "git_dirty": False, "pin_valid": True,
+                        "pin_version": "0.0.30", "baseline_eligible": True,
+                    },
+                    EXPECTED_SHA, None, audit, "gnu_time_%M", 1024,
+                )
+                by_id = {c["id"]: c for c in cases}
+                self.assertEqual(by_id["png-duration"]["sandbox_evidence"], want)
+                self.assertEqual(by_id["png-memory"]["sandbox_evidence"], want)
+                if os_key == "macos":
+                    self.assertFalse(self._contains_verified_true(cases))
+
+    def test_macos_png_run_reports_no_external_audit(self):
+        """The real run_baseline macOS branch: no verified external check anywhere."""
+        canned = {
+            "png_duration": [_valid_sample("png_duration", os_key="macos", attempt=i, external_sandbox=dict(self.MACOS_AUDIT)) for i in range(3)],
+            "png_memory": [_valid_sample("png_memory", os_key="macos", attempt=i, external_sandbox=dict(self.MACOS_AUDIT)) for i in range(3)],
+        }
+
+        def fake_run_series(kind, *_a, **_k):
+            return canned[kind]
+
+        fake_bins = {
+            "renderer": ROOT / "out" / "bin" / "baseline-renderer",
+            "headless": ROOT / "out" / "bin" / "baseline-headless",
+        }
+        with tempfile.TemporaryDirectory(prefix="baseline-macos-") as tmp:
+            with mock.patch.object(common, "os_key", return_value="macos"), \
+                    mock.patch.object(common, "platform_info", return_value={"os": "macos", "arch": "arm64", "os_version": "15.0"}), \
+                    mock.patch.object(baseline, "build_binaries", return_value=fake_bins), \
+                    mock.patch.object(br, "run_series", side_effect=fake_run_series), \
+                    mock.patch("builtins.print"):
+                code = baseline.run_baseline(SimpleNamespace(
+                    modes="png", runs=3, settle=2, out=tmp,
+                    renderer=None, desktop_bin=None, headless_bin=None,
+                ))
+            self.assertEqual(code, 0)
+            report = json.loads((Path(tmp) / "baseline.json").read_text())
+        group = report["groups"]["macos_png"]
+        self.assertEqual(group["external_audit"], self.MACOS_AUDIT)
+        for series in group["raw_samples"].values():
+            for s in series:
+                self.assertTrue(s["valid"], s.get("invalid_reasons"))
+                self.assertIsNone(s["external_sandbox"]["verified"])
+        self.assertFalse(self._contains_verified_true(group))
+        self.assertFalse(self._contains_verified_true(report["cases"]))
+        by_id = {c["id"]: c for c in report["cases"]}
+        self.assertEqual(by_id["png-duration"]["outcome"], "passed")
+        self.assertEqual(by_id["png-memory"]["outcome"], "passed")
+        self.assertEqual(by_id["png-duration"]["sandbox_evidence"], "controller_only")
+        self.assertEqual(by_id["png-memory"]["sandbox_evidence"], "controller_only")
+
+
 class RealHarnessUnconfinedRendererTest(unittest.TestCase):
     """Real end-to-end negative test: substituted unconfined renderer -> 0 valid runs."""
 

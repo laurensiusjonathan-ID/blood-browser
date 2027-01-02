@@ -197,6 +197,7 @@ def _append_cases(cases, groups, modes, os_key, args, is_smoke, host, expected_s
     if "png" in modes and f"{os_key}_png" in groups:
         du = groups[f"{os_key}_png"]["statistics"]["duration"]
         pm = groups[f"{os_key}_png"]["statistics"]["memory"]
+        sandbox_evidence = "external_strace_audit" if os_key == "linux" else "controller_only"
         if os_key == "linux" and png_audit and not png_audit.get("available"):
             du_out = pm_out = "untested"
         else:
@@ -205,12 +206,14 @@ def _append_cases(cases, groups, modes, os_key, args, is_smoke, host, expected_s
         cases.append({
             "id": "png-duration", "requirement": "E00-REQ-26",
             "expected": f"{need} valid runs with p95 elapsed time", "observed": du, "outcome": du_out,
+            "sandbox_evidence": sandbox_evidence,
         })
         cases.append({
             "id": "png-memory", "requirement": "E00-REQ-26",
             "expected": f"{need} valid runs with peak process memory",
             "observed": {**pm, "memory_method": png_mem_method, "floor_peak_rss_bytes": png_floor},
             "outcome": pm_out,
+            "sandbox_evidence": sandbox_evidence,
         })
     if groups:
         hash_ok, by_mode, hash_problems = bs.check_cross_mode_hashes(groups, expected_sha)
@@ -318,7 +321,12 @@ def run_baseline(args):
                     if not png_audit.get("available"):
                         tool_untested = True
                 else:
-                    png_audit = {"available": True, "verified": True, "method": "macos_controller_sandbox_check"}
+                    png_audit = {
+                        "available": False,
+                        "verified": None,
+                        "method": "macos_controller_sandbox_check_only",
+                        "reasons": ["no_external_audit_on_macos"],
+                    }
                 dur_raw = br.run_series(
                     "png_duration", args.runs, os_key,
                     lambda i: br.run_png_once(i, bins, w, h, expected_bytes, png_env, png_audit, memory=False),
