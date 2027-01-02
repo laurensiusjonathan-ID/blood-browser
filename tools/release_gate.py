@@ -28,7 +28,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import common  # noqa: E402
 import platform_report as pr  # noqa: E402
-import report_evidence as ev  # noqa: E402
+import report_summary as rs  # noqa: E402
 
 SIMULATION_OK_LINE = "simulation only: nothing was published"
 ISSUE_LIST_LIMIT = 1000
@@ -456,8 +456,8 @@ def cmd_simulate(args):
         print(SIMULATION_OK_LINE)
         return 0
     for item in verdict["blocking_reasons"]:
-        kind = ev.sanitize_markdown_text(item["kind"])
-        msg = ev.sanitize_markdown_text(item["message"])
+        kind = rs.sanitize_markdown_text(item["kind"])
+        msg = rs.sanitize_markdown_text(item["message"])
         print(f"BLOCKED [{kind}]: {msg}")
     return 1
 
@@ -481,12 +481,12 @@ def cmd_ci_verdict(args):
         return 0
 
     for item in verdict["expected_in_ci_reasons"]:
-        kind = ev.sanitize_markdown_text(item["kind"])
-        msg = ev.sanitize_markdown_text(item["message"])
+        kind = rs.sanitize_markdown_text(item["kind"])
+        msg = rs.sanitize_markdown_text(item["message"])
         print(f"EXPECTED_SIMULATION_REFUSAL [{kind}]: {msg}")
     for item in verdict["unexpected_reasons"]:
-        kind = ev.sanitize_markdown_text(item["kind"])
-        msg = ev.sanitize_markdown_text(item["message"])
+        kind = rs.sanitize_markdown_text(item["kind"])
+        msg = rs.sanitize_markdown_text(item["message"])
         line = f"UNEXPECTED_REFUSAL [{kind}]: {msg}"
         print(line)
         print(line, file=sys.stderr)

@@ -22,6 +22,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import common  # noqa: E402
 import report_evidence as ev  # noqa: E402
+import report_summary as rs  # noqa: E402
 from report_validate import (  # noqa: E402, F401
     EXPECTED_CASES_PATH,
     EXPECTED_PLATFORM_OS,
@@ -272,7 +273,7 @@ def cmd_combine(args):
         return 2
     _write_json(out_path, combined)
     summary_path.parent.mkdir(parents=True, exist_ok=True)
-    summary_path.write_text(ev.render_markdown_summary(combined, MANDATORY_CHECKS), encoding="utf-8")
+    summary_path.write_text(rs.render_markdown_summary(combined, MANDATORY_CHECKS), encoding="utf-8")
     linux_out = combined["platforms"]["linux"]["outcome"]
     macos_out = combined["platforms"]["macos"]["outcome"]
     print(
