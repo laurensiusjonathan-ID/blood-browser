@@ -132,6 +132,7 @@ def _check_one_platform(os_name, plat, expected_revision, allow_smoke_baseline):
                 or counts.get("untested", 0) != 0
                 or counts.get("other", 0) != 0
             )
+            count_err = pr.case_count_problem(os_name, name, counts.get("total"))
             if (
                 c.get("present") is not True
                 or c.get("revision") != expected_revision
@@ -143,6 +144,15 @@ def _check_one_platform(os_name, plat, expected_revision, allow_smoke_baseline):
                     _reason(
                         "check_contradictory",
                         f"{os_name}/{name}: claims passed with contradictory metadata or cases",
+                        os=os_name,
+                        check=name,
+                    )
+                )
+            elif count_err:
+                reasons.append(
+                    _reason(
+                        "check_contradictory",
+                        f"{os_name}/{name}: claims passed with {count_err}",
                         os=os_name,
                         check=name,
                     )
@@ -173,6 +183,7 @@ def _check_one_platform(os_name, plat, expected_revision, allow_smoke_baseline):
             continue
 
         if outcome == "untested":
+            counts = c.get("case_counts") if isinstance(c.get("case_counts"), dict) else {}
             untested_cases = c.get("untested_cases") if isinstance(c.get("untested_cases"), list) else []
             failed_cases = c.get("failed_cases") if isinstance(c.get("failed_cases"), list) else []
 
@@ -185,8 +196,19 @@ def _check_one_platform(os_name, plat, expected_revision, allow_smoke_baseline):
                 and c.get("stats_verified") is True
                 and c.get("smoke_only") is True
                 and not failed_cases
-                and untested_ids == ["baseline-sample-requirement"]
+                and untested_ids == [pr.SMOKE_CASE_ID]
             ):
+                count_err = pr.case_count_problem(os_name, name, counts.get("total"), smoke_baseline=True)
+                if count_err:
+                    reasons.append(
+                        _reason(
+                            "check_contradictory",
+                            f"{os_name}/{name}: claims smoke baseline with {count_err}",
+                            os=os_name,
+                            check=name,
+                        )
+                    )
+                    continue
                 reasons.append(
                     _reason(
                         "baseline_smoke",
@@ -199,6 +221,22 @@ def _check_one_platform(os_name, plat, expected_revision, allow_smoke_baseline):
                 continue
 
             if c.get("present") is True and c.get("revision") == expected_revision and not failed_cases and untested_cases:
+                all_known = all(
+                    isinstance(u, dict) and isinstance(u.get("id"), str) and pr.is_known_limit(os_name, name, u["id"])
+                    for u in untested_cases
+                )
+                if all_known:
+                    count_err = pr.case_count_problem(os_name, name, counts.get("total"))
+                    if count_err:
+                        reasons.append(
+                            _reason(
+                                "check_contradictory",
+                                f"{os_name}/{name}: claims known-limit untested with {count_err}",
+                                os=os_name,
+                                check=name,
+                            )
+                        )
+                        continue
                 for u in untested_cases:
                     if not isinstance(u, dict) or not isinstance(u.get("id"), str):
                         reasons.append(

@@ -311,6 +311,65 @@ class ReleaseGateTests(unittest.TestCase):
         res3 = self._run_gate("ci-verdict", "--report", str(p3), "--revision", REV_A, "--issues", str(issues), "--allow-smoke-baseline")
         self.assertEqual(res3.returncode, 1)
 
+    def test_truncated_smoke_baseline_and_macos_window_refused_by_ci_verdict(self):
+        issues = self._write_issues([])
+
+        # Truncated smoke baseline (10 cases instead of 11; dropped a real check)
+        l_smoke = make_all_reports("linux", REV_A, smoke_baseline=True)
+        l_smoke["baseline"]["cases"] = [c for c in l_smoke["baseline"]["cases"] if c["id"] != "desktop-startup"]
+        comb_sb = self._build_combined(l_smoke, make_all_reports("macos", REV_A, smoke_baseline=True, macos_window_limit=True))
+        ci_sb = self._run_gate("ci-verdict", "--report", str(comb_sb), "--revision", REV_A, "--issues", str(issues), "--allow-smoke-baseline")
+        self.assertEqual(ci_sb.returncode, 1)
+        self.assertIn("incomplete report", ci_sb.stderr)
+
+        # Truncated macOS window carrying only the known limit (1 case instead of 5)
+        m_win = make_all_reports("macos", REV_A, smoke_baseline=True, macos_window_limit=True)
+        m_win["window"]["cases"] = [c for c in m_win["window"]["cases"] if c["id"] == "req06_no_window_server"]
+        comb_mw = self._build_combined(make_all_reports("linux", REV_A, smoke_baseline=True), m_win)
+        ci_mw = self._run_gate("ci-verdict", "--report", str(comb_mw), "--revision", REV_A, "--issues", str(issues), "--allow-smoke-baseline")
+        self.assertEqual(ci_mw.returncode, 1)
+        self.assertIn("incomplete report", ci_mw.stderr)
+
+    def test_forged_combined_report_with_low_case_total_is_refused(self):
+        issues = self._write_issues([])
+        comb_full = self._build_combined(make_all_reports("linux", REV_A), make_all_reports("macos", REV_A))
+        full_data = json.loads(comb_full.read_text())
+
+        # 1. Forged passed sandbox with total=1 (< 76)
+        f1 = json.loads(json.dumps(full_data))
+        f1["platforms"]["linux"]["checks"]["sandbox"]["case_counts"]["total"] = 1
+        f1["platforms"]["linux"]["checks"]["sandbox"]["case_counts"]["passed"] = 1
+        p1 = self.tmp / "forged_low_passed.json"
+        p1.write_text(json.dumps(f1))
+        r1 = self._run_gate("simulate", "--report", str(p1), "--revision", REV_A, "--issues", str(issues))
+        self.assertEqual(r1.returncode, 1)
+        self.assertIn("check_contradictory", r1.stdout)
+        ci1 = self._run_gate("ci-verdict", "--report", str(p1), "--revision", REV_A, "--issues", str(issues), "--allow-smoke-baseline")
+        self.assertEqual(ci1.returncode, 1)
+
+        # 2. Forged macOS known-limit window with total=1 (< 5)
+        comb_pr = self._build_combined(
+            make_all_reports("linux", REV_A, smoke_baseline=True),
+            make_all_reports("macos", REV_A, smoke_baseline=True, macos_window_limit=True),
+        )
+        pr_data = json.loads(comb_pr.read_text())
+        f2 = json.loads(json.dumps(pr_data))
+        f2["platforms"]["macos"]["checks"]["window"]["case_counts"]["total"] = 1
+        p2 = self.tmp / "forged_low_limit.json"
+        p2.write_text(json.dumps(f2))
+        ci2 = self._run_gate("ci-verdict", "--report", str(p2), "--revision", REV_A, "--issues", str(issues), "--allow-smoke-baseline")
+        self.assertEqual(ci2.returncode, 1)
+        self.assertIn("check_contradictory", ci2.stderr)
+
+        # 3. Forged smoke baseline with total=10 (< 11)
+        f3 = json.loads(json.dumps(pr_data))
+        f3["platforms"]["linux"]["checks"]["baseline"]["case_counts"]["total"] = 10
+        p3 = self.tmp / "forged_low_smoke.json"
+        p3.write_text(json.dumps(f3))
+        ci3 = self._run_gate("ci-verdict", "--report", str(p3), "--revision", REV_A, "--issues", str(issues), "--allow-smoke-baseline")
+        self.assertEqual(ci3.returncode, 1)
+        self.assertIn("check_contradictory", ci3.stderr)
+
     def test_runs_under_faked_darwin_arm64_platform(self):
         with mock.patch.object(common, "os_key", return_value="macos"), mock.patch.object(
             common, "platform_info", return_value={"os": "darwin", "arch": "arm64", "os_version": "15.8.3"}

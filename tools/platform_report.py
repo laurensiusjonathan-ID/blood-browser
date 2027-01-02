@@ -55,9 +55,41 @@ KNOWN_LIMITS = {
     ),
 }
 
+SMOKE_CASE_ID = "baseline-sample-requirement"
+
+# Minimum case counts matching CI reports per (os, check). Full 30-run baseline
+# emits 10 cases; smoke mode adds baseline-sample-requirement (11 cases).
+MIN_CASES = {
+    ("linux", "depgraph"): 16, ("linux", "pattern"): 2, ("linux", "png"): 22,
+    ("linux", "ipc"): 65, ("linux", "sandbox"): 76, ("linux", "window"): 10,
+    ("linux", "frame"): 59, ("linux", "baseline"): 10,
+    ("macos", "depgraph"): 16, ("macos", "pattern"): 2, ("macos", "png"): 20,
+    ("macos", "ipc"): 63, ("macos", "sandbox"): 38, ("macos", "window"): 5,
+    ("macos", "frame"): 42, ("macos", "baseline"): 10,
+}
+
 
 def is_known_limit(os_name, check_name, case_id):
     return (os_name, check_name, case_id) in KNOWN_LIMITS
+
+
+def min_cases(os_name, check_name, *, smoke_baseline=False):
+    """Expected minimum case count for (os_name, check_name), or None."""
+    base = MIN_CASES.get((os_name, check_name))
+    if base is None:
+        return None
+    return base + 1 if (check_name == "baseline" and smoke_baseline) else base
+
+
+def case_count_problem(os_name, check_name, total, *, smoke_baseline=False):
+    """Return error text if total is missing/below the OS/check minimum, else None."""
+    need = min_cases(os_name, check_name, smoke_baseline=smoke_baseline)
+    if need is None:
+        return None
+    if type(total) is not int or total < need:
+        shown = total if type(total) is int else 0
+        return f"incomplete report: {shown} cases, expected at least {need}"
+    return None
 
 
 def valid_sha(value):
@@ -322,6 +354,8 @@ def validate_check(check_name, path, target_os, expected_revision):
         return entry, None
 
     counts = _empty_counts()
+    seen_ids = set()
+    dup_id = None
     for idx, case in enumerate(cases):
         if (
             not isinstance(case, dict)
@@ -332,6 +366,10 @@ def validate_check(check_name, path, target_os, expected_revision):
             entry["outcome"] = "failed"
             entry["reason"] = f"malformed case at index {idx}"
             return entry, None
+        cid = case["id"]
+        if cid in seen_ids and dup_id is None:
+            dup_id = cid
+        seen_ids.add(cid)
         counts["total"] += 1
         co = case["outcome"]
         if co in VALID_CASE_OUTCOMES:
@@ -340,31 +378,41 @@ def validate_check(check_name, path, target_os, expected_revision):
             counts["other"] += 1
         if co == "failed":
             entry["failed_cases"].append({
-                "id": case["id"],
+                "id": cid,
                 "requirement": case.get("requirement"),
                 "reason": _case_reason(case),
             })
         elif co == "untested":
             entry["untested_cases"].append({
-                "id": case["id"],
+                "id": cid,
                 "requirement": case.get("requirement"),
                 "reason": _case_reason(case),
-                "known_limit": is_known_limit(target_os, check_name, case["id"]),
+                "known_limit": is_known_limit(target_os, check_name, cid),
             })
         elif co == "not_applicable":
             entry["not_applicable_cases"].append({
-                "id": case["id"],
+                "id": cid,
                 "requirement": case.get("requirement"),
                 "reason": _case_reason(case),
             })
         elif co != "passed":
             entry["failed_cases"].append({
-                "id": case["id"],
+                "id": cid,
                 "requirement": case.get("requirement"),
                 "reason": f"invalid case outcome {co!r}: {_case_reason(case)}",
             })
 
     entry["case_counts"] = counts
+    if dup_id is not None:
+        entry["outcome"] = "failed"
+        entry["reason"] = f"duplicate case id: {dup_id}"
+        entry["failed_cases"].append({
+            "id": f"{check_name}-duplicate-case-id",
+            "requirement": None,
+            "reason": entry["reason"],
+        })
+        return entry, None
+
     recomputed = common.overall(cases)
     if reported != recomputed:
         entry["outcome"] = "failed"
@@ -373,6 +421,39 @@ def validate_check(check_name, path, target_os, expected_revision):
     entry["outcome"] = recomputed
     if not cases:
         entry["reason"] = str(data.get("reason") or "no cases recorded")
+
+    if check_name == "toolchain":
+        probs = _validate_toolchain_invariants(data)
+        if probs:
+            entry["outcome"] = "failed"
+            entry["reason"] = "toolchain invariants failed: " + "; ".join(probs)
+            entry["failed_cases"].append({
+                "id": "toolchain-invariants",
+                "requirement": "E00-REQ-01",
+                "reason": "; ".join(probs),
+            })
+            return entry, None
+
+    # Reject truncated reports unless the probe already failed or hit an unexpected untested case.
+    if entry["outcome"] == "passed":
+        count_err = case_count_problem(target_os, check_name, counts["total"])
+    elif entry["outcome"] == "untested":
+        has_unexpected = any(
+            not u.get("known_limit") and not (check_name == "baseline" and u.get("id") == SMOKE_CASE_ID)
+            for u in entry["untested_cases"]
+        )
+        if has_unexpected:
+            count_err = None
+        else:
+            is_smoke = check_name == "baseline" and any(u.get("id") == SMOKE_CASE_ID for u in entry["untested_cases"])
+            count_err = case_count_problem(target_os, check_name, counts["total"], smoke_baseline=is_smoke)
+    else:
+        count_err = None
+    if count_err:
+        entry["outcome"] = "failed"
+        entry["reason"] = count_err
+        entry["failed_cases"].append({"id": f"{check_name}-case-count", "requirement": None, "reason": count_err})
+        return entry, None
 
     # Check-specific raw-sample statistics integrity checks.
     if check_name == "png":
@@ -531,39 +612,28 @@ def _load_and_verify_platform_report(os_name, path, expected_revision):
     if path is None or not Path(path).is_file():
         return _absent_platform(os_name, expected_revision)
 
+    def fail(reason, **extra):
+        out = _absent_platform(os_name, expected_revision)
+        out.update(present=True, outcome="failed", reason=reason, **extra)
+        return out
+
     try:
         data = json.loads(Path(path).read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, ValueError) as exc:
-        out = _absent_platform(os_name, expected_revision)
-        out.update(present=True, outcome="failed", reason=f"malformed platform report: {type(exc).__name__}")
-        return out
+        return fail(f"malformed platform report: {type(exc).__name__}")
 
     if not isinstance(data, dict):
-        out = _absent_platform(os_name, expected_revision)
-        out.update(present=True, outcome="failed", reason="malformed platform report: root is not an object")
-        return out
-
+        return fail("malformed platform report: root is not an object")
     if type(data.get("schema")) is not int or data["schema"] != SCHEMA_VERSION:
-        out = _absent_platform(os_name, expected_revision)
-        out.update(present=True, outcome="failed", reason=f"unexpected platform report schema: {data.get('schema')!r}")
-        return out
-
+        return fail(f"unexpected platform report schema: {data.get('schema')!r}")
     if data.get("report_type") != "platform_report":
-        out = _absent_platform(os_name, expected_revision)
-        out.update(present=True, outcome="failed", reason=f"unexpected report_type: {data.get('report_type')!r}")
-        return out
-
+        return fail(f"unexpected report_type: {data.get('report_type')!r}")
     if data.get("os") != os_name:
-        out = _absent_platform(os_name, expected_revision)
-        out.update(present=True, outcome="failed", reason=f"platform report OS mismatch: {data.get('os')!r} != {os_name!r}")
-        return out
+        return fail(f"platform report OS mismatch: {data.get('os')!r} != {os_name!r}")
 
     rep_rev = data.get("revision")
     if not valid_sha(rep_rev):
-        out = _absent_platform(os_name, expected_revision)
-        out.update(present=True, outcome="failed", reason=f"invalid platform report revision: {rep_rev!r}")
-        return out
-
+        return fail(f"invalid platform report revision: {rep_rev!r}")
     if rep_rev != expected_revision:
         out = _absent_platform(os_name, expected_revision)
         out.update(
@@ -576,32 +646,26 @@ def _load_and_verify_platform_report(os_name, path, expected_revision):
 
     checks = data.get("checks")
     if not isinstance(checks, dict) or any(name not in checks or not isinstance(checks[name], dict) for name in MANDATORY_CHECKS):
-        out = _absent_platform(os_name, expected_revision)
-        out.update(present=True, outcome="failed", reason="platform report missing mandatory checks")
-        return out
+        return fail("platform report missing mandatory checks")
 
     for name in MANDATORY_CHECKS:
         c = checks[name]
         if c.get("outcome") not in VALID_REPORT_OUTCOMES:
-            out = _absent_platform(os_name, expected_revision)
-            out.update(present=True, outcome="failed", reason=f"check {name} has invalid outcome {c.get('outcome')!r}")
-            return out
-        if c.get("outcome") == "passed" and c.get("revision") != expected_revision:
-            out = _absent_platform(os_name, expected_revision)
-            out.update(present=True, outcome="failed", reason=f"check {name} claims passed on wrong revision")
-            return out
+            return fail(f"check {name} has invalid outcome {c.get('outcome')!r}")
+        if c.get("outcome") == "passed":
+            if c.get("revision") != expected_revision:
+                return fail(f"check {name} claims passed on wrong revision")
+            counts = c.get("case_counts") if isinstance(c.get("case_counts"), dict) else {}
+            count_err = case_count_problem(os_name, name, counts.get("total"))
+            if count_err:
+                return fail(f"check {name} claims passed with {count_err}")
 
     recomputed = compute_platform_outcome(checks)
     if data.get("outcome") != recomputed:
-        out = _absent_platform(os_name, expected_revision)
-        out.update(
-            present=True,
-            outcome="failed",
-            reason=f"contradictory platform outcome: reported {data.get('outcome')!r}, checks evaluate to {recomputed!r}",
+        return fail(
+            f"contradictory platform outcome: reported {data.get('outcome')!r}, checks evaluate to {recomputed!r}",
             checks=checks,
         )
-        return out
-
     return data
 
 

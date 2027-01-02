@@ -25,6 +25,40 @@ PR_SHA = "c" * 40
 W, H = 448, 284
 EXPECTED_SHA = fc.fnv1a64(fc.expected_pattern_bytes(W, H))
 
+FIXTURE_MIN_CASES = {
+    ("linux", "depgraph"): 16,
+    ("linux", "pattern"): 2,
+    ("linux", "png"): 22,
+    ("linux", "ipc"): 65,
+    ("linux", "sandbox"): 76,
+    ("linux", "window"): 10,
+    ("linux", "frame"): 59,
+    ("linux", "baseline"): 10,
+    ("macos", "depgraph"): 16,
+    ("macos", "pattern"): 2,
+    ("macos", "png"): 20,
+    ("macos", "ipc"): 63,
+    ("macos", "sandbox"): 38,
+    ("macos", "window"): 5,
+    ("macos", "frame"): 42,
+    ("macos", "baseline"): 10,
+}
+
+
+def pad_cases(cases, os_name, check_name, *, smoke_baseline=False):
+    """Pad synthetic test cases with unique passed ids up to the OS/check minimum."""
+    target = FIXTURE_MIN_CASES[(os_name, check_name)] + (1 if check_name == "baseline" and smoke_baseline else 0)
+    seen = {c["id"] for c in cases}
+    idx = 0
+    while len(cases) < target:
+        cid = f"pad-{check_name}-{idx}"
+        idx += 1
+        if cid in seen:
+            continue
+        seen.add(cid)
+        cases.append({"id": cid, "requirement": "E00-TEST", "expected": "ok", "observed": "ok", "outcome": "passed"})
+    return cases
+
 
 def platform_for(os_name):
     if os_name == "linux":
@@ -216,6 +250,7 @@ def make_png_report(os_name="linux", revision=REV_A):
             "observed": "macOS has no /dev/dri",
             "outcome": "not_applicable",
         })
+    pad_cases(cases, os_name, "png")
     return {
         "schema": 1,
         "check": "png",
@@ -251,7 +286,11 @@ def make_all_reports(os_name="linux", revision=REV_A, *, smoke_baseline=False, m
         "outcome": "passed",
         "revision": revision,
         "platform": plat,
-        "cases": [{"id": "graph-engine", "requirement": "E00-REQ-04", "expected": "clean", "observed": [], "outcome": "passed"}],
+        "cases": pad_cases(
+            [{"id": "graph-engine", "requirement": "E00-REQ-04", "expected": "clean", "observed": [], "outcome": "passed"}],
+            os_name,
+            "depgraph",
+        ),
     }
     pattern = {
         "schema": 1,
@@ -277,6 +316,7 @@ def make_all_reports(os_name="linux", revision=REV_A, *, smoke_baseline=False, m
             "outcome": "not_applicable",
             "privileged_effects": 0,
         })
+    pad_cases(ipc_cases, os_name, "ipc")
     ipc = {
         "schema": 1,
         "check": "ipc",
@@ -301,6 +341,7 @@ def make_all_reports(os_name="linux", revision=REV_A, *, smoke_baseline=False, m
             "errno": None,
             "outcome": "not_applicable",
         })
+    pad_cases(sandbox_cases, os_name, "sandbox")
     sandbox = {
         "schema": 1,
         "check": "sandbox",
@@ -339,6 +380,7 @@ def make_all_reports(os_name="linux", revision=REV_A, *, smoke_baseline=False, m
             "observed": {"untested_reason": "macOS 15 runner always has a window-server session"},
             "outcome": "untested",
         })
+    pad_cases(window_cases, os_name, "window")
     window = {
         "schema": 1,
         "check": "window",
@@ -388,6 +430,7 @@ def make_all_reports(os_name="linux", revision=REV_A, *, smoke_baseline=False, m
             },
         ],
     }
+    pad_cases(frame["cases"], os_name, "frame")
     return {
         "toolchain": toolchain,
         "depgraph": depgraph,
@@ -414,6 +457,7 @@ class PlatformReportTests(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.tmp, True)
 
     def test_all_green_builds_and_combines_with_full_evidence(self):
+        self.assertEqual(FIXTURE_MIN_CASES, pr.MIN_CASES)
         write_report_dir(self.tmp / "linux", make_all_reports("linux", REV_A))
         write_report_dir(self.tmp / "macos", make_all_reports("macos", REV_A))
 
@@ -434,7 +478,7 @@ class PlatformReportTests(unittest.TestCase):
         access = linux_rep["evidence"]["access_decisions"]
         self.assertEqual(access["sandbox"]["summary"]["denied_expected"], 2)
         self.assertEqual(access["sandbox"]["summary"]["denied_observed"], 2)
-        self.assertEqual(len(access["ipc"]["decisions"]), 2)
+        self.assertEqual(len(access["ipc"]["decisions"]), FIXTURE_MIN_CASES[("linux", "ipc")])
 
         base = linux_rep["evidence"]["baseline"]
         self.assertTrue(base["available"])
@@ -645,6 +689,74 @@ class PlatformReportTests(unittest.TestCase):
         rep = pr.build_platform_report("linux", REV_A, self.tmp / "linux")
         self.assertEqual(rep["outcome"], "failed")
         self.assertEqual(rep["checks"]["toolchain"]["outcome"], "failed")
+
+    def test_truncated_sandbox_fails_on_both_oses(self):
+        for os_name, expected_min in (("linux", 76), ("macos", 38)):
+            reports = make_all_reports(os_name, REV_A)
+            reports["sandbox"]["cases"] = [reports["sandbox"]["cases"][0]]
+            reports["sandbox"]["outcome"] = "passed"
+            d = self.tmp / f"trunc_{os_name}"
+            write_report_dir(d, reports)
+            rep = pr.build_platform_report(os_name, REV_A, d)
+            self.assertEqual(rep["outcome"], "failed")
+            sb = rep["checks"]["sandbox"]
+            self.assertEqual(sb["outcome"], "failed")
+            self.assertEqual(sb["reason"], f"incomplete report: 1 cases, expected at least {expected_min}")
+            self.assertTrue(any(fc["id"] == "sandbox-case-count" for fc in sb["failed_cases"]))
+            self.assertFalse(rep["evidence"]["access_decisions"]["sandbox"]["available"])
+
+    def test_duplicate_case_ids_fail(self):
+        reports = make_all_reports("linux", REV_A)
+        one = reports["sandbox"]["cases"][0]
+        reports["sandbox"]["cases"] = [copy.deepcopy(one) for _ in range(76)]
+        reports["sandbox"]["outcome"] = "passed"
+        write_report_dir(self.tmp / "dup", reports)
+        rep = pr.build_platform_report("linux", REV_A, self.tmp / "dup")
+        self.assertEqual(rep["outcome"], "failed")
+        sb = rep["checks"]["sandbox"]
+        self.assertEqual(sb["outcome"], "failed")
+        self.assertEqual(sb["reason"], f"duplicate case id: {one['id']}")
+
+    def test_early_aborted_failed_and_unexpected_untested_keep_own_reasons(self):
+        # Early-aborted failed report keeps its original failure reason.
+        reports = make_all_reports("linux", REV_A)
+        reports["sandbox"]["cases"] = [{
+            "id": "build",
+            "requirement": "E00-REQ-19",
+            "expected": "built",
+            "observed": "compiler exited 1",
+            "outcome": "failed",
+        }]
+        reports["sandbox"]["outcome"] = "failed"
+        write_report_dir(self.tmp / "abort", reports)
+        rep = pr.build_platform_report("linux", REV_A, self.tmp / "abort")
+        sb = rep["checks"]["sandbox"]
+        self.assertEqual(sb["outcome"], "failed")
+        self.assertIn("compiler exited 1", sb["reason"])
+        self.assertNotIn("incomplete report", sb["reason"])
+
+        # Unexpected untested case with fewer cases than minimum stays untested with its own reason.
+        m_reports = make_all_reports("macos", REV_A, macos_window_limit=True)
+        m_reports["window"]["cases"] = [
+            {"id": "window_open", "requirement": "E00-REQ-05", "expected": "ok", "observed": {"untested_reason": "tcc_denied"}, "outcome": "untested"},
+            {"id": "req06_no_window_server", "requirement": "E00-REQ-06", "expected": "exit 2", "observed": {"untested_reason": "no path"}, "outcome": "untested"},
+        ]
+        m_reports["window"]["outcome"] = "untested"
+        write_report_dir(self.tmp / "tcc", m_reports)
+        mrep = pr.build_platform_report("macos", REV_A, self.tmp / "tcc")
+        self.assertEqual(mrep["checks"]["window"]["outcome"], "untested")
+        self.assertIn("tcc_denied", mrep["checks"]["window"]["reason"])
+
+    def test_toolchain_with_cases_list_still_checks_invariants(self):
+        reports = make_all_reports("linux", REV_A)
+        reports["toolchain"]["cases"] = [{"id": "fake-pass", "requirement": "E00-REQ-01", "expected": "ok", "observed": "ok", "outcome": "passed"}]
+        reports["toolchain"]["identical"] = False
+        write_report_dir(self.tmp / "tc_cases", reports)
+        rep = pr.build_platform_report("linux", REV_A, self.tmp / "tc_cases")
+        self.assertEqual(rep["outcome"], "failed")
+        tc = rep["checks"]["toolchain"]
+        self.assertEqual(tc["outcome"], "failed")
+        self.assertIn("toolchain invariants failed", tc["reason"])
 
     def test_invalid_revision_cli_exits_2_and_clears_old_output(self):
         out = self.tmp / "old.json"
