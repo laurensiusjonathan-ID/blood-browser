@@ -125,7 +125,16 @@ def _check_one_platform(os_name, plat, expected_revision, allow_smoke_baseline, 
 
     if plat.get("present") is False:
         why = plat.get("reason") or "runner absent"
-        return [_reason("platform_absent", f"{os_name}: {why}", os=os_name)]
+        out = [_reason("platform_absent", f"{os_name}: {why}", os=os_name)]
+        if plat.get("outcome") != "untested":
+            out.append(
+                _reason(
+                    "platform_outcome_mismatch",
+                    f"{os_name}: absent platform outcome {plat.get('outcome')!r} != 'untested'",
+                    os=os_name,
+                )
+            )
+        return out
 
     want_plat_os = pr.EXPECTED_PLATFORM_OS[os_name]
     pinfo = plat.get("platform")
@@ -158,7 +167,7 @@ def _check_one_platform(os_name, plat, expected_revision, allow_smoke_baseline, 
             continue
 
         outcome = c.get("outcome")
-        if outcome not in pr.VALID_REPORT_OUTCOMES:
+        if not isinstance(outcome, str) or outcome not in pr.VALID_REPORT_OUTCOMES:
             reasons.append(
                 _reason("check_invalid", f"{os_name}/{name}: invalid outcome {outcome!r}", os=os_name, check=name)
             )
@@ -228,6 +237,19 @@ def _check_one_platform(os_name, plat, expected_revision, allow_smoke_baseline, 
             continue
 
         if outcome == "untested":
+            if c.get("present") is True and c.get("revision") == expected_revision:
+                c_plat = c.get("platform")
+                if not isinstance(c_plat, dict) or c_plat.get("os") != want_plat_os:
+                    got_os = c_plat.get("os") if isinstance(c_plat, dict) else None
+                    reasons.append(
+                        _reason(
+                            "check_contradictory",
+                            f"{os_name}/{name}: untested check has platform.os {got_os!r}, expected {want_plat_os!r}",
+                            os=os_name,
+                            check=name,
+                        )
+                    )
+                    continue
             counts = c.get("case_counts") if isinstance(c.get("case_counts"), dict) else {}
             untested_cases = c.get("untested_cases") if isinstance(c.get("untested_cases"), list) else []
             failed_cases = c.get("failed_cases") if isinstance(c.get("failed_cases"), list) else []
@@ -317,15 +339,39 @@ def _check_one_platform(os_name, plat, expected_revision, allow_smoke_baseline, 
             reasons.append(_reason("check_untested", f"{os_name}/{name}: {why}", os=os_name, check=name))
             continue
 
-    if not reasons and plat.get("outcome") != "passed":
+    if all(isinstance(checks.get(name), dict) for name in pr.MANDATORY_CHECKS):
+        recomputed_plat = pr.compute_platform_outcome(checks)
+        if plat.get("outcome") != recomputed_plat:
+            reasons.append(
+                _reason(
+                    "platform_outcome_mismatch",
+                    f"{os_name}: platform outcome {plat.get('outcome')!r} != recomputed {recomputed_plat!r}",
+                    os=os_name,
+                )
+            )
+    elif not isinstance(plat.get("outcome"), str) or plat.get("outcome") not in pr.VALID_REPORT_OUTCOMES:
         reasons.append(
             _reason(
-                "platform_not_passed",
-                f"{os_name}: platform outcome is {plat.get('outcome')!r} ({plat.get('reason') or 'not passed'})",
+                "platform_outcome_mismatch",
+                f"{os_name}: invalid platform outcome {plat.get('outcome')!r}",
                 os=os_name,
             )
         )
     return reasons
+
+
+def _recomputed_platform_outcome(plat):
+    if not isinstance(plat, dict):
+        return "untested"
+    if plat.get("present") is False:
+        return "untested"
+    checks = plat.get("checks")
+    if isinstance(checks, dict) and all(isinstance(checks.get(n), dict) for n in pr.MANDATORY_CHECKS):
+        return pr.compute_platform_outcome(checks)
+    po = plat.get("outcome")
+    if isinstance(po, str) and po in pr.VALID_REPORT_OUTCOMES:
+        return po
+    return "failed"
 
 
 def evaluate(
@@ -411,10 +457,16 @@ def evaluate(
                                 expected_table,
                             )
                         )
-            if not any(r["kind"] != "invalid_revision" for r in reasons) and report.get("outcome") != "passed":
-                reasons.append(
-                    _reason("report_not_passed", f"combined report outcome is {report.get('outcome')!r}")
+                expected_combined = pr.compute_combined_outcome(
+                    [_recomputed_platform_outcome(platforms.get(os_name)) for os_name in pr.VALID_OS]
                 )
+                if report.get("outcome") != expected_combined:
+                    reasons.append(
+                        _reason(
+                            "report_outcome_mismatch",
+                            f"combined report outcome {report.get('outcome')!r} != recomputed {expected_combined!r}",
+                        )
+                    )
 
     reasons.extend(_check_issues(issues_path, event=event))
 

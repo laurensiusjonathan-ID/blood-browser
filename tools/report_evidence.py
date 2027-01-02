@@ -303,7 +303,7 @@ def _extract_window_evidence(report):
         if not isinstance(c, dict):
             raise TypeError("window case must be an object")
         cid = c.get("id")
-        if cid not in wanted:
+        if not isinstance(cid, str) or cid not in wanted:
             continue
         passed = c.get("outcome") == "passed"
         raw_obs = c.get("observed")
@@ -365,7 +365,7 @@ def _extract_png_evidence(report):
     cases = report.get("cases") or []
     if not isinstance(cases, list) or any(not isinstance(c, dict) for c in cases):
         raise TypeError("png cases must be a list of objects")
-    cases_by_id = {c.get("id"): c for c in cases}
+    cases_by_id = {c["id"]: c for c in cases if isinstance(c.get("id"), str)}
     decode_case = cases_by_id.get("decode-compare-classification")
     configs = report.get("configurations")
     if configs is not None and not isinstance(configs, dict):

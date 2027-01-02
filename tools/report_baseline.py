@@ -150,7 +150,13 @@ def check_baseline_groups_complete(data, target_os, *, require_full):
         problems.append(f"baseline requested.settle_s invalid: {req_settle!r}")
     elif require_full and req_settle < bs.MIN_SETTLE_S:
         problems.append(f"baseline requested.settle_s {req_settle} < {bs.MIN_SETTLE_S}")
-    if req.get("both_modes") is not True or set(req.get("modes") or []) != {"desktop", "png"}:
+    modes = req.get("modes")
+    if (
+        req.get("both_modes") is not True
+        or not isinstance(modes, list)
+        or any(not isinstance(m, str) for m in modes)
+        or set(modes) != {"desktop", "png"}
+    ):
         problems.append("baseline must request both desktop and png modes")
     if req.get("overrides"):
         problems.append("baseline has binary overrides")

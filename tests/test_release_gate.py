@@ -657,6 +657,116 @@ class ReleaseGateTests(unittest.TestCase):
         self.assertEqual(res_f.returncode, 1)
         self.assertIn("platform_mismatch", res_f.stdout)
 
+    def test_untested_check_platform_os_mismatch_is_unexpected_refusal(self):
+        issues = self._write_issues([])
+        comb = self._build_combined(
+            make_all_reports("linux", REV_A, smoke_baseline=True),
+            make_all_reports("macos", REV_A, smoke_baseline=True, macos_window_limit=True),
+        )
+        ctrl = self._run_gate("ci-verdict", "--report", str(comb), "--revision", REV_A, "--issues", str(issues), "--allow-smoke-baseline")
+        self.assertEqual(ctrl.returncode, 0)
+        base = json.loads(comb.read_text())
+
+        for check_name in ("window", "baseline"):
+            forged = json.loads(json.dumps(base))
+            forged["platforms"]["macos"]["checks"][check_name]["platform"]["os"] = "linux"
+            p = self.tmp / f"untested_os_{check_name}.json"
+            p.write_text(json.dumps(forged))
+            res = self._run_gate("ci-verdict", "--report", str(p), "--revision", REV_A, "--issues", str(issues), "--allow-smoke-baseline")
+            self.assertEqual(res.returncode, 1, f"{check_name} should refuse wrong platform.os")
+            self.assertIn("check_contradictory", res.stderr)
+            self.assertIn(f"macos/{check_name}: untested check has platform.os 'linux', expected 'darwin'", res.stderr)
+
+    def test_non_string_and_unhashable_outcomes_give_structured_refusal_and_json_out(self):
+        issues = self._write_issues([])
+        comb = self._build_combined(
+            make_all_reports("linux", REV_A, smoke_baseline=True),
+            make_all_reports("macos", REV_A, smoke_baseline=True, macos_window_limit=True),
+        )
+        base = json.loads(comb.read_text())
+
+        for idx, bad_val in enumerate(([], {}, None, 123)):
+            forged = json.loads(json.dumps(base))
+            forged["platforms"]["linux"]["checks"]["sandbox"]["outcome"] = bad_val
+            p = self.tmp / f"bad_chk_out_{idx}.json"
+            jout = self.tmp / f"bad_chk_out_{idx}.verdict.json"
+            p.write_text(json.dumps(forged))
+            res = self._run_gate(
+                "ci-verdict", "--report", str(p), "--revision", REV_A, "--issues", str(issues),
+                "--allow-smoke-baseline", "--json-out", str(jout),
+            )
+            self.assertEqual(res.returncode, 1)
+            self.assertTrue(jout.is_file(), f"missing --json-out for outcome={bad_val!r}")
+            vdata = json.loads(jout.read_text())
+            self.assertFalse(vdata["allowed"])
+            self.assertTrue(any(r["kind"] == "check_invalid" for r in vdata["unexpected_reasons"]))
+
+        # Unhashable platform and combined outcomes also refuse cleanly and write --json-out.
+        forged_agg = json.loads(json.dumps(base))
+        forged_agg["platforms"]["linux"]["outcome"] = []
+        forged_agg["outcome"] = {}
+        pa = self.tmp / "bad_agg_out.json"
+        ja = self.tmp / "bad_agg_out.verdict.json"
+        pa.write_text(json.dumps(forged_agg))
+        res_a = self._run_gate("simulate", "--report", str(pa), "--revision", REV_A, "--issues", str(issues), "--json-out", str(ja))
+        self.assertEqual(res_a.returncode, 1)
+        self.assertTrue(ja.is_file())
+        va = json.loads(ja.read_text())
+        kinds = {r["kind"] for r in va["unexpected_reasons"]}
+        self.assertIn("platform_outcome_mismatch", kinds)
+        self.assertIn("report_outcome_mismatch", kinds)
+
+        # Unhashable outcome in loader (combine) and raw report (build) gives failed, not TypeError.
+        raw_lin = make_all_reports("linux", REV_A)
+        raw_lin["pattern"]["outcome"] = []
+        write_report_dir(self.tmp / "unhash_raw", raw_lin)
+        built = pr.build_platform_report("linux", REV_A, self.tmp / "unhash_raw")
+        self.assertEqual(built["checks"]["pattern"]["outcome"], "failed")
+
+        lp = self.tmp / "unhash_plat.json"
+        built["checks"]["sandbox"]["outcome"] = {}
+        lp.write_text(json.dumps(built))
+        loaded = pr.combine_platform_reports(REV_A, linux_path=lp, platform_jobs_result="success")
+        self.assertEqual(loaded["platforms"]["linux"]["outcome"], "failed")
+
+    def test_gate_recomputes_platform_and_combined_outcomes_even_with_expected_refusals(self):
+        issues = self._write_issues([])
+        comb_pr = self._build_combined(
+            make_all_reports("linux", REV_A, smoke_baseline=True),
+            make_all_reports("macos", REV_A, smoke_baseline=True, macos_window_limit=True),
+        )
+        # Control: correct untested aggregates stay expected.
+        ctrl = self._run_gate("ci-verdict", "--report", str(comb_pr), "--revision", REV_A, "--issues", str(issues), "--allow-smoke-baseline")
+        self.assertEqual(ctrl.returncode, 0)
+        base = json.loads(comb_pr.read_text())
+
+        # Forge macOS platform outcome to "passed" alongside expected known_limit & baseline_smoke.
+        f_plat = json.loads(json.dumps(base))
+        f_plat["platforms"]["macos"]["outcome"] = "passed"
+        p1 = self.tmp / "forge_plat_pass.json"
+        p1.write_text(json.dumps(f_plat))
+        r1 = self._run_gate("ci-verdict", "--report", str(p1), "--revision", REV_A, "--issues", str(issues), "--allow-smoke-baseline")
+        self.assertEqual(r1.returncode, 1)
+        self.assertIn("platform_outcome_mismatch", r1.stderr)
+
+        # Forge combined outcome to "passed" alongside expected untested platforms.
+        f_comb = json.loads(json.dumps(base))
+        f_comb["outcome"] = "passed"
+        p2 = self.tmp / "forge_comb_pass.json"
+        p2.write_text(json.dumps(f_comb))
+        r2 = self._run_gate("ci-verdict", "--report", str(p2), "--revision", REV_A, "--issues", str(issues), "--allow-smoke-baseline")
+        self.assertEqual(r2.returncode, 1)
+        self.assertIn("report_outcome_mismatch", r2.stderr)
+
+        # Forge linux platform outcome to "failed" while checks evaluate to "untested".
+        f_fail = json.loads(json.dumps(base))
+        f_fail["platforms"]["linux"]["outcome"] = "failed"
+        p3 = self.tmp / "forge_plat_fail.json"
+        p3.write_text(json.dumps(f_fail))
+        r3 = self._run_gate("ci-verdict", "--report", str(p3), "--revision", REV_A, "--issues", str(issues), "--allow-smoke-baseline")
+        self.assertEqual(r3.returncode, 1)
+        self.assertIn("platform_outcome_mismatch", r3.stderr)
+
     def test_runs_under_faked_darwin_arm64_platform(self):
         with mock.patch.object(common, "os_key", return_value="macos"), mock.patch.object(
             common, "platform_info", return_value={"os": "darwin", "arch": "arm64", "os_version": "15.8.3"}

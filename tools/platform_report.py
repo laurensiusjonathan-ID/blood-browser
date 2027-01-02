@@ -38,6 +38,7 @@ from report_validate import (  # noqa: E402, F401
     VALID_OS,
     VALID_REPORT_OUTCOMES,
     check_entry_counts_problem,
+    compute_combined_outcome,
     compute_platform_outcome,
     expected_case_ids_problem,
     is_known_limit,
@@ -152,7 +153,7 @@ def _load_and_verify_platform_report(os_name, path, expected_revision, expected_
 
     for name in MANDATORY_CHECKS:
         c = checks[name]
-        if c.get("outcome") not in VALID_REPORT_OUTCOMES:
+        if not isinstance(c.get("outcome"), str) or c["outcome"] not in VALID_REPORT_OUTCOMES:
             return fail(f"check {name} has invalid outcome {c.get('outcome')!r}")
         counts_err = check_entry_counts_problem(name, c)
         if counts_err:
@@ -197,13 +198,7 @@ def combine_platform_reports(
             "macos", macos_path, expected_revision, expected_table, platform_jobs_result=platform_jobs_result
         ),
     }
-    outcomes = [platforms[k]["outcome"] for k in VALID_OS]
-    if any(o not in ("passed", "untested") for o in outcomes):
-        overall = "failed"
-    elif any(o == "untested" for o in outcomes):
-        overall = "untested"
-    else:
-        overall = "passed"
+    overall = compute_combined_outcome([platforms[k]["outcome"] for k in VALID_OS])
 
     ci_context = {}
     if pr_head_sha:

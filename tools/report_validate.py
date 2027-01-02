@@ -53,7 +53,7 @@ class ExpectedCasesError(ValueError):
 
 
 def is_known_limit(os_name, check_name, case_id):
-    return (os_name, check_name, case_id) in KNOWN_LIMITS
+    return isinstance(case_id, str) and (os_name, check_name, case_id) in KNOWN_LIMITS
 
 
 def load_expected_cases(path=None):
@@ -431,7 +431,7 @@ def _validate_check_inner(check_name, path, target_os, expected_revision, *, exp
             revision=rev,
             platform=plat,
         ), None
-    if reported not in VALID_REPORT_OUTCOMES:
+    if not isinstance(reported, str) or reported not in VALID_REPORT_OUTCOMES:
         return _base_entry(
             check_name,
             True,
@@ -739,8 +739,17 @@ def _validate_check_inner(check_name, path, target_os, expected_revision, *, exp
 
 def compute_platform_outcome(checks):
     """failed if any check failed; else untested if any check untested; else passed."""
-    outcomes = [checks[name]["outcome"] for name in MANDATORY_CHECKS]
-    if any(o not in ("passed", "untested") for o in outcomes):
+    outcomes = [checks[name].get("outcome") for name in MANDATORY_CHECKS]
+    if any(not isinstance(o, str) or o not in ("passed", "untested") for o in outcomes):
+        return "failed"
+    if any(o == "untested" for o in outcomes):
+        return "untested"
+    return "passed"
+
+
+def compute_combined_outcome(outcomes):
+    """failed if any platform failed; else untested if any untested; else passed."""
+    if any(not isinstance(o, str) or o not in ("passed", "untested") for o in outcomes):
         return "failed"
     if any(o == "untested" for o in outcomes):
         return "untested"
