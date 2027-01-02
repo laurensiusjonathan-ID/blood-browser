@@ -276,7 +276,8 @@ def _rect(value):
 
 def _counters(value):
     return (isinstance(value, dict)
-            and set(value) == {"copies", "live_bytes", "peak_bytes", "allocations", "reuses", "buffers"}
+            and set(value) == {"copies", "live_bytes", "peak_bytes", "pool_bytes",
+                               "peak_pool_bytes", "allocations", "reuses", "buffers"}
             and all(_count(v) for v in value.values()))
 
 

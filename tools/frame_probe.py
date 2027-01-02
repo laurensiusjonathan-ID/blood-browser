@@ -485,20 +485,28 @@ def run_scenario(app, conn, tag, screens_dir, scale_milli, tol=0, convert=None,
             live = None
     else:
         live = None
+    pool_bytes = last["counters"]["pool_bytes"] if last else None
+    peak_pool = last["counters"]["peak_pool_bytes"] if last else None
+    trimmed = pool_bytes is not None and pool_bytes <= 2 * baseline
     cases.append({
         "id": f"{tag}_resize_storm",
         "requirement": "E00-REQ-07",
-        "expected": f"{len(sizes)} resizes leave live frame bytes at the baseline "
-                    f"({baseline} B) with the window back at its opening size",
+        "expected": f"{len(sizes)} resizes to different sizes leave live frame bytes at "
+                    f"the baseline ({baseline} B) with the window back at its opening size, "
+                    "and pool_bytes within two frames of the current size",
         "observed": {
             "resizes_done": len(sizes) - storm_bad,
+            "distinct_sizes": len(set(sizes)),
             "baseline_live_bytes": baseline,
             "final_live_bytes": live,
             "peak_live_bytes": peak,
+            "pool_bytes": pool_bytes,
+            "peak_pool_bytes": peak_pool,
+            "pool_within_two_frames": trimmed,
             "counters": last["counters"] if last else None,
             "returned_to_baseline": live == baseline,
         },
-        "outcome": "passed" if not storm_bad and live == baseline else "failed",
+        "outcome": ("passed" if not storm_bad and live == baseline and trimmed else "failed"),
     })
 
     # Quit and closing checks.

@@ -37,6 +37,8 @@ pub struct Presenter {
     pub copies: u64
     pub live_bytes: u64
     pub peak_bytes: u64
+    pub pool_bytes: u64
+    pub peak_pool_bytes: u64
     pub allocations: u64
     pub reuses: u64
     pub reason: RejectReason
@@ -44,6 +46,9 @@ pub struct Presenter {
 
 /// Sentinel pool index for "no buffer" (nothing uploaded, nothing held).
 pub const POOL_NONE: u64 = std.u64.MAX
+
+/// Marker frame id for the one free buffer trim keeps.
+priv const POOL_KEEP_MARK: u64 = std.u64.MAX
 
 pub fn Presenter.new() -> Presenter {
     Presenter {
@@ -55,6 +60,8 @@ pub fn Presenter.new() -> Presenter {
         copies: 0u64
         live_bytes: 0u64
         peak_bytes: 0u64
+        pool_bytes: 0u64
+        peak_pool_bytes: 0u64
         allocations: 0u64
         reuses: 0u64
         reason: .None
@@ -174,6 +181,33 @@ pub fn Presenter.commit_uploaded(mut p: Presenter, idx: u64) {
     }
     p.current_idx = idx
     Presenter.account(mut p)
+    let needed = p.pool[idx].bytes.len()
+    Presenter.trim(mut p, needed)
+}
+
+/// After an upload, keep at most one Free buffer, of the current size, and
+/// drop all others: a run of resizes must not keep one full frame per size
+/// forever. Non-free buffers (the displayed one and a held one) always stay;
+/// current_idx and held_idx are remapped by frame id afterwards.
+priv fn Presenter.trim(mut p: Presenter, needed: u64) {
+    let current_id = p.next_frame_id - 1u64
+    let held_id = if p.held_idx == POOL_NONE { 0u64 } else { p.pool[p.held_idx].frame_id }
+    let marked = false
+    for i in 0..p.pool.len() {
+        if !marked && (p.pool[i].state is PoolState.Free) && p.pool[i].bytes.len() == needed {
+            p.pool[i].frame_id = POOL_KEEP_MARK
+            marked = true
+        }
+    }
+    p.pool.retain { buf => !(buf.state is PoolState.Free) || buf.frame_id == POOL_KEEP_MARK }
+    p.current_idx = POOL_NONE
+    p.held_idx = POOL_NONE
+    for i in 0..p.pool.len() {
+        if p.pool[i].frame_id == POOL_KEEP_MARK { p.pool[i].frame_id = 0u64 }
+        if p.pool[i].frame_id == current_id { p.current_idx = i }
+        if held_id != 0u64 && p.pool[i].frame_id == held_id { p.held_idx = i }
+    }
+    Presenter.account(mut p)
 }
 
 /// FNV-1a 64 of the bytes, so the probe can match a pool buffer's contents
@@ -188,9 +222,13 @@ pub fn fnv1a64(bytes: [u8]) -> u64 {
 
 pub fn Presenter.account(mut p: Presenter) {
     let live = 0u64
+    let total = 0u64
     for i in 0..p.pool.len() {
+        total += p.pool[i].bytes.len()
         if !(p.pool[i].state is PoolState.Free) { live += p.pool[i].bytes.len() }
     }
     p.live_bytes = live
+    p.pool_bytes = total
     if live > p.peak_bytes { p.peak_bytes = live }
+    if total > p.peak_pool_bytes { p.peak_pool_bytes = total }
 }

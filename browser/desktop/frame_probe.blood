@@ -250,7 +250,7 @@ priv fn rect_json(s: ProbeState, w: ui.Scene<FpMsg>, page_id: ui.Id) -> str {
 }
 
 priv fn counters_json(p: Presenter) -> str {
-    return "{\"copies\":${p.copies},\"live_bytes\":${p.live_bytes},\"peak_bytes\":${p.peak_bytes},\"allocations\":${p.allocations},\"reuses\":${p.reuses},\"buffers\":${p.pool.len()}}"
+    return "{\"copies\":${p.copies},\"live_bytes\":${p.live_bytes},\"peak_bytes\":${p.peak_bytes},\"pool_bytes\":${p.pool_bytes},\"peak_pool_bytes\":${p.peak_pool_bytes},\"allocations\":${p.allocations},\"reuses\":${p.reuses},\"buffers\":${p.pool.len()}}"
 }
 
 /// [frame_id, fnv1a64] of every buffer the consumer still holds.

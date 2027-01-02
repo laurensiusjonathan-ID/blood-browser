@@ -193,6 +193,7 @@ class FrameEventTestCase(unittest.TestCase):
             "frame_id": 3,
             "frame_sha": 5789306780637011796, "upload_us": 900, "resize_us": 2904,
             "counters": {"copies": 1, "live_bytes": 508928, "peak_bytes": 508928,
+                         "pool_bytes": 1017856, "peak_pool_bytes": 1017856,
                          "allocations": 2, "reuses": 1, "buffers": 2},
             "held": [[3, 5789306780637011796]],
         }

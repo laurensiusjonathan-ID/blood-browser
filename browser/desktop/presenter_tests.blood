@@ -138,12 +138,72 @@ test "a different size never reuses a wrong-sized buffer" {
     assert b == 1u64
     assert p.allocations == 2u64
     Presenter.commit_uploaded(mut p, b)
-    let c = Presenter.acquire(mut p, 16u64)
-    assert c == 0u64
-    assert p.reuses == 1u64
+    // Trim dropped the 16-byte free buffer, so a 24-byte frame cannot reuse
+    // anything and must allocate.
     let d = Presenter.acquire(mut p, 24u64)
-    assert d == 2u64
+    assert d == 1u64
     assert p.allocations == 3u64
+    Presenter.commit_uploaded(mut p, d)
+    // And a 16-byte frame after a 24-byte frame allocates again rather than
+    // reusing the wrong size.
+    let e = Presenter.acquire(mut p, 16u64)
+    assert e == 1u64
+    assert p.allocations == 4u64
+    Presenter.commit_uploaded(mut p, e)
+    assert p.pool.len() == 1u64
+}
+
+test "trim keeps one free buffer of the current size and drops the rest" {
+    let p = Presenter.new()
+    let a = Presenter.acquire(mut p, 16u64)
+    Presenter.commit_uploaded(mut p, a)
+    let b = Presenter.acquire(mut p, 32u64)
+    Presenter.commit_uploaded(mut p, b)
+    // The 16-byte free buffer is dropped; the current frame's buffer stays
+    // reachable and pool_bytes counts only what remains.
+    assert p.pool.len() == 1u64
+    assert p.current_idx == 0u64
+    assert p.pool_bytes == 32u64
+    assert p.peak_pool_bytes == 48u64
+    // Repeated same-size frames keep exactly one free buffer and reuse it.
+    let c = Presenter.acquire(mut p, 32u64)
+    Presenter.commit_uploaded(mut p, c)
+    let d = Presenter.acquire(mut p, 32u64)
+    Presenter.commit_uploaded(mut p, d)
+    assert p.pool.len() == 2u64
+    assert p.reuses == 1u64
+    assert p.allocations == 3u64
+    assert p.pool_bytes == 64u64
+    assert p.peak_pool_bytes == 64u64
+    assert p.live_bytes == 32u64
+}
+
+test "trim never drops the displayed or a held buffer" {
+    let p = Presenter.new()
+    let a = Presenter.acquire(mut p, 800u64)
+    Presenter.commit_uploaded(mut p, a)
+    Presenter.hold(mut p)
+    let b = Presenter.acquire(mut p, 1600u64)
+    Presenter.commit_uploaded(mut p, b)
+    // Both buffers are in use, so nothing may be dropped even though the
+    // held one is of another size.
+    assert p.pool.len() == 2u64
+    assert p.held_idx == 0u64
+    assert p.current_idx == 1u64
+    assert p.live_bytes == 2400u64
+    assert p.pool_bytes == 2400u64
+    let hash = fnv1a64(p.pool[0u64].bytes.view_of())
+    Presenter.release_held(mut p)
+    // The released buffer still holds exactly the bytes it displayed.
+    assert fnv1a64(p.pool[0u64].bytes.view_of()) == hash
+    let c = Presenter.acquire(mut p, 2400u64)
+    Presenter.commit_uploaded(mut p, c)
+    // The 800- and 1600-byte buffers are trimmed away: only the current
+    // frame remains.
+    assert p.pool.len() == 1u64
+    assert p.current_idx == 0u64
+    assert p.live_bytes == 2400u64
+    assert p.pool_bytes == 2400u64
 }
 
 test "fnv1a64 matches the published vectors" {
