@@ -104,18 +104,27 @@ pub fn Presenter.acquire(mut p: Presenter, len: u64) -> u64 {
 }
 
 /// The consumer keeps the current buffer: the next frame must use another one.
-/// Returns the held frame id, or 0 when nothing was uploaded yet.
+/// Holding while holding releases the earlier buffer first, so only one
+/// buffer is ever pinned. Returns the held frame id, or 0 when nothing was
+/// uploaded yet.
 pub fn Presenter.hold(mut p: Presenter) -> u64 {
     if p.current_idx == POOL_NONE { return 0u64 }
+    if p.held_idx != POOL_NONE && p.held_idx != p.current_idx {
+        p.pool[p.held_idx].state = .Free
+    }
     p.held_idx = p.current_idx
+    Presenter.account(mut p)
     return p.pool[p.held_idx].frame_id
 }
 
-/// The consumer lets go of the buffer it held, so it becomes reusable now.
-/// Returns false when nothing was held.
+/// The consumer lets go of the buffer it held. A buffer that is still the
+/// displayed frame stays InUse; only one the display already left becomes
+/// reusable now. Returns false when nothing was held.
 pub fn Presenter.release_held(mut p: Presenter) -> bool {
     if p.held_idx == POOL_NONE { return false }
-    p.pool[p.held_idx].state = .Free
+    if p.held_idx != p.current_idx {
+        p.pool[p.held_idx].state = .Free
+    }
     p.held_idx = POOL_NONE
     Presenter.account(mut p)
     return true

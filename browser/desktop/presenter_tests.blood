@@ -106,6 +106,41 @@ test "a held buffer keeps its bytes until release, then is reused" {
     assert p.allocations == 2u64
 }
 
+test "holding while holding releases the earlier buffer" {
+    let p = Presenter.new()
+    let a = Presenter.acquire(mut p, 8u64)
+    Presenter.commit_uploaded(mut p, a)
+    Presenter.hold(mut p)
+    let b = Presenter.acquire(mut p, 8u64)
+    Presenter.commit_uploaded(mut p, b)
+    assert p.pool[0u64].state is PoolState.InUse
+    // The second hold pins the new current buffer and releases the first.
+    Presenter.hold(mut p)
+    assert p.pool[0u64].state is PoolState.Free
+    assert p.held_idx == p.current_idx
+    assert p.live_bytes == 8u64
+    assert Presenter.release_held(mut p)
+    // b is the displayed frame: releasing it must not make it reusable.
+    assert p.pool[1u64].state is PoolState.InUse
+    assert p.live_bytes == 8u64
+    assert p.held_idx == POOL_NONE
+}
+
+test "releasing the displayed buffer keeps it in use" {
+    let p = Presenter.new()
+    let a = Presenter.acquire(mut p, 8u64)
+    Presenter.commit_uploaded(mut p, a)
+    Presenter.hold(mut p)
+    assert Presenter.release_held(mut p)
+    assert p.pool[0u64].state is PoolState.InUse
+    assert p.live_bytes == 8u64
+    assert p.held_idx == POOL_NONE
+    // It cannot be handed out while it is still displayed.
+    let b = Presenter.acquire(mut p, 8u64)
+    assert b == 1u64
+    assert p.allocations == 2u64
+}
+
 test "release with nothing held reports false" {
     let p = Presenter.new()
     assert !(Presenter.release_held(mut p))
