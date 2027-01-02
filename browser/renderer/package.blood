@@ -4,5 +4,5 @@ Package {
     name: "browser.renderer"
     entry: "browser.renderer.main"
     caps: [.Stdio, .Env]
-    deps: [Dep { name: "engine" }, Dep { name: "browser.ipc" }, Dep { name: "browser.sandbox" }]
+    deps: [Dep { name: "engine" }, Dep { name: "browser.ipc" }, Dep { name: "browser.sandbox", allow_ffi: true }]
 }
