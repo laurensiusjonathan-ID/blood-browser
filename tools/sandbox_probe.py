@@ -194,11 +194,13 @@ def finished_trace(path, timeout=5.0):
 
 
 def trace(bins, root, command, target, injection=None):
-    # -D keeps the tracee a direct child of Channel.open. No product hooks.
+    # -DD keeps the tracee a direct child of Channel.open and strace in its
+    # own process group, so the controller's group kill cannot cut off the
+    # log. No product hooks.
     path = root / "trace"
     path.unlink(missing_ok=True)
     wrapper = root / "launch"
-    argv = [command, "-D", "-s", "512", "-o", path]
+    argv = [command, "-DD", "-s", "512", "-o", path]
     if injection:
         argv.extend(["-e", "inject=" + injection])
     wrapper.write_text('#!/bin/sh\nexec ' + shlex.join(list(map(str, argv + [bins[target]]))) + ' "$@"\n')

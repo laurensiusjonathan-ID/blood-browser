@@ -1,6 +1,11 @@
 """Independent checks of the S7 grader. No OS or compiler dependencies."""
 
 import errno
+import os
+import shlex
+import shutil
+import signal
+import subprocess
 import sys
 import tempfile
 import threading
@@ -156,3 +161,27 @@ class FinishedTraceTests(unittest.TestCase):
         self.assertEqual(graded[0]["outcome"], "passed")
         self.assertEqual(graded[0]["observed"], "refused")
         self.assertTrue(graded[0]["trace_complete"])
+
+    def test_trace_uses_its_own_process_group_argument(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(probe, "controller", return_value=([{"pid": 4}], mock.Mock(stderr=b""))), \
+                    mock.patch.object(probe, "finished_trace", return_value=[]):
+                probe.trace({"renderer": "/bin/echo"}, Path(tmp), "strace", "renderer")
+            tokens = shlex.split((Path(tmp) / "launch").read_text())
+        self.assertIn("-DD", tokens)
+        self.assertNotIn("-D", tokens)
+
+    @unittest.skipUnless(sys.platform.startswith("linux") and shutil.which("strace"), "needs Linux strace")
+    def test_group_kill_after_the_child_ends_leaves_a_complete_log(self):
+        for _ in range(20):
+            with tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "trace"
+                proc = subprocess.Popen(["strace", "-DD", "-o", str(path), "sh", "-c", "exit 3"],
+                                        start_new_session=True)
+                proc.wait()
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                lines = probe.finished_trace(path)
+                self.assertTrue(probe.trace_complete(lines), lines)
